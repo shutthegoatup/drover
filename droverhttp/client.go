@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
 )
 
 // ClientConfig configures a Client. The zero value is ready to use.
@@ -77,10 +78,10 @@ func (e *Error) Error() string {
 
 // Is matches the drover sentinel for the problem's code.
 func (e *Error) Is(target error) bool {
-	switch e.Code {
-	case codeQueueNotFound:
+	switch wire.ProblemCode(e.Code) {
+	case wire.QueueNotFound:
 		return target == drover.ErrQueueNotFound
-	case codeLeaseLost:
+	case wire.LeaseLost:
 		return target == drover.ErrLeaseLost
 	}
 	return false
@@ -90,8 +91,8 @@ func (e *Error) Is(target error) bool {
 // request was sent.
 func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
 	sent := time.Now()
-	var resp fetchResponse
-	if err := c.do(ctx, http.MethodPost, c.queuePath(queue, "fetch"), fetchRequest{Limit: limit}, &resp, false); err != nil {
+	var resp wire.FetchResponse
+	if err := c.do(ctx, http.MethodPost, c.queuePath(queue, "fetch"), wire.FetchRequest{Limit: limit}, &resp, false); err != nil {
 		return nil, err
 	}
 	if len(resp.Jobs) > limit {
@@ -112,11 +113,11 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 	if len(beats) == 0 {
 		return nil, nil
 	}
-	req := extendRequest{Leases: make([]wireLease, len(beats))}
+	req := wire.ExtendRequest{Leases: make([]wire.LeaseBeat, len(beats))}
 	for i, hb := range beats {
-		req.Leases[i] = wireLease{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress}
+		req.Leases[i] = wire.LeaseBeat{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress}
 	}
-	var resp extendResponse
+	var resp wire.ExtendResponse
 	if err := c.do(ctx, http.MethodPost, "/leases/extend", req, &resp, true); err != nil {
 		return nil, err
 	}
@@ -138,28 +139,28 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 
 // Complete implements drover.Transport.
 func (c *Client) Complete(ctx context.Context, l drover.Lease, output json.RawMessage) error {
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "complete"), completeRequest{Attempt: l.Attempt, Output: output}, nil, true)
+	return c.do(ctx, http.MethodPost, c.jobPath(l, "complete"), wire.CompleteRequest{Attempt: l.Attempt, Output: output}, nil, true)
 }
 
 // Fail implements drover.Transport.
 func (c *Client) Fail(ctx context.Context, l drover.Lease, f drover.Failure) error {
-	body := failRequest{Attempt: l.Attempt, Error: f.Error, RetryAfterMS: millis(f.RetryAfter)}
+	body := wire.FailRequest{Attempt: l.Attempt, Error: f.Error, RetryAfterMS: millis(f.RetryAfter)}
 	return c.do(ctx, http.MethodPost, c.jobPath(l, "fail"), body, nil, true)
 }
 
 // Release implements drover.Transport.
 func (c *Client) Release(ctx context.Context, l drover.Lease, delay time.Duration) error {
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "release"), releaseRequest{Attempt: l.Attempt, DelayMS: millis(delay)}, nil, true)
+	return c.do(ctx, http.MethodPost, c.jobPath(l, "release"), wire.ReleaseRequest{Attempt: l.Attempt, DelayMS: millis(delay)}, nil, true)
 }
 
 // Cancel implements drover.Transport.
 func (c *Client) Cancel(ctx context.Context, l drover.Lease, reason json.RawMessage) error {
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "cancel"), cancelRequest{Attempt: l.Attempt, Reason: reason}, nil, true)
+	return c.do(ctx, http.MethodPost, c.jobPath(l, "cancel"), wire.CancelRequest{Attempt: l.Attempt, Reason: reason}, nil, true)
 }
 
 // Depth counts the queue's ready and running jobs.
 func (c *Client) Depth(ctx context.Context, queue string) (drover.Depth, error) {
-	var resp depthResponse
+	var resp wire.Depth
 	if err := c.do(ctx, http.MethodGet, c.queuePath(queue, "depth"), nil, &resp, true); err != nil {
 		return drover.Depth{}, err
 	}
@@ -186,7 +187,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any, repea
 	for try := 0; ; try++ {
 		wait, err := c.once(ctx, method, path, body, out)
 		var herr *Error
-		overloaded := errors.As(err, &herr) && herr.Code == codeOverloaded
+		overloaded := errors.As(err, &herr) && wire.ProblemCode(herr.Code) == wire.Overloaded
 		if wait < 0 || !(repeatable || overloaded) || try == len(c.retry) {
 			return err
 		}
@@ -238,9 +239,9 @@ func (c *Client) once(ctx context.Context, method, path string, body []byte, out
 		return -1, nil
 	}
 	e := &Error{Status: resp.StatusCode}
-	var p problem
+	var p wire.Problem
 	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&p) == nil {
-		e.Code, e.Detail = p.Code, p.Detail
+		e.Code, e.Detail = string(p.Code), p.Detail
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 		secs, _ := strconv.Atoi(resp.Header.Get("Retry-After"))

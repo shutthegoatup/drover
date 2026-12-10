@@ -1,0 +1,13 @@
+overlay: 1.0.0
+info:
+  title: Go types for the wire
+  version: 1.0.0
+actions:
+  - target: $.components.schemas.AnyJSON
+    update:
+      x-go-type: json.RawMessage
+      x-go-type-import:
+        path: encoding/json
+  - target: $.components.schemas.Job.properties.origin
+    update:
+      x-go-type-skip-optional-pointer: false

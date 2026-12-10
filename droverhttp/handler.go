@@ -6,10 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
 	"uuid"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
 )
 
 // Backend is what a Handler serves: *drover.Client, or drovertest.Memory in tests.
@@ -81,15 +86,28 @@ func NewHandler(b Backend, cfg HandlerConfig) http.Handler {
 	if cfg.MaxInFlight > 0 {
 		h.inFlight = make(chan struct{}, cfg.MaxInFlight)
 	}
-	h.mux.HandleFunc("POST /queues/{queue}/fetch", h.fetch)
-	h.mux.HandleFunc("POST /leases/extend", h.extend)
-	h.mux.HandleFunc("POST /queues/{queue}/jobs/{id}/complete", h.complete)
-	h.mux.HandleFunc("POST /queues/{queue}/jobs/{id}/fail", h.fail)
-	h.mux.HandleFunc("POST /queues/{queue}/jobs/{id}/release", h.release)
-	h.mux.HandleFunc("POST /queues/{queue}/jobs/{id}/cancel", h.cancel)
-	h.mux.HandleFunc("GET /queues/{queue}/depth", h.depth)
+	ops := map[string]http.HandlerFunc{
+		"fetchJobs":    h.fetch,
+		"extendLeases": h.extend,
+		"completeJob":  h.complete,
+		"failJob":      h.fail,
+		"releaseJob":   h.release,
+		"cancelJob":    h.cancel,
+		"queueDepth":   h.depth,
+	}
+	for _, rt := range specRoutes() {
+		op, ok := ops[rt.operation]
+		if !ok {
+			panic("droverhttp: no handler for operation " + rt.operation)
+		}
+		h.mux.HandleFunc(rt.pattern, op)
+		delete(ops, rt.operation)
+	}
+	if len(ops) > 0 {
+		panic(fmt.Sprintf("droverhttp: handlers for operations not in the spec: %v", slices.Sorted(maps.Keys(ops))))
+	}
 	h.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeProblem(w, http.StatusNotFound, codeNotFound, r.Method+" "+r.URL.Path+" is not part of the protocol")
+		writeProblem(w, http.StatusNotFound, wire.NotFound, r.Method+" "+r.URL.Path+" is not part of the protocol")
 	})
 	return h
 }
@@ -101,7 +119,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer func() { <-h.inFlight }()
 		default:
 			w.Header().Set("Retry-After", "1")
-			writeProblem(w, http.StatusServiceUnavailable, codeOverloaded, "too many requests in flight")
+			writeProblem(w, http.StatusServiceUnavailable, wire.Overloaded, "too many requests in flight")
 			return
 		}
 	}
@@ -117,7 +135,7 @@ func (h *handler) authorize(w http.ResponseWriter, r *http.Request, queue string
 		return nil
 	}
 	if err := h.cfg.Authorize(r, queue, op); err != nil {
-		writeProblem(w, http.StatusForbidden, codeForbidden, err.Error())
+		writeProblem(w, http.StatusForbidden, wire.Forbidden, err.Error())
 		return errHandled
 	}
 	return nil
@@ -128,10 +146,10 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
-		writeProblem(w, http.StatusRequestEntityTooLarge, codeTooLarge, err.Error())
+		writeProblem(w, http.StatusRequestEntityTooLarge, wire.TooLarge, err.Error())
 		return errHandled
 	case err != nil:
-		writeProblem(w, http.StatusBadRequest, codeBadRequest, "invalid body: "+err.Error())
+		writeProblem(w, http.StatusBadRequest, wire.BadRequest, "invalid body: "+err.Error())
 		return errHandled
 	}
 	return nil
@@ -142,12 +160,12 @@ func (h *handler) fetch(w http.ResponseWriter, r *http.Request) {
 	if h.authorize(w, r, queue, OpFetch) != nil {
 		return
 	}
-	var req fetchRequest
+	var req wire.FetchRequest
 	if decode(w, r, &req) != nil {
 		return
 	}
 	if req.Limit < 1 || req.Limit > h.cfg.MaxFetch {
-		writeProblem(w, http.StatusBadRequest, codeBadRequest, fmt.Sprintf("limit must be 1 to %d", h.cfg.MaxFetch))
+		writeProblem(w, http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("limit must be 1 to %d", h.cfg.MaxFetch))
 		return
 	}
 	jobs, err := h.b.Fetch(r.Context(), queue, req.Limit)
@@ -155,7 +173,7 @@ func (h *handler) fetch(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
-	resp := fetchResponse{Jobs: make([]wireJob, len(jobs))}
+	resp := wire.FetchResponse{Jobs: make([]wire.Job, len(jobs))}
 	for i, j := range jobs {
 		resp.Jobs[i] = toWire(j)
 	}
@@ -163,19 +181,19 @@ func (h *handler) fetch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) extend(w http.ResponseWriter, r *http.Request) {
-	var req extendRequest
+	var req wire.ExtendRequest
 	if decode(w, r, &req) != nil {
 		return
 	}
 	if len(req.Leases) > h.cfg.MaxLeases {
-		writeProblem(w, http.StatusBadRequest, codeBadRequest, fmt.Sprintf("at most %d leases", h.cfg.MaxLeases))
+		writeProblem(w, http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("at most %d leases", h.cfg.MaxLeases))
 		return
 	}
 	beats := make([]drover.Heartbeat, len(req.Leases))
 	authorized := map[string]bool{}
 	for i, l := range req.Leases {
 		if l.Attempt < 1 {
-			writeProblem(w, http.StatusBadRequest, codeBadRequest, "attempt must be at least 1")
+			writeProblem(w, http.StatusBadRequest, wire.BadRequest, "attempt must be at least 1")
 			return
 		}
 		if !authorized[l.Queue] {
@@ -194,9 +212,9 @@ func (h *handler) extend(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
-	resp := extendResponse{Leases: make([]wireExtension, len(ext))}
+	resp := wire.ExtendResponse{Leases: make([]wire.Extension, len(ext))}
 	for i, e := range ext {
-		resp.Leases[i] = wireExtension{
+		resp.Leases[i] = wire.Extension{
 			Queue: e.Lease.Queue, ID: e.Lease.ID, Attempt: e.Lease.Attempt, Held: e.Held,
 			LeaseMS: millis(e.LeaseLeft),
 		}
@@ -208,25 +226,24 @@ func (h *handler) extend(w http.ResponseWriter, r *http.Request) {
 }
 
 // settle decodes a settle's body and calls do with the lease it names.
-func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body settleRequest, do func(drover.Lease) error) {
+func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body any, attempt *int, do func(drover.Lease) error) {
 	queue := r.PathValue("queue")
 	if h.authorize(w, r, queue, op) != nil {
 		return
 	}
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, codeBadRequest, "invalid job id")
+		writeProblem(w, http.StatusBadRequest, wire.BadRequest, "invalid job id")
 		return
 	}
 	if decode(w, r, body) != nil {
 		return
 	}
-	attempt := body.attemptNumber()
-	if attempt < 1 {
-		writeProblem(w, http.StatusBadRequest, codeBadRequest, "attempt must be at least 1")
+	if *attempt < 1 {
+		writeProblem(w, http.StatusBadRequest, wire.BadRequest, "attempt must be at least 1")
 		return
 	}
-	if err := do(drover.Lease{Queue: queue, ID: id, Attempt: attempt}); err != nil {
+	if err := do(drover.Lease{Queue: queue, ID: id, Attempt: *attempt}); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
@@ -234,29 +251,29 @@ func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body set
 }
 
 func (h *handler) complete(w http.ResponseWriter, r *http.Request) {
-	var req completeRequest
-	h.settle(w, r, OpComplete, &req, func(l drover.Lease) error {
+	var req wire.CompleteRequest
+	h.settle(w, r, OpComplete, &req, &req.Attempt, func(l drover.Lease) error {
 		return h.b.Complete(r.Context(), l, req.Output)
 	})
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request) {
-	var req failRequest
-	h.settle(w, r, OpFail, &req, func(l drover.Lease) error {
+	var req wire.FailRequest
+	h.settle(w, r, OpFail, &req, &req.Attempt, func(l drover.Lease) error {
 		return h.b.Fail(r.Context(), l, drover.Failure{Error: req.Error, RetryAfter: duration(req.RetryAfterMS)})
 	})
 }
 
 func (h *handler) release(w http.ResponseWriter, r *http.Request) {
-	var req releaseRequest
-	h.settle(w, r, OpRelease, &req, func(l drover.Lease) error {
+	var req wire.ReleaseRequest
+	h.settle(w, r, OpRelease, &req, &req.Attempt, func(l drover.Lease) error {
 		return h.b.Release(r.Context(), l, duration(req.DelayMS))
 	})
 }
 
 func (h *handler) cancel(w http.ResponseWriter, r *http.Request) {
-	var req cancelRequest
-	h.settle(w, r, OpCancel, &req, func(l drover.Lease) error {
+	var req wire.CancelRequest
+	h.settle(w, r, OpCancel, &req, &req.Attempt, func(l drover.Lease) error {
 		return h.b.Cancel(r.Context(), l, req.Reason)
 	})
 }
@@ -271,18 +288,18 @@ func (h *handler) depth(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, depthResponse{Available: d.Available, Running: d.Running})
+	writeJSON(w, http.StatusOK, wire.Depth{Available: d.Available, Running: d.Running})
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, drover.ErrQueueNotFound):
-		writeProblem(w, http.StatusNotFound, codeQueueNotFound, err.Error())
+		writeProblem(w, http.StatusNotFound, wire.QueueNotFound, err.Error())
 	case errors.Is(err, drover.ErrLeaseLost):
-		writeProblem(w, http.StatusConflict, codeLeaseLost, err.Error())
+		writeProblem(w, http.StatusConflict, wire.LeaseLost, err.Error())
 	default:
 		h.cfg.Logger.ErrorContext(r.Context(), "droverhttp: request failed", "path", r.URL.Path, "error", err)
-		writeProblem(w, http.StatusInternalServerError, codeInternal, "")
+		writeProblem(w, http.StatusInternalServerError, wire.Internal, "")
 	}
 }
 
@@ -292,8 +309,29 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func writeProblem(w http.ResponseWriter, status int, code, detail string) {
+func writeProblem(w http.ResponseWriter, status int, code wire.ProblemCode, detail string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(problem{Title: http.StatusText(status), Status: status, Detail: detail, Code: code})
+	json.NewEncoder(w).Encode(wire.Problem{Title: http.StatusText(status), Status: status, Detail: detail, Code: code})
 }
+
+type route struct{ pattern, operation string }
+
+// specRoutes are the spec's operations as ServeMux patterns, whose path syntax OpenAPI shares.
+var specRoutes = sync.OnceValue(func() []route {
+	var spec struct {
+		Paths map[string]map[string]struct {
+			OperationID string `json:"operationId"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(Spec, &spec); err != nil {
+		panic("droverhttp: parsing Spec: " + err.Error())
+	}
+	var routes []route
+	for path, item := range spec.Paths {
+		for method, op := range item {
+			routes = append(routes, route{strings.ToUpper(method) + " " + path, op.OperationID})
+		}
+	}
+	return routes
+})
