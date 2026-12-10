@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -435,8 +436,11 @@ type attempt struct {
 	progress  json.RawMessage
 	// progressSent is when progress last went out with a heartbeat, or the attempt began.
 	progressSent time.Time
-	output       json.RawMessage
-	log          attemptLog
+	// pulled is set when SetProgress brings renewAt forward, so that a heartbeat already in
+	// flight does not push it back.
+	pulled bool
+	output json.RawMessage
+	log    attemptLog
 }
 
 type attemptKey struct{}
@@ -448,7 +452,7 @@ func SetProgress(ctx context.Context, v any) error {
 		a := h.a
 		a.progress = raw
 		if every := h.w.cfg.ProgressInterval; every > 0 && a.beating && time.Since(a.progressSent) >= every {
-			a.renewAt = time.Now()
+			a.renewAt, a.pulled = time.Now(), true
 			h.w.poke()
 		}
 	})
@@ -522,8 +526,12 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 
 	started := time.Now()
 	handlerCtx := context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, w.jobLogger(a)})
-	err := w.call(handlerCtx, r, job, &handlerCtx)
+	var seen atomic.Pointer[context.Context]
+	err := w.call(handlerCtx, r, job, &seen)
 	ran := time.Since(started)
+	if p := seen.Load(); p != nil {
+		handlerCtx = *p
+	}
 	settleCtx := context.WithoutCancel(handlerCtx)
 
 	w.mu.Lock()
@@ -551,15 +559,17 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 }
 
 // call runs the job's handler through the middleware, recording in seen the context the
-// handler received.
-func (w *Worker) call(ctx context.Context, r *registration, job *RawJob, seen *context.Context) (err error) {
+// handler received. Middleware may call the handler on another goroutine, or after call returns.
+func (w *Worker) call(ctx context.Context, r *registration, job *RawJob, seen *atomic.Pointer[context.Context]) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("drover: handler panicked: %v\n%s", p, debug.Stack())
 		}
 	}()
 	h := func(ctx context.Context, job *RawJob) error {
-		*seen = ctx
+		if ctx != nil {
+			seen.Store(&ctx)
+		}
 		return r.handler(ctx, job)
 	}
 	for _, m := range slices.Backward(w.cfg.Middleware) {
@@ -639,6 +649,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			live = append(live, a)
 			beats = append(beats, Heartbeat{Lease: a.job.Lease(), Progress: a.progress})
 			due = due || !now.Before(a.renewAt)
+			a.pulled = false
 			expiry = earliest(expiry, a.expiresAt)
 		}
 		if due {
@@ -681,6 +692,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 				if err == nil && chunks[i] != nil {
 					a.log.acked(chunks[i])
 				}
+				pulled := a.renewAt
 				switch {
 				case !a.beating:
 				case err != nil:
@@ -694,6 +706,9 @@ func (w *Worker) heartbeat(ctx context.Context) {
 						a.deadline = earliest(a.deadline, now.Add(ext[i].DeadlineLeft))
 					}
 					a.renewAt = renewal(now, ext[i].LeaseLeft, a.lease)
+				}
+				if a.pulled {
+					a.renewAt = pulled
 				}
 			}
 			w.mu.Unlock()

@@ -831,3 +831,92 @@ func TestWorkerSettlesOnTheHandlersContext(t *testing.T) {
 		}
 	})
 }
+
+// slowExtends takes two seconds over each heartbeat.
+type slowExtends struct{ timedExtends }
+
+func (x *slowExtends) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drover.Extension, error) {
+	x.mu.Lock()
+	x.calls = append(x.calls, fmt.Sprintf("%v %s", time.Since(x.start), beats[0].Progress))
+	x.mu.Unlock()
+	time.Sleep(2 * time.Second)
+	return x.Memory.Extend(ctx, beats...)
+}
+
+func TestSetProgressDuringAHeartbeatIsNotLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &slowExtends{timedExtends{Memory: drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second}), start: time.Now()}}
+		m.Add("q", 1)
+		cfg := quietConfig()
+		cfg.ProgressInterval = 2 * time.Second
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			time.Sleep(11 * time.Second)
+			if err := drover.SetProgress(ctx, 1); err != nil {
+				return err
+			}
+			time.Sleep(4 * time.Second)
+			return nil
+		})
+		stop := runWorker(t, w)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		// The renewal at 10s is in flight until 12s; the progress reported at 11s follows it.
+		if want := []string{"10s null", "12s 1"}; !slices.Equal(m.calls, want) {
+			t.Errorf("heartbeats %q, want %q", m.calls, want)
+		}
+	})
+}
+
+func TestWorkerSettlesWhateverMiddlewareDoes(t *testing.T) {
+	for name, mw := range map[string]drover.Middleware{
+		// Returns on the time limit while the handler, on its own goroutine, has yet to start.
+		"handler on another goroutine": func(next drover.Handler) drover.Handler {
+			return func(ctx context.Context, j *drover.RawJob) error {
+				done := make(chan error, 1)
+				go func() {
+					time.Sleep(2 * time.Minute)
+					done <- next(ctx, j)
+				}()
+				select {
+				case err := <-done:
+					return err
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		},
+		"nil context": func(next drover.Handler) drover.Handler {
+			return func(_ context.Context, j *drover.RawJob) error {
+				return next(nil, j)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := drovertest.NewMemory(drovertest.MemoryConfig{TimeLimit: time.Minute})
+				id := m.Add("q", 1)
+				cfg := quietConfig()
+				cfg.Middleware = []drover.Middleware{mw}
+				w := drover.NewWorker(m, cfg)
+				w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+					return ctx.Err()
+				})
+				stop := runWorker(t, w)
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				if j := m.Job(id); j.State != drover.StateFailed {
+					t.Fatalf("job %s, want failed", j.State)
+				}
+			})
+		})
+	}
+}
