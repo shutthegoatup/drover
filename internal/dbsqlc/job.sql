@@ -160,6 +160,7 @@ SET
     attempted_at = c.now,
     deadline_at = c.now + s.time_limit,
     lease_expires_at = least(c.now + s.lease, c.now + s.time_limit),
+    outcome = NULL,
     progress = NULL
 FROM picked AS p, settings AS s, clock AS c
 WHERE j.id = p.id
@@ -199,6 +200,7 @@ WITH clock AS (
 UPDATE /* TEMPLATE: schema */job AS j
 SET
     state = 'completed',
+    outcome = 'completed',
     output = sqlc.narg('output')::jsonb,
     finished_at = c.now,
     lease_expires_at = NULL
@@ -251,6 +253,7 @@ failed AS (
         failures = j.failures + 1,
         error = t.error,
         lease_expires_at = NULL,
+        outcome = CASE WHEN @expired_only::boolean THEN 'expired' ELSE 'failed' END::/* TEMPLATE: schema */attempt_outcome,
         state = CASE
             WHEN t.exhausted THEN 'failed'
             WHEN t.delay > '0' THEN 'scheduled'
@@ -297,7 +300,8 @@ UPDATE /* TEMPLATE: schema */job AS j
 SET
     state = CASE WHEN @delay::interval > '0' THEN 'scheduled' ELSE 'available' END::/* TEMPLATE: schema */job_state,
     run_at = c.now + greatest(@delay::interval, '0'),
-    lease_expires_at = NULL
+    lease_expires_at = NULL,
+    outcome = 'released'
 FROM clock AS c
 WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
 
@@ -308,6 +312,7 @@ WITH clock AS (
 UPDATE /* TEMPLATE: schema */job AS j
 SET
     state = 'cancelled',
+    outcome = 'cancelled',
     error = sqlc.narg('error')::jsonb,
     finished_at = c.now,
     lease_expires_at = NULL
@@ -315,7 +320,7 @@ FROM clock AS c
 WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
 
 -- name: LeaseOutcome :one
-SELECT queue, state, attempt
+SELECT queue, attempt, outcome
 FROM /* TEMPLATE: schema */job
 WHERE id = @id;
 

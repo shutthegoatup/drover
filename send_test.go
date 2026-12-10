@@ -237,10 +237,11 @@ func TestDebounceAgainstFetchInterleaved(t *testing.T) {
 		}
 		result <- sent
 	}()
+	awaitLockWait(t, c)
 	select {
 	case s := <-result:
 		t.Fatalf("debounce did not wait for the claim: %+v", s)
-	case <-time.After(200 * time.Millisecond):
+	default:
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)

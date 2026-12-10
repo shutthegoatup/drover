@@ -12,6 +12,51 @@ import (
 	"uuid"
 )
 
+type AttemptOutcome string
+
+const (
+	AttemptOutcomeCompleted AttemptOutcome = "completed"
+	AttemptOutcomeFailed    AttemptOutcome = "failed"
+	AttemptOutcomeExpired   AttemptOutcome = "expired"
+	AttemptOutcomeReleased  AttemptOutcome = "released"
+	AttemptOutcomeCancelled AttemptOutcome = "cancelled"
+)
+
+func (e *AttemptOutcome) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = AttemptOutcome(s)
+	case string:
+		*e = AttemptOutcome(s)
+	default:
+		return fmt.Errorf("unsupported scan type for AttemptOutcome: %T", src)
+	}
+	return nil
+}
+
+type NullAttemptOutcome struct {
+	AttemptOutcome AttemptOutcome
+	Valid          bool // Valid is true if AttemptOutcome is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullAttemptOutcome) Scan(value interface{}) error {
+	if value == nil {
+		ns.AttemptOutcome, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.AttemptOutcome.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullAttemptOutcome) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.AttemptOutcome), nil
+}
+
 type JobState string
 
 const (
@@ -116,6 +161,7 @@ type Job struct {
 	Failures       int32
 	MaxAttempts    *int32
 	State          JobState
+	Outcome        *AttemptOutcome
 	UniqueScope    *UniqueScope
 	Queue          string
 	Key            *string

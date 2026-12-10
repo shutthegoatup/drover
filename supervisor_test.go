@@ -85,7 +85,7 @@ func TestCronFiresOncePerOccurrence(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	err := c.PutSchedule(ctx, Schedule{
-		Name: "report", Queue: "q", Cron: "*/5 * * * *", Data: map[string]string{"kind": "report"}, Priority: 3,
+		Name: "report", Queue: "q", Cron: "*/5 * * * *", Data: json.RawMessage(`{"kind":"report"}`), Priority: 3,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestPutScheduleKeepsNextRunUnlessTimingChanges(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	s := NewSupervisor(c, SupervisorConfig{})
-	put := func(cron string, data any) time.Time {
+	put := func(cron string, data json.RawMessage) time.Time {
 		t.Helper()
 		if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: cron, Data: data}); err != nil {
 			t.Fatal(err)
@@ -153,11 +153,11 @@ func TestPutScheduleKeepsNextRunUnlessTimingChanges(t *testing.T) {
 		}
 		return scheds[0].NextRunAt
 	}
-	hourly := put("0 * * * *", 1)
-	if again := put("0 * * * *", 2); !again.Equal(hourly) {
+	hourly := put("0 * * * *", json.RawMessage(`1`))
+	if again := put("0 * * * *", json.RawMessage(`2`)); !again.Equal(hourly) {
 		t.Errorf("changing only the payload moved the next run from %s to %s", hourly, again)
 	}
-	if daily := put("0 0 * * *", 2); daily.Equal(hourly) {
+	if daily := put("0 0 * * *", json.RawMessage(`2`)); daily.Equal(hourly) {
 		t.Error("changing the expression kept the old next run")
 	}
 	if ok, err := c.DeleteSchedule(ctx, "s"); !ok || err != nil {

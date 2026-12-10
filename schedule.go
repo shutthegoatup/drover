@@ -18,7 +18,7 @@ type Schedule struct {
 	Cron string
 	// TimeZone is an IANA zone the expression is read in. Default UTC.
 	TimeZone string
-	Data     any
+	Data     json.RawMessage
 	Priority int
 	// NextRunAt is when the schedule next fires; zero until the supervisor has worked it out.
 	NextRunAt time.Time
@@ -60,7 +60,7 @@ func (c *Client) DeleteSchedule(ctx context.Context, name string) (bool, error) 
 	return n > 0, err
 }
 
-// Schedules returns every schedule, by name. Data holds each payload as json.RawMessage.
+// Schedules returns every schedule, by name.
 func (c *Client) Schedules(ctx context.Context) ([]Schedule, error) {
 	rows, err := c.queries.ListSchedules(ctx, c.conn())
 	if err != nil {

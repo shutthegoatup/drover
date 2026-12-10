@@ -1,6 +1,7 @@
 package drover
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -117,12 +118,15 @@ func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig)
 	if name == "" {
 		return errors.New("drover: empty queue name")
 	}
+	if cfg.DeadLetter == name {
+		return fmt.Errorf("drover: queue %q cannot be its own dead-letter queue", name)
+	}
 	cfg, err := cfg.resolve(c.defaults)
 	if err != nil {
 		return fmt.Errorf("drover: queue %q: %w", name, err)
 	}
 	if cfg.DeadLetter == name {
-		return fmt.Errorf("drover: queue %q cannot be its own dead-letter queue", name)
+		cfg.DeadLetter = ""
 	}
 	err = c.queries.DeclareQueue(ctx, c.conn(), dbsqlc.DeclareQueueParams{
 		Name:          name,
@@ -198,7 +202,7 @@ func (c *Client) DeleteQueue(ctx context.Context, name string) error {
 func queueInfo(q dbsqlc.Queue) *QueueInfo {
 	cfg := QueueConfig{
 		MaxAttempts:   int(q.MaxAttempts),
-		RetryDelay:    q.RetryDelay,
+		RetryDelay:    cmp.Or(q.RetryDelay, -1),
 		Backoff:       Constant,
 		RetryDelayMax: orNegative(q.RetryDelayMax),
 		Lease:         q.Lease,

@@ -77,40 +77,47 @@ func TestSettleIsFenced(t *testing.T) {
 	}
 }
 
-func TestRepeatedSettleSucceeds(t *testing.T) {
+// A settle repeated after it succeeded succeeds again; any other settle of that attempt
+// gets ErrLeaseLost.
+func TestRepeatedSettle(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	tests := []struct {
-		name   string
-		settle func(c *Client, l Lease) error
-		other  func(c *Client, l Lease) error
-	}{
-		{"complete", func(c *Client, l Lease) error { return c.Complete(ctx, l, nil) },
-			func(c *Client, l Lease) error { return c.Cancel(ctx, l, nil) }},
-		{"fail", func(c *Client, l Lease) error { return c.Fail(ctx, l, Failure{}) },
-			func(c *Client, l Lease) error { return c.Complete(ctx, l, nil) }},
-		{"release", func(c *Client, l Lease) error { return c.Release(ctx, l, time.Minute) },
-			func(c *Client, l Lease) error { return c.Complete(ctx, l, nil) }},
-		{"cancel", func(c *Client, l Lease) error { return c.Cancel(ctx, l, nil) },
-			func(c *Client, l Lease) error { return c.Release(ctx, l, 0) }},
+	settles := map[string]func(c *Client, l Lease) error{
+		"complete": func(c *Client, l Lease) error { return c.Complete(ctx, l, nil) },
+		"fail":     func(c *Client, l Lease) error { return c.Fail(ctx, l, Failure{}) },
+		"release":  func(c *Client, l Lease) error { return c.Release(ctx, l, time.Minute) },
+		"cancel":   func(c *Client, l Lease) error { return c.Cancel(ctx, l, nil) },
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			c, _ := newClient(t, Config{})
-			declare(t, c, "q", QueueConfig{})
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	for first, settle := range settles {
+		for second, again := range settles {
 			send(t, c, "q", 1)
 			l := fetch(t, c, "q", 1)[0].Lease()
-			if err := tt.settle(c, l); err != nil {
-				t.Fatal(err)
+			if err := settle(c, l); err != nil {
+				t.Fatalf("%s: %v", first, err)
 			}
-			if err := tt.settle(c, l); err != nil {
-				t.Errorf("repeating the settle: %v", err)
+			err := again(c, l)
+			if first == second && err != nil {
+				t.Errorf("%s repeated: %v", first, err)
 			}
-			if err := tt.other(c, l); !errors.Is(err, ErrLeaseLost) {
-				t.Errorf("a different outcome: err = %v, want ErrLeaseLost", err)
+			if first != second && !errors.Is(err, ErrLeaseLost) {
+				t.Errorf("%s after %s: err = %v, want ErrLeaseLost", second, first, err)
 			}
-		})
+		}
+	}
+}
+
+func TestFailAfterExpiryIsLost(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{Lease: time.Minute})
+	send(t, c, "q", 1)
+	l := fetch(t, c, "q", 1)[0].Lease()
+	clock.Advance(time.Minute)
+	runOnce(t, NewSupervisor(c, SupervisorConfig{}))
+	if err := c.Fail(t.Context(), l, Failure{}); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Fail after the lease expired: err = %v, want ErrLeaseLost", err)
 	}
 }
 
@@ -465,10 +472,11 @@ func TestMaxRunningInterleaved(t *testing.T) {
 		}
 		second <- jobs
 	}()
+	awaitLockWait(t, c)
 	select {
 	case jobs := <-second:
 		t.Fatalf("second fetcher did not wait for the first; took %d jobs", len(jobs))
-	case <-time.After(200 * time.Millisecond):
+	default:
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 	"uuid"
 
@@ -15,14 +14,18 @@ import (
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
 
-// Fetch leases up to max of the queue's ready jobs, highest priority first and then in the
-// order they became ready. Each job carries its lease, which its settle must name.
-func (c *Client) Fetch(ctx context.Context, queue string, max int) ([]*RawJob, error) {
-	if max <= 0 || max > math.MaxInt32 {
-		return nil, fmt.Errorf("drover: fetch max %d out of range", max)
+// Fetch leases up to limit of the queue's ready jobs, highest priority first and then in
+// the order they became ready. Each job carries its lease, which its settle must name.
+//
+// Within a REPEATABLE READ or SERIALIZABLE transaction, a fetch from a queue with
+// MaxRunning counts running jobs from the transaction's snapshot and can exceed the limit;
+// fetch from such queues outside a transaction or in a READ COMMITTED one.
+func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error) {
+	if limit <= 0 || limit > math.MaxInt32 {
+		return nil, fmt.Errorf("drover: fetch limit %d out of range", limit)
 	}
 	var b pgx.Batch
-	dbsqlc.QueueClaim(&b, c.sql.rewrite, dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(max)})
+	dbsqlc.QueueClaim(&b, c.sql.rewrite, dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)})
 	br := c.db.SendBatch(ctx, &b)
 	gate, rows, err := dbsqlc.ReadClaim(br)
 	if closeErr := br.Close(); err == nil {
@@ -48,9 +51,10 @@ type Extension struct {
 	Lease Lease
 	// Held reports that the attempt still holds its job.
 	Held bool
-	// LeaseLeft is how long the lease now has, by the database's clock.
+	// LeaseLeft is how long the lease now has, by the database's clock; zero unless Held.
 	LeaseLeft time.Duration
-	// DeadlineLeft is how long the attempt's time limit has; zero means no limit.
+	// DeadlineLeft is how long the attempt's time limit has; zero unless Held, or when the
+	// queue has no time limit.
 	DeadlineLeft time.Duration
 }
 
@@ -78,11 +82,12 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 	out := make([]Extension, len(beats))
 	for i, hb := range beats {
 		out[i].Lease = hb.Lease
-		if r, ok := held[hb.Lease.ID]; ok {
-			out[i].Held = r.LeaseLeft > 0
+		// A lease capped by a passed deadline is renewed to nothing: the attempt is over.
+		if r, ok := held[hb.Lease.ID]; ok && r.LeaseLeft > 0 {
+			out[i].Held = true
 			out[i].LeaseLeft = r.LeaseLeft
 			if r.HasDeadline {
-				out[i].DeadlineLeft = max(r.DeadlineLeft, time.Nanosecond)
+				out[i].DeadlineLeft = r.DeadlineLeft
 			}
 		}
 	}
@@ -94,7 +99,7 @@ func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessa
 	n, err := c.queries.CompleteJob(ctx, c.conn(), dbsqlc.CompleteJobParams{
 		Output: output, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
 	})
-	return c.settled(ctx, lease, n, err, StateCompleted)
+	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeCompleted)
 }
 
 // Failure says why an attempt failed.
@@ -126,7 +131,7 @@ func (c *Client) Fail(ctx context.Context, lease Lease, f Failure) error {
 		HasRetryAfter: []bool{f.RetryAfter > 0},
 		DeadLetterID:  []uuid.UUID{uuid.NewV7()},
 	})
-	return c.settled(ctx, lease, int64(len(rows)), err, StateScheduled, StateAvailable, StateFailed)
+	return c.settled(ctx, lease, int64(len(rows)), err, dbsqlc.AttemptOutcomeFailed)
 }
 
 // Release gives the job back unfinished, ready again after delay. The attempt does not
@@ -135,7 +140,7 @@ func (c *Client) Release(ctx context.Context, lease Lease, delay time.Duration) 
 	n, err := c.queries.ReleaseJob(ctx, c.conn(), dbsqlc.ReleaseJobParams{
 		Delay: max(delay, 0), ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
 	})
-	return c.settled(ctx, lease, n, err, StateScheduled, StateAvailable)
+	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeReleased)
 }
 
 // Cancel ends the attempt's job for good, without retrying it. Reason, which may be nil,
@@ -144,13 +149,13 @@ func (c *Client) Cancel(ctx context.Context, lease Lease, reason json.RawMessage
 	n, err := c.queries.CancelLease(ctx, c.conn(), dbsqlc.CancelLeaseParams{
 		Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
 	})
-	return c.settled(ctx, lease, n, err, StateCancelled)
+	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeCancelled)
 }
 
 // settled finishes a settle that changed n rows. When it changed none, the settle still
-// succeeds if the same attempt already left the job in one of the states it would have:
-// a retried request whose first answer was lost.
-func (c *Client) settled(ctx context.Context, lease Lease, n int64, err error, states ...State) error {
+// succeeds if the same attempt already ended with the same outcome: a retried request whose
+// first answer was lost.
+func (c *Client) settled(ctx context.Context, lease Lease, n int64, err error, want dbsqlc.AttemptOutcome) error {
 	if err != nil || n > 0 {
 		return err
 	}
@@ -161,7 +166,7 @@ func (c *Client) settled(ctx context.Context, lease Lease, n int64, err error, s
 	if err != nil {
 		return err
 	}
-	if r.Queue == lease.Queue && int(r.Attempt) == lease.Attempt && slices.Contains(states, State(r.State)) {
+	if r.Queue == lease.Queue && int(r.Attempt) == lease.Attempt && r.Outcome != nil && *r.Outcome == want {
 		return nil
 	}
 	return fmt.Errorf("%w: job %s attempt %d", ErrLeaseLost, lease.ID, lease.Attempt)

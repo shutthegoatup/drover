@@ -91,6 +91,34 @@ func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
 	return c, clock
 }
 
+// awaitLockWait returns once a session is waiting on a lock in a statement that names the
+// client's schema.
+func awaitLockWait(t testing.TB, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var waiting bool
+		err := pool(t).QueryRow(ctx, `SELECT EXISTS (
+			SELECT FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0
+		)`, c.Schema()).Scan(&waiting)
+		if err != nil {
+			t.Fatalf("waiting for a lock wait: %v", err)
+		}
+		if waiting {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("no session waited on a lock")
+		case <-tick.C:
+		}
+	}
+}
+
 func declare(t testing.TB, c *Client, name string, cfg QueueConfig) {
 	t.Helper()
 	if err := c.DeclareQueue(t.Context(), name, cfg); err != nil {

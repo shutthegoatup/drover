@@ -230,7 +230,7 @@ type Page struct {
 }
 
 type cursor struct {
-	Priority int       `json:"p,omitempty"`
+	Priority int       `json:"p"`
 	At       time.Time `json:"t"`
 	ID       uuid.UUID `json:"id"`
 }

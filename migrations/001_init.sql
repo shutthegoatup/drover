@@ -9,6 +9,15 @@ CREATE TYPE /* TEMPLATE: schema */job_state AS ENUM (
 
 CREATE TYPE /* TEMPLATE: schema */unique_scope AS ENUM ('queued', 'unfinished', 'period');
 
+-- How the latest attempt ended, so that a repeated settle can tell its own outcome apart.
+CREATE TYPE /* TEMPLATE: schema */attempt_outcome AS ENUM (
+    'completed',
+    'failed',
+    'expired',
+    'released',
+    'cancelled'
+);
+
 CREATE TABLE /* TEMPLATE: schema */queue (
     name text PRIMARY KEY,
     max_attempts integer NOT NULL CHECK (max_attempts > 0),
@@ -41,6 +50,7 @@ CREATE TABLE /* TEMPLATE: schema */job (
     failures integer NOT NULL DEFAULT 0 CHECK (failures >= 0),
     max_attempts integer CHECK (max_attempts > 0),
     state /* TEMPLATE: schema */job_state NOT NULL,
+    outcome /* TEMPLATE: schema */attempt_outcome,
     unique_scope /* TEMPLATE: schema */unique_scope,
     queue text NOT NULL,
     key text,
@@ -54,6 +64,7 @@ CREATE TABLE /* TEMPLATE: schema */job (
     CHECK ((key IS NULL) = (unique_scope IS NULL)),
     CHECK ((unique_slot IS NULL) = (unique_scope IS DISTINCT FROM 'period')),
     CHECK ((state = 'running') = (lease_expires_at IS NOT NULL)),
+    CHECK (state <> 'running' OR outcome IS NULL),
     CHECK ((state IN ('completed', 'failed', 'cancelled')) = (finished_at IS NOT NULL))
 ) WITH (fillfactor = 90);
 

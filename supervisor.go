@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 	"uuid"
@@ -88,27 +89,27 @@ func (s *Supervisor) Run(ctx context.Context) error {
 // RunOnce runs every pass once, retention included.
 func (s *Supervisor) RunOnce(ctx context.Context) error { return s.pass(ctx, true) }
 
+type pass struct {
+	name string
+	// run does the pass and returns how many rows it changed.
+	run func(context.Context) (int, error)
+}
+
 func (s *Supervisor) pass(ctx context.Context, retain bool) error {
-	passes := []struct {
-		name string
-		run  func(context.Context) (int, error)
-	}{
-		{PassPromote, s.promote},
-		{PassExpire, s.expire},
-		{PassCron, s.cron},
-	}
+	passes := []pass{{PassPromote, s.promote}, {PassExpire, s.expire}, {PassCron, s.cron}}
 	if retain {
-		passes = append(passes, struct {
-			name string
-			run  func(context.Context) (int, error)
-		}{PassRetain, s.retain})
+		passes = append(passes, pass{PassRetain, s.retain})
 	}
 	var ran []string
 	var errs []error
 	for _, p := range passes {
-		if _, err := p.run(ctx); err != nil {
-			errs = append(errs, err)
+		n, err := p.run(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("drover: %s pass: %w", p.name, err))
 			continue
+		}
+		if n > 0 {
+			s.cfg.Logger.DebugContext(ctx, "drover: supervisor pass", "pass", p.name, "rows", n)
 		}
 		ran = append(ran, p.name)
 	}
