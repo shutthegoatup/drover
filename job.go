@@ -19,6 +19,8 @@ import (
 type State string
 
 const (
+	// StatePending waits for the jobs it was sent to wait for; see DependsOn.
+	StatePending State = "pending"
 	// StateScheduled waits for its run time: a deferred send, or a retry after its delay.
 	StateScheduled State = "scheduled"
 	// StateAvailable is ready for a worker.
@@ -53,7 +55,9 @@ type Job[T any] struct {
 	// MaxAttempts is the job's own retry budget; zero means the queue's.
 	MaxAttempts int
 	// Key is the job's dedupe key, if it has one.
-	Key       string
+	Key string
+	// DependsOn lists the jobs the job was sent to wait for, by DependsOn or AfterFinished.
+	DependsOn []uuid.UUID
 	CreatedAt time.Time
 	// AttemptedAt is when the latest attempt began.
 	AttemptedAt time.Time
@@ -101,7 +105,7 @@ func Decode[T any](j *RawJob) (*Job[T], error) {
 	return &Job[T]{
 		ID: j.ID, Queue: j.Queue, State: j.State, Data: data, Priority: j.Priority,
 		RunAt: j.RunAt, Attempt: j.Attempt, Failures: j.Failures, MaxAttempts: j.MaxAttempts,
-		Key: j.Key, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, DeadlineAt: j.DeadlineAt,
+		Key: j.Key, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, DeadlineAt: j.DeadlineAt,
 		LeaseExpiresAt: j.LeaseExpiresAt, FinishedAt: j.FinishedAt, Progress: j.Progress,
 		Output: j.Output, Error: j.Error, Trace: j.Trace, Origin: j.Origin,
 	}, nil
@@ -119,6 +123,7 @@ func rawJob(r dbsqlc.Job) *RawJob {
 		Failures:       int(r.Failures),
 		MaxAttempts:    int(deref(r.MaxAttempts)),
 		Key:            deref(r.Key),
+		DependsOn:      r.DependsOn,
 		CreatedAt:      r.CreatedAt,
 		AttemptedAt:    deref(r.AttemptedAt),
 		DeadlineAt:     deref(r.DeadlineAt),
@@ -164,17 +169,25 @@ func (c *Client) JobsByKey(ctx context.Context, queue, key string) ([]*RawJob, e
 	return rawJobs(rows), nil
 }
 
-// CancelJob cancels the job unless it has finished, and returns it. A running job's worker
-// finds out at its next heartbeat.
+// CancelJob cancels the job unless it has finished, releases the jobs that waited for it,
+// and returns it. A running job's worker finds out at its next heartbeat.
 func (c *Client) CancelJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
-	r, err := c.queries.CancelJob(ctx, c.conn(), dbsqlc.CancelJobParams{ID: id, Now: c.clock()})
+	var job *RawJob
+	err := c.inTx(ctx, func(tx templated) error {
+		r, err := c.queries.CancelJob(ctx, tx, dbsqlc.CancelJobParams{ID: id, Now: c.clock()})
+		if err != nil {
+			return err
+		}
+		job = rawJob(r)
+		return c.releaseDependents(ctx, tx, []uuid.UUID{id})
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c.GetJob(ctx, id)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return rawJob(r), nil
+	return job, nil
 }
 
 // CompleteJob completes the job unless it has finished, and returns it: for work done without
@@ -184,18 +197,28 @@ func (c *Client) CompleteJob(ctx context.Context, id uuid.UUID, output json.RawM
 	if err := checkJSON("output", output); err != nil {
 		return nil, err
 	}
-	r, err := c.queries.CompleteJobByID(ctx, c.conn(), dbsqlc.CompleteJobByIDParams{ID: id, Output: output, Now: c.clock()})
+	var job *RawJob
+	err := c.inTx(ctx, func(tx templated) error {
+		r, err := c.queries.CompleteJobByID(ctx, tx, dbsqlc.CompleteJobByIDParams{ID: id, Output: output, Now: c.clock()})
+		if err != nil {
+			return err
+		}
+		job = rawJob(r)
+		return c.releaseDependents(ctx, tx, []uuid.UUID{id})
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c.GetJob(ctx, id)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return rawJob(r), nil
+	return job, nil
 }
 
 // RetryJob makes a failed or cancelled job ready again, with at least one more attempt, and
-// returns it. It returns ErrDuplicate if a newer job holds the job's key.
+// returns it. It returns ErrDuplicate if a newer job holds the job's key. A job that was
+// cancelled while it waited, whether by CancelJob or because a job it depended on did not
+// complete, runs without waiting again.
 func (c *Client) RetryJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
 	r, err := c.queries.RetryJob(ctx, c.conn(), dbsqlc.RetryJobParams{ID: id, Now: c.clock()})
 	switch {
@@ -253,8 +276,8 @@ type cursor struct {
 }
 
 // ListJobs pages through the queue's jobs in one state. Ready jobs come in the order
-// workers take them, scheduled ones by run time, running ones by id and finished ones by
-// when they finished. Listing scheduled jobs reads past every queue's deferred jobs.
+// workers take them, scheduled ones by run time, pending and running ones by id and
+// finished ones by when they finished. Listing scheduled jobs reads past every queue's deferred jobs.
 func (c *Client) ListJobs(ctx context.Context, queue string, state State, opts ListOptions) (*Page, error) {
 	limit := opts.Limit
 	if limit == 0 {
@@ -287,6 +310,8 @@ func (c *Client) ListJobs(ctx context.Context, queue string, state State, opts L
 		rows, err = c.queries.ListScheduled(ctx, db, dbsqlc.ListScheduledParams{
 			Queue: queue, AfterRunAt: after.At, AfterID: after.ID, Max: n,
 		})
+	case StatePending:
+		rows, err = c.queries.ListPending(ctx, db, dbsqlc.ListPendingParams{Queue: queue, AfterID: after.ID, Max: n})
 	case StateRunning:
 		rows, err = c.queries.ListRunning(ctx, db, dbsqlc.ListRunningParams{Queue: queue, AfterID: after.ID, Max: n})
 	case StateCompleted, StateFailed, StateCancelled:

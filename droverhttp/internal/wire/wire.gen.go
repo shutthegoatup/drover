@@ -134,12 +134,15 @@ type Job struct {
 	CreatedAt time.Time `json:"created_at"`
 
 	// Data Any JSON value.
-	Data       AnyJSON   `json:"data"`
-	DeadlineMS Millis    `json:"deadline_ms,omitempty,omitzero"`
-	Failures   int       `json:"failures"`
-	ID         uuid.UUID `json:"id"`
-	Key        string    `json:"key,omitempty,omitzero"`
-	LeaseMS    Millis    `json:"lease_ms"`
+	Data       AnyJSON `json:"data"`
+	DeadlineMS Millis  `json:"deadline_ms,omitempty,omitzero"`
+
+	// DependsOn The jobs this one was sent to wait for.
+	DependsOn []uuid.UUID `json:"depends_on,omitempty,omitzero"`
+	Failures  int         `json:"failures"`
+	ID        uuid.UUID   `json:"id"`
+	Key       string      `json:"key,omitempty,omitzero"`
+	LeaseMS   Millis      `json:"lease_ms"`
 
 	// MaxAttempts The job's own retry budget, when it overrides its queue's.
 	MaxAttempts int `json:"max_attempts,omitempty,omitzero"`
