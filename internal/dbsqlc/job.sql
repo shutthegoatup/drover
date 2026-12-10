@@ -496,7 +496,7 @@ FROM tally AS t, clock AS c
 WHERE j.id = t.job_id AND j.state = 'pending'
 RETURNING j.id, j.state;
 
--- A slice of the jobs waited for, in key order after @after, and whether each has finished
+-- A slice of the jobs waited for, in key order after @after up to @until, and whether each has finished
 -- or no longer exists. The supervisor walks the dependency table with it, a slice a pass, to
 -- release jobs a settle left waiting: one by a drover that does not know dependencies,
 -- during a rolling deploy, or one in a REPEATABLE READ transaction, which cannot see a
@@ -513,7 +513,7 @@ FROM (
     FROM (
         SELECT d.depends_on_id
         FROM /* TEMPLATE: schema */job_dependency AS d
-        WHERE d.depends_on_id > @after::uuid
+        WHERE d.depends_on_id > @after::uuid AND d.depends_on_id <= @until::uuid
         ORDER BY d.depends_on_id
         LIMIT @max
     ) AS e
@@ -526,6 +526,14 @@ ORDER BY w.depends_on_id;
 
 -- Jobs of a queue that have finished while others still wait for them, to release before
 -- the queue's jobs are deleted and their outcome with them.
+-- The greatest key of a job waited for, where the release pass's sweep ends: ids are mostly
+-- UUIDv7, so new jobs waited for come after it and would otherwise keep the sweep going.
+-- name: DependencySweepEnd :one
+SELECT coalesce((
+    SELECT d.depends_on_id FROM /* TEMPLATE: schema */job_dependency AS d
+    ORDER BY d.depends_on_id DESC LIMIT 1
+), '00000000-0000-0000-0000-000000000000')::uuid;
+
 -- name: FinishedDependenciesOfQueue :many
 SELECT DISTINCT d.depends_on_id::uuid
 FROM /* TEMPLATE: schema */job_dependency AS d

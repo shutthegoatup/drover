@@ -52,7 +52,7 @@ type Supervisor struct {
 	// sweep is where the release pass reads the dependency table next.
 	sweep struct {
 		sync.Mutex
-		after uuid.UUID
+		after, until uuid.UUID
 	}
 }
 
@@ -84,7 +84,9 @@ const (
 	PassExpire  Pass = "expire"
 	PassCron    Pass = "cron"
 	PassRetain  Pass = "retain"
-	// PassRelease releases jobs left waiting for jobs that have already finished.
+	// PassRelease releases jobs left waiting for jobs that have already finished. Each pass
+	// reads the next BatchSize rows of what jobs wait for, so a job may take several passes
+	// to be reached.
 	PassRelease Pass = "release"
 )
 
@@ -199,13 +201,20 @@ var (
 
 // release reads the next slice of the dependency table and releases the jobs waiting on
 // those of it that finished without releasing them. A pass reads one slice, so its cost
-// does not grow with the number of jobs waiting; a full sweep takes as many passes as the
-// table has slices of BatchSize.
+// does not grow with the number of jobs waiting. A sweep ends at the greatest key the table
+// held when it began, so jobs sent waiting meanwhile cannot keep it from starting again.
 func (s *Supervisor) release(ctx context.Context) (int, error) {
 	s.sweep.Lock()
 	defer s.sweep.Unlock()
+	if s.sweep.after == (uuid.UUID{}) {
+		end, err := s.c.queries.DependencySweepEnd(ctx, s.c.conn())
+		if err != nil {
+			return 0, err
+		}
+		s.sweep.until = end
+	}
 	slice, err := s.c.queries.DependencySlice(ctx, s.c.conn(), dbsqlc.DependencySliceParams{
-		After: s.sweep.after, Max: int32(s.cfg.BatchSize),
+		After: s.sweep.after, Until: s.sweep.until, Max: int32(s.cfg.BatchSize),
 	})
 	if err != nil {
 		return 0, err
@@ -218,17 +227,23 @@ func (s *Supervisor) release(ctx context.Context) (int, error) {
 			finished = append(finished, w.DependsOnID)
 		}
 	}
+	changed := 0
+	if len(finished) > 0 {
+		err := s.c.inTx(ctx, func(tx templated) error {
+			var err error
+			changed, err = s.c.releaseCounting(ctx, tx, finished)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
 	if edges < s.cfg.BatchSize {
 		s.sweep.after = uuid.UUID{}
 	} else {
 		s.sweep.after = slice[len(slice)-1].DependsOnID
 	}
-	if len(finished) == 0 {
-		return 0, nil
-	}
-	return len(finished), s.c.inTx(ctx, func(tx templated) error {
-		return s.c.releaseDependents(ctx, tx, finished)
-	})
+	return changed, nil
 }
 
 // expire fails the attempts whose lease ran out. The rows stay locked from selection to

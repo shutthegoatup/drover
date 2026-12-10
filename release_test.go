@@ -85,6 +85,35 @@ func TestSupervisorReleasesInSlices(t *testing.T) {
 	wantState(t, c, later[0], StateAvailable)
 }
 
+// Jobs sent waiting while a sweep runs come after where it began, and must not keep it from
+// starting again to reach a job it has passed.
+func TestSupervisorSweepEndsWhileJobsArrive(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	pair := func() (parent, child uuid.UUID) {
+		t.Helper()
+		parent = send(t, c, "q", "parent").ID
+		return parent, send(t, c, "q", "child", DependsOn(parent)).ID
+	}
+	first, waits := pair()
+	pair()
+	pair()
+	s := NewSupervisor(c, SupervisorConfig{BatchSize: 2})
+	if err := s.RunOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	raw(t, "UPDATE "+c.Schema()+".job SET state = 'completed', finished_at = now() WHERE id = $1", first)
+	for range 10 {
+		pair()
+		pair()
+		if err := s.RunOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantState(t, c, waits, StateAvailable)
+}
+
 // A finished job others still wait for keeps its outcome until they are released: retention
 // leaves it, and deleting its queue releases them first.
 func TestWaitedForJobOutlivesDeletion(t *testing.T) {

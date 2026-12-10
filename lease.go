@@ -146,11 +146,19 @@ func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessa
 // finished or deleted, then those of the dependents it cancelled, one generation per
 // statement: each must see the edges sent while the one before waited for locks.
 func (c *Client) releaseDependents(ctx context.Context, tx templated, ids []uuid.UUID) error {
+	_, err := c.releaseCounting(ctx, tx, ids)
+	return err
+}
+
+// releaseCounting is releaseDependents, reporting how many jobs it changed.
+func (c *Client) releaseCounting(ctx context.Context, tx templated, ids []uuid.UUID) (int, error) {
+	changed := 0
 	for len(ids) > 0 {
 		rows, err := c.queries.ReleaseDependents(ctx, tx, dbsqlc.ReleaseDependentsParams{ID: ids, Now: c.clock()})
 		if err != nil {
-			return err
+			return changed, err
 		}
+		changed += len(rows)
 		ids = ids[:0:0]
 		for _, r := range rows {
 			if r.State == dbsqlc.JobStateCancelled {
@@ -158,7 +166,7 @@ func (c *Client) releaseDependents(ctx context.Context, tx templated, ids []uuid
 			}
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 // Failure says why an attempt failed.

@@ -14,7 +14,8 @@ CREATE TABLE /* TEMPLATE: schema */job_dependency (
 );
 
 -- Building it reads the whole job table, and writes to the table wait meanwhile. To avoid
--- that on a large table, run the same statement with CREATE INDEX CONCURRENTLY first; this
--- step then keeps that index.
+-- that on a large table, run MigrateTo(3), then this statement with CREATE INDEX
+-- CONCURRENTLY, then Migrate: this step keeps the index. If the concurrent build fails, it
+-- leaves an invalid index (pg_index.indisvalid is false) to drop before trying again.
 CREATE INDEX IF NOT EXISTS job_pending ON /* TEMPLATE: schema */job (queue, id)
 WHERE state = 'pending';

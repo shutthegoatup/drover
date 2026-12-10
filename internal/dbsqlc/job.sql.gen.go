@@ -431,9 +431,9 @@ FROM (
     FROM (
         SELECT d.depends_on_id
         FROM /* TEMPLATE: schema */job_dependency AS d
-        WHERE d.depends_on_id > $1::uuid
+        WHERE d.depends_on_id > $1::uuid AND d.depends_on_id <= $2::uuid
         ORDER BY d.depends_on_id
-        LIMIT $2
+        LIMIT $3
     ) AS e
     GROUP BY e.depends_on_id
 ) AS w
@@ -445,6 +445,7 @@ ORDER BY w.depends_on_id
 
 type DependencySliceParams struct {
 	After uuid.UUID
+	Until uuid.UUID
 	Max   int32
 }
 
@@ -454,7 +455,7 @@ type DependencySliceRow struct {
 	Finished    bool
 }
 
-// A slice of the jobs waited for, in key order after @after, and whether each has finished
+// A slice of the jobs waited for, in key order after @after up to @until, and whether each has finished
 // or no longer exists. The supervisor walks the dependency table with it, a slice a pass, to
 // release jobs a settle left waiting: one by a drover that does not know dependencies,
 // during a rolling deploy, or one in a REPEATABLE READ transaction, which cannot see a
@@ -462,7 +463,7 @@ type DependencySliceRow struct {
 // cannot make it long, and each job in it is looked up by its key in a LATERAL ... LIMIT 1
 // that the planner cannot turn into a join reading the whole job table.
 func (q *Queries) DependencySlice(ctx context.Context, db DBTX, arg DependencySliceParams) ([]DependencySliceRow, error) {
-	rows, err := db.Query(ctx, dependencySlice, arg.After, arg.Max)
+	rows, err := db.Query(ctx, dependencySlice, arg.After, arg.Until, arg.Max)
 	if err != nil {
 		return nil, err
 	}
@@ -479,6 +480,24 @@ func (q *Queries) DependencySlice(ctx context.Context, db DBTX, arg DependencySl
 		return nil, err
 	}
 	return items, nil
+}
+
+const dependencySweepEnd = `-- name: DependencySweepEnd :one
+SELECT coalesce((
+    SELECT d.depends_on_id FROM /* TEMPLATE: schema */job_dependency AS d
+    ORDER BY d.depends_on_id DESC LIMIT 1
+), '00000000-0000-0000-0000-000000000000')::uuid
+`
+
+// Jobs of a queue that have finished while others still wait for them, to release before
+// the queue's jobs are deleted and their outcome with them.
+// The greatest key of a job waited for, where the release pass's sweep ends: ids are mostly
+// UUIDv7, so new jobs waited for come after it and would otherwise keep the sweep going.
+func (q *Queries) DependencySweepEnd(ctx context.Context, db DBTX) (uuid.UUID, error) {
+	row := db.QueryRow(ctx, dependencySweepEnd)
+	var column_1 uuid.UUID
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const depth = `-- name: Depth :one
@@ -797,8 +816,6 @@ JOIN /* TEMPLATE: schema */job AS p ON p.id = d.depends_on_id
 WHERE p.queue = $1 AND p.state IN ('completed', 'failed', 'cancelled')
 `
 
-// Jobs of a queue that have finished while others still wait for them, to release before
-// the queue's jobs are deleted and their outcome with them.
 func (q *Queries) FinishedDependenciesOfQueue(ctx context.Context, db DBTX, queue string) ([]uuid.UUID, error) {
 	rows, err := db.Query(ctx, finishedDependenciesOfQueue, queue)
 	if err != nil {
