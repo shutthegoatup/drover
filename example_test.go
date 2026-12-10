@@ -197,16 +197,17 @@ func ExampleMiddleware() {
 	// Output: queue=thumbnails attempt=1 error=<nil>
 }
 
-// Hooks report what the worker does around its handlers, for metrics.
+// Hooks report what the worker does around its handlers, for metrics. They are called
+// from several goroutines at once, so count with something safe for that.
 func ExampleWorkerHooks() {
 	m := drovertest.NewMemory(drovertest.MemoryConfig{})
 	m.Add("thumbnails", Thumbnail{Photo: 42})
 
 	ctx, stop := context.WithCancel(context.Background())
 	w := drover.NewWorker(m, drover.WorkerConfig{Hooks: drover.WorkerHooks{
-		Settled: func(j *drover.RawJob, outcome drover.Outcome, ran time.Duration, err error) {
-			// Count by j.Queue and outcome; observe ran in a histogram.
-			fmt.Println(j.Queue, outcome)
+		Settled: func(s drover.SettleInfo) {
+			// Count by s.Job.Queue and s.Outcome; observe s.Ran in a histogram.
+			fmt.Println(s.Job.Queue, s.Outcome)
 			stop()
 		},
 	}})
@@ -248,8 +249,8 @@ func ExampleSupervisor() {
 	var c *drover.Client
 
 	s := drover.NewSupervisor(c, drover.SupervisorConfig{
-		OnPass: func(pass drover.Pass, rows int, took time.Duration, err error) {
-			// Count rows by pass; alert on err.
+		OnPass: func(p drover.PassInfo) {
+			// Count p.Rows by p.Pass; alert on p.Err.
 		},
 	})
 	if err := s.Run(ctx); err != nil {

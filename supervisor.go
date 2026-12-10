@@ -32,8 +32,9 @@ type SupervisorConfig struct {
 	// the supervisor tries again, as when its time zone is missing from this host. Default 1h.
 	ScheduleRetry time.Duration
 
-	// OnPass, if set, is called after each pass with the rows it changed, for metrics.
-	OnPass func(pass Pass, rows int, took time.Duration, err error)
+	// OnPass, if set, is called after each pass, for metrics. A pass that shutdown cut
+	// short is not reported.
+	OnPass func(PassInfo)
 
 	// Logger receives the supervisor's logs. Default: the client's.
 	Logger *slog.Logger
@@ -77,6 +78,15 @@ const (
 	PassCron    Pass = "cron"
 	PassRetain  Pass = "retain"
 )
+
+// PassInfo describes one supervisor pass.
+type PassInfo struct {
+	Pass Pass
+	// Rows is how many rows the pass changed.
+	Rows int
+	Took time.Duration
+	Err  error
+}
 
 // Run supervises until ctx is done, then returns nil. A failed pass is logged and tried
 // again at the next tick.
@@ -124,8 +134,12 @@ func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
 	for _, p := range passes {
 		started := time.Now()
 		n, err := p.run(ctx)
+		if err != nil && ctx.Err() != nil {
+			errs = append(errs, fmt.Errorf("drover: %s pass: %w", p.name, err))
+			break
+		}
 		if s.cfg.OnPass != nil {
-			s.cfg.OnPass(p.name, n, time.Since(started), err)
+			s.cfg.OnPass(PassInfo{Pass: p.name, Rows: n, Took: time.Since(started), Err: err})
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("drover: %s pass: %w", p.name, err))

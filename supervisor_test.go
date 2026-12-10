@@ -47,11 +47,11 @@ func TestOnPass(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	rows := map[Pass]int{}
-	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p Pass, n int, _ time.Duration, err error) {
-		if err != nil {
-			t.Errorf("%s pass: %v", p, err)
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+		if p.Err != nil {
+			t.Errorf("%s pass: %v", p.Pass, p.Err)
 		}
-		rows[p] += n
+		rows[p.Pass] += p.Rows
 	}})
 	send(t, c, "q", 1, After(time.Minute))
 	clock.Advance(time.Minute)
@@ -59,6 +59,16 @@ func TestOnPass(t *testing.T) {
 	want := map[Pass]int{PassPromote: 1, PassExpire: 0, PassCron: 0, PassRetain: 0}
 	if !maps.Equal(rows, want) {
 		t.Fatalf("passes reported %v, want %v", rows, want)
+	}
+
+	clear(rows)
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.RunOnce(stopped); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce on a done context: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("passes cut short by shutdown were reported: %v", rows)
 	}
 }
 

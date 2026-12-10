@@ -445,29 +445,32 @@ func TestWorkerHooks(t *testing.T) {
 		)
 		cfg := quietConfig()
 		cfg.Hooks = drover.WorkerHooks{
-			Fetched: func(queue string, jobs int, _ time.Duration, err error) {
+			Fetched: func(f drover.FetchInfo) {
 				mu.Lock()
 				defer mu.Unlock()
-				if queue != "q" || err != nil {
-					t.Errorf("Fetched(%q, err %v)", queue, err)
+				if f.Queue != "q" || f.Err != nil {
+					t.Errorf("Fetched(%q, err %v)", f.Queue, f.Err)
 				}
-				fetched += jobs
+				fetched += f.Jobs
 			},
-			Heartbeat: func(leases int, _ time.Duration, err error) {
+			Heartbeat: func(h drover.HeartbeatInfo) {
 				mu.Lock()
 				defer mu.Unlock()
-				if err != nil {
-					t.Errorf("Heartbeat: %v", err)
+				if h.Err != nil {
+					t.Errorf("Heartbeat: %v", h.Err)
 				}
-				beats += leases
+				beats += h.Leases
 			},
-			Settled: func(j *drover.RawJob, o drover.Outcome, _ time.Duration, err error) {
+			Settled: func(s drover.SettleInfo) {
 				mu.Lock()
 				defer mu.Unlock()
-				if err != nil {
-					t.Errorf("Settled(%s): %v", j.ID, err)
+				if s.Err != nil {
+					t.Errorf("Settled(%s): %v", s.Job.ID, s.Err)
 				}
-				outcomes[j.ID] = o
+				if snoozing := s.HandlerErr != nil; snoozing != (s.Job.ID == snoozed) {
+					t.Errorf("Settled(%s): handler error %v", s.Job.ID, s.HandlerErr)
+				}
+				outcomes[s.Job.ID] = s.Outcome
 			},
 		}
 		w := drover.NewWorker(m, cfg)
@@ -515,9 +518,7 @@ func TestWorkerHooksSettleLosesLease(t *testing.T) {
 			settled error
 		)
 		cfg := quietConfig()
-		cfg.Hooks.Settled = func(_ *drover.RawJob, o drover.Outcome, _ time.Duration, err error) {
-			outcome, settled = o, err
-		}
+		cfg.Hooks.Settled = func(s drover.SettleInfo) { outcome, settled = s.Outcome, s.Err }
 		w := drover.NewWorker(m, cfg)
 		w.Handle("q", func(context.Context, *drover.RawJob) error {
 			m.LoseLease(id)

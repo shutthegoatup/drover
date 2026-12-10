@@ -74,19 +74,48 @@ type WorkerConfig struct {
 
 // WorkerHooks observe what a worker does around its handlers; Middleware observes the
 // handlers themselves. Any hook may be nil. They are called on the worker's own
-// goroutines, so a hook that blocks holds the worker up.
+// goroutines, several at once, so a hook must be safe for concurrent use, and one that
+// blocks holds the worker up.
 type WorkerHooks struct {
-	// Fetched is called after each fetch, with the number of jobs it leased.
-	Fetched func(queue string, jobs int, took time.Duration, err error)
+	// Fetched is called after each fetch.
+	Fetched func(FetchInfo)
 
-	// Heartbeat is called after each renewal, with the number of leases it carried.
-	Heartbeat func(leases int, took time.Duration, err error)
+	// Heartbeat is called after each renewal, except one that shutdown cut short.
+	Heartbeat func(HeartbeatInfo)
 
 	// Settled is called once per attempt, after its handler returned and the job was
-	// settled. Ran is how long the handler ran; err is the settle's error, not the
-	// handler's. With an err other than ErrLeaseLost, outcome is what the worker tried
-	// to record, and the job stays leased until its lease runs out.
-	Settled func(job *RawJob, outcome Outcome, ran time.Duration, err error)
+	// settled.
+	Settled func(SettleInfo)
+}
+
+// FetchInfo describes one fetch.
+type FetchInfo struct {
+	Queue string
+	// Jobs is how many jobs the fetch leased.
+	Jobs int
+	Took time.Duration
+	Err  error
+}
+
+// HeartbeatInfo describes one renewal.
+type HeartbeatInfo struct {
+	// Leases is how many leases the renewal carried.
+	Leases int
+	Took   time.Duration
+	Err    error
+}
+
+// SettleInfo describes how an attempt ended.
+type SettleInfo struct {
+	Job     *RawJob
+	Outcome Outcome
+	// Ran is how long the handler ran, middleware included.
+	Ran time.Duration
+	// HandlerErr is what the handler returned.
+	HandlerErr error
+	// Err is the settle's error. With one other than ErrLeaseLost, Outcome is what the
+	// worker tried to record, and the job stays leased until its lease runs out.
+	Err error
 }
 
 // Outcome is how a worker ended an attempt.
@@ -304,7 +333,7 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 		jobs, err := w.t.Fetch(fetchCtx, r.queue, free)
 		cancel()
 		if hook := w.cfg.Hooks.Fetched; hook != nil {
-			hook(r.queue, len(jobs), time.Since(sent), err)
+			hook(FetchInfo{Queue: r.queue, Jobs: len(jobs), Took: time.Since(sent), Err: err})
 		}
 		if err != nil {
 			w.cfg.Logger.ErrorContext(base, "drover: fetch failed", "queue", r.queue, "error", err)
@@ -451,7 +480,7 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 		}
 	}
 	if hook := w.cfg.Hooks.Settled; hook != nil {
-		hook(job, outcome, ran, settleErr)
+		hook(SettleInfo{Job: job, Outcome: outcome, Ran: ran, HandlerErr: err, Err: settleErr})
 	}
 }
 
@@ -549,8 +578,8 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			if err == nil && len(ext) != len(beats) {
 				err = fmt.Errorf("drover: extend answered %d leases, sent %d", len(ext), len(beats))
 			}
-			if hook := w.cfg.Hooks.Heartbeat; hook != nil {
-				hook(len(beats), time.Since(now), err)
+			if hook := w.cfg.Hooks.Heartbeat; hook != nil && (err == nil || ctx.Err() == nil) {
+				hook(HeartbeatInfo{Leases: len(beats), Took: time.Since(now), Err: err})
 			}
 			w.mu.Lock()
 			for i, a := range live {
