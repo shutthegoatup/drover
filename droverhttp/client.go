@@ -166,7 +166,7 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 	}
 	req := wire.ExtendRequest{Leases: make([]wire.LeaseBeat, len(beats))}
 	for i, hb := range beats {
-		req.Leases[i] = wire.LeaseBeat{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress}
+		req.Leases[i] = wire.LeaseBeat{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress, Log: hb.Log, LogSeq: hb.LogSeq}
 	}
 	resp, err := c.api.ExtendLeasesWithResponse(ctx, req)
 	if err != nil {

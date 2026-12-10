@@ -71,7 +71,11 @@ func TestPlans(t *testing.T) {
 		FROM %[1]s.job CROSS JOIN generate_series(1, 2) AS a
 		WHERE state IN ('completed', 'failed', 'cancelled');
 		ANALYZE %[1]s.job;
+		INSERT INTO %[1]s.job_log (job_id, attempt, seq, at, log)
+		SELECT job_id, attempt, s, now(), 'a line of the log' FROM %[1]s.job_attempt
+		CROSS JOIN generate_series(0, 2) AS s;
 		ANALYZE %[1]s.job_attempt;
+		ANALYZE %[1]s.job_log;
 		ANALYZE %[1]s.job_dependency;
 		ANALYZE %[1]s.queue;`, s)
 	if _, err := p.Exec(ctx, load); err != nil {
@@ -117,7 +121,7 @@ func TestPlans(t *testing.T) {
 		walkPlan(plan, func(node map[string]any) {
 			rel, _ := node["Relation Name"].(string)
 			idx, _ := node["Index Name"].(string)
-			if rel != "job" && rel != "job_attempt" && !strings.HasPrefix(idx, "job_") {
+			if rel != "job" && rel != "job_attempt" && rel != "job_log" && !strings.HasPrefix(idx, "job_") {
 				return
 			}
 			kind, _ := node["Node Type"].(string)

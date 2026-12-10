@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.5.0",
+    "version": "0.6.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -514,6 +514,10 @@
             "items": {
               "$ref": "#/components/schemas/AttemptError"
             }
+          },
+          "history": {
+            "type": "boolean",
+            "description": "The job's queue keeps history, so the worker sends what its handler logs with its heartbeats."
           }
         }
       },
@@ -564,6 +568,15 @@
           },
           "progress": {
             "$ref": "#/components/schemas/AnyJSON"
+          },
+          "log": {
+            "type": "string",
+            "description": "The next chunk of what the attempt logged, kept once for each log_seq if the queue keeps history."
+          },
+          "log_seq": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The chunk's number, from 0 for each attempt."
           }
         }
       },

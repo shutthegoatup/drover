@@ -64,6 +64,9 @@ type Job[T any] struct {
 	// AttemptedBy is the worker that claimed the latest attempt (WorkerConfig.ID), if it
 	// named itself.
 	AttemptedBy string
+	// History reports that the job's queue keeps history, so its handler's log is kept. Only
+	// Fetch sets it.
+	History bool
 	// DeadlineAt is when the latest attempt's time limit runs out; zero without one.
 	DeadlineAt time.Time
 	// LeaseExpiresAt is when the running attempt loses the job without a heartbeat.
@@ -111,6 +114,14 @@ type Attempt struct {
 	Outcome   Outcome
 	Worker    string
 	Error     json.RawMessage
+	// Log is what its handler logged through Logger(ctx), up to WorkerConfig.MaxLog.
+	Log string
+}
+
+// AttemptLog returns what an attempt of the job has logged so far, as of its worker's last
+// heartbeat: for an attempt still running, which Attempts does not list.
+func (c *Client) AttemptLog(ctx context.Context, id uuid.UUID, attempt int) (string, error) {
+	return c.queries.AttemptLog(ctx, c.conn(), dbsqlc.AttemptLogParams{JobID: id, Attempt: int32(attempt)})
 }
 
 // Attempts returns the job's ended attempts, first first. It is empty for a job whose queue
@@ -129,6 +140,7 @@ func (c *Client) Attempts(ctx context.Context, id uuid.UUID) ([]Attempt, error) 
 			Outcome:   Outcome(r.Outcome),
 			Worker:    deref(r.Worker),
 			Error:     r.Error,
+			Log:       r.Log,
 		}
 	}
 	return out, nil

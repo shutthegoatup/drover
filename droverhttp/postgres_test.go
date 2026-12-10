@@ -118,6 +118,35 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Fatalf("origin errors = %+v, want both attempts'", errs)
 		}
 	})
+	t.Run("an attempt's log crosses the wire", func(t *testing.T) {
+		ctx := t.Context()
+		if err := c.DeclareQueue(ctx, "logged", drover.QueueConfig{History: true}); err != nil {
+			t.Fatal(err)
+		}
+		sent, err := c.Send(ctx, "logged", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}))
+		defer srv.Close()
+		hc, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, err := hc.Fetch(ctx, "logged", 1)
+		if err != nil || len(jobs) != 1 || !jobs[0].History {
+			t.Fatalf("fetched %+v, %v; want a job that keeps history", jobs, err)
+		}
+		// The first chunk is resent, as after a lost reply.
+		for i, chunk := range []string{"one\n", "one\n", "two\n"} {
+			if _, err := hc.Extend(ctx, drover.Heartbeat{Lease: jobs[0].Lease(), Log: chunk, LogSeq: i / 2}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := c.AttemptLog(ctx, sent.ID, 1); err != nil || got != "one\ntwo\n" {
+			t.Fatalf("log %q, %v; want each chunk once", got, err)
+		}
+	})
 	t.Run("sends are off by default", func(t *testing.T) {
 		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
 		req := httptest.NewRequest("POST", "/jobs", strings.NewReader(`{"jobs":[{"queue":"q","id":"`+uuid.NewV7().String()+`"}]}`))

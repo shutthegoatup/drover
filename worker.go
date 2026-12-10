@@ -78,6 +78,11 @@ type WorkerConfig struct {
 
 	// JobLogger receives what handlers log through Logger(ctx). Default Logger.
 	JobLogger *slog.Logger
+
+	// MaxLog bounds how much of each attempt's log is kept, for a queue with
+	// QueueConfig.History: what its handler logs through Logger(ctx) at Info and above.
+	// Default 64 KiB. Negative: none.
+	MaxLog int
 }
 
 // WorkerHooks observe what a worker does around its handlers; Middleware observes the
@@ -193,6 +198,9 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 	}
 	if cfg.JobLogger == nil {
 		cfg.JobLogger = cfg.Logger
+	}
+	if cfg.MaxLog == 0 {
+		cfg.MaxLog = 64 << 10
 	}
 	if cfg.ID == "" {
 		cfg.ID = defaultWorkerID()
@@ -413,6 +421,7 @@ type attempt struct {
 	expiresAt time.Time
 	progress  json.RawMessage
 	output    json.RawMessage
+	log       attemptLog
 }
 
 type attemptKey struct{}
@@ -489,10 +498,7 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	w.poke()
 
 	started := time.Now()
-	log := w.cfg.JobLogger.With(slog.Group("job",
-		slog.String("id", job.ID.String()), slog.String("queue", job.Queue),
-		slog.Int("attempt", job.Attempt), slog.String("worker", w.cfg.ID)))
-	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, log}), r, job)
+	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, w.jobLogger(a)}), r, job)
 	ran := time.Since(started)
 
 	w.mu.Lock()
@@ -505,10 +511,13 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	outcome, settleErr := OutcomeLeaseLost, error(nil)
 	if errors.Is(cause, ErrLeaseLost) {
 		w.cfg.Logger.WarnContext(base, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
-	} else if outcome, settleErr = w.settle(base, job.Lease(), err, cause, output); settleErr != nil {
-		w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
-		if errors.Is(settleErr, ErrLeaseLost) {
-			outcome = OutcomeLeaseLost
+	} else {
+		w.flushLog(base, a)
+		if outcome, settleErr = w.settle(base, job.Lease(), err, cause, output); settleErr != nil {
+			w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
+			if errors.Is(settleErr, ErrLeaseLost) {
+				outcome = OutcomeLeaseLost
+			}
 		}
 	}
 	if hook := w.cfg.Hooks.Settled; hook != nil {
@@ -599,6 +608,17 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			due = due || !now.Before(a.renewAt)
 			expiry = earliest(expiry, a.expiresAt)
 		}
+		chunks := make([]*logChunk, len(live))
+		if due {
+			budget := logPerBeat
+			for i, a := range live {
+				if c := a.log.chunk(budget); c != nil {
+					chunks[i] = c
+					beats[i].Log, beats[i].LogSeq = c.text, c.seq
+					budget -= len(c.text)
+				}
+			}
+		}
 		w.mu.Unlock()
 
 		if due {
@@ -615,6 +635,9 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			}
 			w.mu.Lock()
 			for i, a := range live {
+				if err == nil && chunks[i] != nil {
+					a.log.acked(chunks[i])
+				}
 				switch {
 				case !a.beating:
 				case err != nil:

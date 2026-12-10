@@ -196,6 +196,14 @@ type JobDependency struct {
 	Required    bool
 }
 
+type JobLog struct {
+	JobID   uuid.UUID
+	Attempt int32
+	Seq     int32
+	At      time.Time
+	Log     string
+}
+
 type Migration struct {
 	Version   int32
 	AppliedAt time.Time

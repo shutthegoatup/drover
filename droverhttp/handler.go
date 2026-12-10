@@ -369,6 +369,8 @@ func (s server) ExtendLeases(ctx context.Context, req wire.ExtendLeasesRequestOb
 		beats[i] = drover.Heartbeat{
 			Lease:    drover.Lease{Queue: l.Queue, ID: l.ID, Attempt: l.Attempt},
 			Progress: l.Progress,
+			Log:      l.Log,
+			LogSeq:   l.LogSeq,
 		}
 	}
 	ext, err := s.h.b.Extend(ctx, beats...)
