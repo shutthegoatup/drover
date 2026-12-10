@@ -420,6 +420,9 @@ failed AS (
     SET
         failures = j.failures + 1,
         error = t.error,
+        errors = coalesce(j.errors, '[]') || jsonb_build_array(
+            jsonb_build_object('attempt', j.attempt, 'at', c.now, 'error', t.error)
+        ),
         lease_expires_at = NULL,
         outcome = CASE WHEN @expired_only::boolean THEN 'expired' ELSE 'failed' END::/* TEMPLATE: schema */attempt_outcome,
         state = CASE
@@ -435,17 +438,17 @@ failed AS (
         AND j.state = 'running'
         AND (NOT @expired_only::boolean OR j.lease_expires_at <= c.now)
     RETURNING
-        j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.trace,
-        t.exhausted, t.dead_letter, t.dead_letter_id
+        j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.errors,
+        j.trace, t.exhausted, t.dead_letter, t.dead_letter_id
 ),
 dead AS (
     INSERT INTO /* TEMPLATE: schema */job (
         id, queue, state, priority, data, run_at, trace, origin_id, origin_queue, origin_error,
-        created_at
+        origin_errors, created_at
     )
     SELECT
         f.dead_letter_id, f.dead_letter, 'available', f.priority, f.data, c.now, f.trace, f.id,
-        f.queue, f.error, c.now
+        f.queue, f.error, f.errors, c.now
     FROM failed AS f
     CROSS JOIN clock AS c
     WHERE f.exhausted AND f.dead_letter IS NOT NULL

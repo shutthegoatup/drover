@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -502,6 +502,13 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          "errors": {
+            "type": "array",
+            "description": "The error of each failed attempt, oldest first. Servers before 0.4.0 leave it out.",
+            "items": {
+              "$ref": "#/components/schemas/AttemptError"
+            }
           }
         }
       },
@@ -522,6 +529,13 @@
           },
           "error": {
             "$ref": "#/components/schemas/AnyJSON"
+          },
+          "errors": {
+            "type": "array",
+            "description": "The error of each of the origin's failed attempts, oldest first. Servers before 0.4.0 leave it out.",
+            "items": {
+              "$ref": "#/components/schemas/AttemptError"
+            }
           }
         }
       },
@@ -853,6 +867,27 @@
           "duplicate": {
             "type": "boolean",
             "description": "No new job was added."
+          }
+        }
+      },
+      "AttemptError": {
+        "type": "object",
+        "description": "The error of one failed attempt: one its handler failed, or whose lease or time limit ran out.",
+        "required": [
+          "attempt",
+          "at"
+        ],
+        "properties": {
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the attempt failed, by the server's clock."
+          },
+          "error": {
+            "$ref": "#/components/schemas/AnyJSON"
           }
         }
       }

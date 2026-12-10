@@ -176,6 +176,56 @@ func TestFailRetryAfterOverridesBackoff(t *testing.T) {
 	}
 }
 
+func TestEveryFailedAttemptKeepsItsError(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "dead", QueueConfig{})
+	declare(t, c, "q", QueueConfig{MaxAttempts: 3, RetryDelay: -1, DeadLetter: "dead"})
+	sent := send(t, c, "q", 1)
+
+	failAt := []time.Time{clock.Now()}
+	if err := c.Fail(ctx, fetchOne(t, c, "q").Lease(), Failure{Error: json.RawMessage(`{"n": 1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	fetchOne(t, c, "q")
+	clock.Advance(2 * time.Minute)
+	failAt = append(failAt, clock.Now())
+	if err := NewSupervisor(c, SupervisorConfig{}).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	failAt = append(failAt, clock.Now())
+	if err := c.Fail(ctx, fetchOne(t, c, "q").Lease(), Failure{Error: json.RawMessage(`{"n": 3}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	j := getJob(t, c, sent.ID)
+	if j.State != StateFailed || len(j.Errors) != 3 {
+		t.Fatalf("job = %s with errors %+v, want failed with three", j.State, j.Errors)
+	}
+	for i, e := range j.Errors {
+		if e.Attempt != i+1 || !e.At.Equal(failAt[i]) {
+			t.Errorf("error %d = attempt %d at %v, want attempt %d at %v", i, e.Attempt, e.At, i+1, failAt[i])
+		}
+	}
+	if string(j.Errors[0].Error) != `{"n": 1}` || string(j.Errors[2].Error) != `{"n": 3}` || string(j.Error) != `{"n": 3}` {
+		t.Errorf("errors = %s, %s; latest %s", j.Errors[0].Error, j.Errors[2].Error, j.Error)
+	}
+	if len(j.Errors[1].Error) == 0 {
+		t.Error("the expired attempt recorded no error")
+	}
+	d := fetchOne(t, c, "dead")
+	if d.Origin == nil || !slices.EqualFunc(d.Origin.Errors, j.Errors, func(a, b AttemptError) bool {
+		return a.Attempt == b.Attempt && a.At.Equal(b.At) && string(a.Error) == string(b.Error)
+	}) {
+		t.Fatalf("dead letter's origin = %+v, want the origin's every error", d.Origin)
+	}
+	if len(d.Errors) != 0 {
+		t.Errorf("the dead letter has errors of its own: %+v", d.Errors)
+	}
+}
+
 func TestExhaustedJobGoesToDeadLetterQueue(t *testing.T) {
 	t.Parallel()
 	c, _ := newClient(t, Config{})

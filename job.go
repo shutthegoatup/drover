@@ -68,8 +68,11 @@ type Job[T any] struct {
 	FinishedAt     time.Time
 	Progress       json.RawMessage
 	Output         json.RawMessage
-	Error          json.RawMessage
-	Trace          json.RawMessage
+	// Error is the latest failed attempt's error, or why the job was cancelled.
+	Error json.RawMessage
+	// Errors is the error of each failed attempt, oldest first.
+	Errors []AttemptError
+	Trace  json.RawMessage
 	// Origin is set on a job in a dead-letter queue.
 	Origin *Origin
 }
@@ -83,6 +86,16 @@ type Origin struct {
 	Queue string
 	// Error is the error of the origin's last attempt.
 	Error json.RawMessage
+	// Errors is the error of each of the origin's failed attempts, oldest first.
+	Errors []AttemptError
+}
+
+// AttemptError is the error of one failed attempt: one its handler failed, or whose lease
+// or time limit ran out.
+type AttemptError struct {
+	Attempt int             `json:"attempt"`
+	At      time.Time       `json:"at"`
+	Error   json.RawMessage `json:"error"`
 }
 
 // Lease identifies an attempt: the job, and which claim of it. Every settle names one, and
@@ -132,12 +145,23 @@ func rawJob(r dbsqlc.Job) *RawJob {
 		Progress:       json.RawMessage(r.Progress),
 		Output:         json.RawMessage(r.Output),
 		Error:          json.RawMessage(r.Error),
+		Errors:         attemptErrors(r.Errors),
 		Trace:          json.RawMessage(r.Trace),
 	}
 	if r.OriginID != nil {
-		j.Origin = &Origin{ID: *r.OriginID, Queue: deref(r.OriginQueue), Error: json.RawMessage(r.OriginError)}
+		j.Origin = &Origin{
+			ID: *r.OriginID, Queue: deref(r.OriginQueue), Error: json.RawMessage(r.OriginError),
+			Errors: attemptErrors(r.OriginErrors),
+		}
 	}
 	return j
+}
+
+// attemptErrors decodes what only FailJobs writes, so it cannot fail but on a corrupt row.
+func attemptErrors(raw []byte) []AttemptError {
+	var errs []AttemptError
+	_ = json.Unmarshal(raw, &errs)
+	return errs
 }
 
 func rawJobs(rows []dbsqlc.Job) []*RawJob {

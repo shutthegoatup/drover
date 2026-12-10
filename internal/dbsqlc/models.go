@@ -175,6 +175,8 @@ type Job struct {
 	Trace          []byte
 	DependsOn      []uuid.UUID
 	Waiting        int32
+	Errors         []byte
+	OriginErrors   []byte
 }
 
 type JobDependency struct {

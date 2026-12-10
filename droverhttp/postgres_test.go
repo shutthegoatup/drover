@@ -80,6 +80,44 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Fatalf("fetched %+v, want the child depending on %s", jobs, parent.ID)
 		}
 	})
+	t.Run("attempt errors cross the wire", func(t *testing.T) {
+		ctx := t.Context()
+		if err := c.DeclareQueue(ctx, "dead", drover.QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DeclareQueue(ctx, "flaky", drover.QueueConfig{MaxAttempts: 2, RetryDelay: -1, DeadLetter: "dead"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Send(ctx, "flaky", 1); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}))
+		defer srv.Close()
+		hc, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := range 2 {
+			jobs, err := hc.Fetch(ctx, "flaky", 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("attempt %d: fetched %d jobs, %v", n+1, len(jobs), err)
+			}
+			if len(jobs[0].Errors) != n {
+				t.Fatalf("attempt %d carries %d errors, want %d", n+1, len(jobs[0].Errors), n)
+			}
+			if err := hc.Fail(ctx, jobs[0].Lease(), drover.Failure{Error: json.RawMessage(fmt.Sprintf(`{"n": %d}`, n+1))}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dead, err := hc.Fetch(ctx, "dead", 1)
+		if err != nil || len(dead) != 1 || dead[0].Origin == nil {
+			t.Fatalf("fetched %+v, %v; want the dead letter", dead, err)
+		}
+		errs := dead[0].Origin.Errors
+		if len(errs) != 2 || errs[1].Attempt != 2 || strings.ReplaceAll(string(errs[1].Error), " ", "") != `{"n":2}` || errs[1].At.IsZero() {
+			t.Fatalf("origin errors = %+v, want both attempts'", errs)
+		}
+	})
 	t.Run("sends are off by default", func(t *testing.T) {
 		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
 		req := httptest.NewRequest("POST", "/jobs", strings.NewReader(`{"jobs":[{"queue":"q","id":"`+uuid.NewV7().String()+`"}]}`))
