@@ -1958,3 +1958,50 @@ func (q *Queries) RetryJob(ctx context.Context, db DBTX, arg RetryJobParams) (Jo
 	)
 	return i, err
 }
+
+const setJobPriority = `-- name: SetJobPriority :one
+UPDATE /* TEMPLATE: schema */job AS j
+SET priority = $1::integer
+WHERE j.id = $2 AND j.state IN ('pending', 'scheduled', 'available', 'running')
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting
+`
+
+type SetJobPriorityParams struct {
+	Priority int32
+	ID       uuid.UUID
+}
+
+func (q *Queries) SetJobPriority(ctx context.Context, db DBTX, arg SetJobPriorityParams) (Job, error) {
+	row := db.QueryRow(ctx, setJobPriority, arg.Priority, arg.ID)
+	var i Job
+	err := row.Scan(
+		&i.ID,
+		&i.RunAt,
+		&i.CreatedAt,
+		&i.AttemptedAt,
+		&i.DeadlineAt,
+		&i.LeaseExpiresAt,
+		&i.FinishedAt,
+		&i.UniqueSlot,
+		&i.OriginID,
+		&i.Priority,
+		&i.Attempt,
+		&i.Failures,
+		&i.MaxAttempts,
+		&i.State,
+		&i.Outcome,
+		&i.UniqueScope,
+		&i.Queue,
+		&i.Key,
+		&i.OriginQueue,
+		&i.Data,
+		&i.Progress,
+		&i.Output,
+		&i.Error,
+		&i.OriginError,
+		&i.Trace,
+		&i.DependsOn,
+		&i.Waiting,
+	)
+	return i, err
+}
