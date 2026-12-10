@@ -144,6 +144,15 @@ func fetch(t testing.TB, c *Client, queue string, n int) []*RawJob {
 	return jobs
 }
 
+func fetchOne(t testing.TB, c *Client, queue string) *RawJob {
+	t.Helper()
+	jobs := fetch(t, c, queue, 1)
+	if len(jobs) != 1 {
+		t.Fatalf("fetched %d jobs from %q, want 1", len(jobs), queue)
+	}
+	return jobs[0]
+}
+
 func getJob(t testing.TB, c *Client, id uuid.UUID) *RawJob {
 	t.Helper()
 	j, err := c.GetJob(t.Context(), id)

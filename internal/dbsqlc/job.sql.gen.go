@@ -335,6 +335,7 @@ doomed AS (
             AND d.state IN ('completed', 'failed', 'cancelled')
             AND d.finished_at <= c.now - q.retention
         LIMIT $2
+        FOR UPDATE OF d SKIP LOCKED
     ) AS f
     WHERE q.retention IS NOT NULL
     LIMIT $2
@@ -406,6 +407,7 @@ FROM /* TEMPLATE: schema */job AS j
 CROSS JOIN clock AS c
 WHERE j.state = 'running' AND j.lease_expires_at <= c.now
 LIMIT $1
+FOR UPDATE OF j SKIP LOCKED
 `
 
 type ExpiredLeasesParams struct {
@@ -468,6 +470,7 @@ WHERE j.id = i.id
     AND q.name = j.queue
 RETURNING
     j.id,
+    j.attempt,
     (j.lease_expires_at - c.now)::interval AS lease_left,
     (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
     coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left
@@ -483,6 +486,7 @@ type ExtendLeasesParams struct {
 
 type ExtendLeasesRow struct {
 	ID           uuid.UUID
+	Attempt      int32
 	LeaseLeft    time.Duration
 	HasDeadline  bool
 	DeadlineLeft time.Duration
@@ -505,6 +509,7 @@ func (q *Queries) ExtendLeases(ctx context.Context, db DBTX, arg ExtendLeasesPar
 		var i ExtendLeasesRow
 		if err := rows.Scan(
 			&i.ID,
+			&i.Attempt,
 			&i.LeaseLeft,
 			&i.HasDeadline,
 			&i.DeadlineLeft,
@@ -951,6 +956,7 @@ UNION ALL
     ORDER BY b.priority DESC, b.run_at, b.id
     LIMIT $1::integer
 )
+ORDER BY priority DESC, run_at, id
 LIMIT $1::integer
 `
 
@@ -1293,7 +1299,10 @@ SET
     state = 'available',
     run_at = c.now,
     finished_at = NULL,
-    max_attempts = greatest(coalesce(j.max_attempts, q.max_attempts), j.failures + 1)
+    max_attempts = CASE
+        WHEN j.failures >= coalesce(j.max_attempts, q.max_attempts) THEN j.failures + 1
+        ELSE j.max_attempts
+    END
 FROM /* TEMPLATE: schema */queue AS q, clock AS c
 WHERE j.id = $1 AND j.state IN ('failed', 'cancelled') AND q.name = j.queue
 RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace

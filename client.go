@@ -171,7 +171,3 @@ func (t templated) Query(ctx context.Context, query string, args ...any) (pgx.Ro
 func (t templated) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
 	return t.db.QueryRow(ctx, t.sql.rewrite(query), args...)
 }
-
-func (t templated) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
-	return t.db.SendBatch(ctx, b)
-}

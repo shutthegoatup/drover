@@ -160,23 +160,37 @@ func TestPutScheduleKeepsNextRunUnlessTimingChanges(t *testing.T) {
 	if daily := put("0 0 * * *", json.RawMessage(`2`)); daily.Equal(hourly) {
 		t.Error("changing the expression kept the old next run")
 	}
-	if ok, err := c.DeleteSchedule(ctx, "s"); !ok || err != nil {
-		t.Fatalf("DeleteSchedule = %v, %v", ok, err)
+	if err := c.DeleteSchedule(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteSchedule(ctx, "s"); !errors.Is(err, ErrScheduleNotFound) {
+		t.Fatalf("deleting twice: err = %v, want ErrScheduleNotFound", err)
 	}
 }
 
 func TestPutScheduleRejects(t *testing.T) {
 	t.Parallel()
 	c, _ := newClient(t, Config{})
-	for _, s := range []Schedule{
-		{Name: "", Queue: "q", Cron: "* * * * *"},
-		{Name: "s", Queue: "q", Cron: "not cron"},
-		{Name: "s", Queue: "q", Cron: "* * * * *", TimeZone: "Mars/Olympus"},
-		{Name: "s", Queue: "q", Cron: "0 0 30 2 *"},
-	} {
-		if err := c.PutSchedule(t.Context(), s); err == nil {
-			t.Errorf("%+v was accepted", s)
-		}
+	data := json.RawMessage(`{}`)
+	tests := []struct {
+		name string
+		s    Schedule
+	}{
+		{"no name", Schedule{Queue: "q", Cron: "* * * * *", Data: data}},
+		{"bad cron", Schedule{Name: "s", Queue: "q", Cron: "not cron", Data: data}},
+		{"unknown zone", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", TimeZone: "Mars/Olympus", Data: data}},
+		{"never runs", Schedule{Name: "s", Queue: "q", Cron: "0 0 30 2 *", Data: data}},
+		{"bad data", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Data: json.RawMessage(`{`)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := c.PutSchedule(t.Context(), tt.s); err == nil {
+				t.Errorf("%+v was accepted", tt.s)
+			}
+		})
+	}
+	if err := c.PutSchedule(t.Context(), Schedule{Name: "s", Queue: "q", Cron: "* * * * *"}); err != nil {
+		t.Errorf("a schedule with no data: %v", err)
 	}
 }
 
@@ -193,11 +207,11 @@ func TestHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]time.Duration{}
+	got := map[Pass]time.Duration{}
 	for _, p := range h {
 		got[p.Pass] = p.Age
 	}
-	for _, pass := range []string{PassPromote, PassExpire, PassCron, PassRetain} {
+	for _, pass := range []Pass{PassPromote, PassExpire, PassCron, PassRetain} {
 		if got[pass] != time.Minute {
 			t.Errorf("%s: age %v, want 1m", pass, got[pass])
 		}
@@ -227,4 +241,45 @@ func TestScheduleToMissingQueueSkips(t *testing.T) {
 	runOnce(t, s)
 	clock.Advance(time.Minute)
 	runOnce(t, s)
+	scheds, err := c.Schedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := clock.Now().Add(time.Minute); !scheds[0].NextRunAt.Equal(want) {
+		t.Fatalf("next run = %s, want %s", scheds[0].NextRunAt, want)
+	}
+}
+
+// A schedule whose zone this host lacks waits ScheduleRetry, and does not hold up others.
+func TestBrokenScheduleBacksOff(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	if err := c.PutSchedule(ctx, Schedule{Name: "good", Queue: "q", Cron: "* * * * *"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pool(t).Exec(ctx, `INSERT INTO `+c.Schema()+`.schedule
+		(name, queue, cron, time_zone, priority, data, created_at, updated_at)
+		VALUES ('broken', 'q', '* * * * *', 'Mars/Olympus', 0, '{}', now(), now())`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewSupervisor(c, SupervisorConfig{BatchSize: 1, ScheduleRetry: 30 * time.Minute})
+	runOnce(t, s)
+	runOnce(t, s)
+	next := map[string]time.Time{}
+	scheds, err := c.Schedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range scheds {
+		next[sc.Name] = sc.NextRunAt
+	}
+	if want := clock.Now().Add(30 * time.Minute); !next["broken"].Equal(want) {
+		t.Errorf("broken schedule's next run = %s, want %s", next["broken"], want)
+	}
+	if want := clock.Now().Add(time.Minute); !next["good"].Equal(want) {
+		t.Errorf("good schedule's next run = %s, want %s", next["good"], want)
+	}
 }

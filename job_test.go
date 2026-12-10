@@ -117,9 +117,11 @@ func TestListJobsRejects(t *testing.T) {
 		{StateAvailable, ListOptions{Limit: -1}},
 		{"lost", ListOptions{}},
 	} {
-		if _, err := c.ListJobs(t.Context(), "q", tt.state, tt.opts); err == nil {
-			t.Errorf("ListJobs(%s, %+v) succeeded", tt.state, tt.opts)
-		}
+		t.Run(string(tt.state), func(t *testing.T) {
+			if _, err := c.ListJobs(t.Context(), "q", tt.state, tt.opts); err == nil {
+				t.Errorf("ListJobs(%s, %+v) succeeded", tt.state, tt.opts)
+			}
+		})
 	}
 }
 
@@ -150,7 +152,7 @@ func TestReleaseNowIsReady(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	send(t, c, "q", 1)
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	if err := c.Release(t.Context(), j.Lease(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +168,7 @@ func TestRetryJob(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{MaxAttempts: 1})
 	sent := send(t, c, "q", 1)
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	if err := c.Fail(ctx, j.Lease(), Failure{}); err != nil {
 		t.Fatal(err)
 	}
@@ -238,5 +240,27 @@ func TestRetryAtOnceRoundTrips(t *testing.T) {
 	}
 	if dead.Config.DeadLetter != "" {
 		t.Fatalf("the default dead-letter queue is its own: %+v", dead.Config)
+	}
+}
+
+// Retrying a job whose budget is not spent leaves its budget to the queue.
+func TestRetryJobKeepsQueueBudget(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{MaxAttempts: 3})
+	sent := send(t, c, "q", 1)
+	if _, err := c.CancelJob(ctx, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := c.RetryJob(ctx, sent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.MaxAttempts != 0 {
+		t.Fatalf("MaxAttempts = %d, want 0 (the queue's)", retried.MaxAttempts)
+	}
+	if _, err := c.RetryJob(ctx, sent.ID); !errors.Is(err, ErrJobState) {
+		t.Fatalf("retrying an available job: err = %v, want ErrJobState", err)
 	}
 }

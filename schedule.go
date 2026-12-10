@@ -54,10 +54,13 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	})
 }
 
-// DeleteSchedule deletes the schedule; it reports whether there was one.
-func (c *Client) DeleteSchedule(ctx context.Context, name string) (bool, error) {
+// DeleteSchedule deletes the schedule.
+func (c *Client) DeleteSchedule(ctx context.Context, name string) error {
 	n, err := c.queries.DeleteSchedule(ctx, c.conn(), name)
-	return n > 0, err
+	if err == nil && n == 0 {
+		err = fmt.Errorf("%w: %q", ErrScheduleNotFound, name)
+	}
+	return err
 }
 
 // Schedules returns every schedule, by name.

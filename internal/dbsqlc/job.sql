@@ -189,6 +189,7 @@ WHERE j.id = i.id
     AND q.name = j.queue
 RETURNING
     j.id,
+    j.attempt,
     (j.lease_expires_at - c.now)::interval AS lease_left,
     (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
     coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left;
@@ -346,7 +347,10 @@ SET
     state = 'available',
     run_at = c.now,
     finished_at = NULL,
-    max_attempts = greatest(coalesce(j.max_attempts, q.max_attempts), j.failures + 1)
+    max_attempts = CASE
+        WHEN j.failures >= coalesce(j.max_attempts, q.max_attempts) THEN j.failures + 1
+        ELSE j.max_attempts
+    END
 FROM /* TEMPLATE: schema */queue AS q, clock AS c
 WHERE j.id = @id AND j.state IN ('failed', 'cancelled') AND q.name = j.queue
 RETURNING j.*;
@@ -390,6 +394,7 @@ UNION ALL
     ORDER BY b.priority DESC, b.run_at, b.id
     LIMIT @max::integer
 )
+ORDER BY priority DESC, run_at, id
 LIMIT @max::integer;
 
 -- job_scheduled holds every queue's deferred jobs, so this reads past other queues' rows.
@@ -449,7 +454,8 @@ SELECT j.id, j.queue, j.attempt, (j.deadline_at IS NOT NULL AND j.deadline_at <=
 FROM /* TEMPLATE: schema */job AS j
 CROSS JOIN clock AS c
 WHERE j.state = 'running' AND j.lease_expires_at <= c.now
-LIMIT @max;
+LIMIT @max
+FOR UPDATE OF j SKIP LOCKED;
 
 -- name: PromoteJobs :execrows
 WITH clock AS (
@@ -484,6 +490,7 @@ doomed AS (
             AND d.state IN ('completed', 'failed', 'cancelled')
             AND d.finished_at <= c.now - q.retention
         LIMIT @max
+        FOR UPDATE OF d SKIP LOCKED
     ) AS f
     WHERE q.retention IS NOT NULL
     LIMIT @max

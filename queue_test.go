@@ -42,7 +42,7 @@ func TestQueueSettingsApplyToWaitingJobs(t *testing.T) {
 	declare(t, c, "q", QueueConfig{Lease: time.Minute})
 	send(t, c, "q", 1)
 	declare(t, c, "q", QueueConfig{Lease: 5 * time.Minute})
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	if got := j.LeaseExpiresAt.Sub(j.AttemptedAt); got != 5*time.Minute {
 		t.Fatalf("lease = %v, want the updated 5m", got)
 	}
@@ -107,10 +107,12 @@ func TestDeclareQueueRejects(t *testing.T) {
 		{"unknown backoff", "q", QueueConfig{Backoff: 9}, nil},
 	}
 	for _, tt := range tests {
-		err := c.DeclareQueue(ctx, tt.queue, tt.cfg)
-		if err == nil || (tt.is != nil && !errors.Is(err, tt.is)) {
-			t.Errorf("%s: err = %v", tt.name, err)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			err := c.DeclareQueue(ctx, tt.queue, tt.cfg)
+			if err == nil || (tt.is != nil && !errors.Is(err, tt.is)) {
+				t.Errorf("err = %v", err)
+			}
+		})
 	}
 }
 
@@ -132,8 +134,8 @@ func TestMigrate(t *testing.T) {
 func TestMigrateRace(t *testing.T) {
 	t.Parallel()
 	p := pool(t)
-	c, _ := newClient(t, Config{Schema: "drover_test_race"})
-	if _, err := p.Exec(t.Context(), "DROP SCHEMA drover_test_race CASCADE"); err != nil {
+	c, _ := newClient(t, Config{})
+	if _, err := p.Exec(t.Context(), "DROP SCHEMA "+c.Schema()+" CASCADE"); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup

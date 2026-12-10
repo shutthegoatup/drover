@@ -129,7 +129,7 @@ func TestUniqueScopes(t *testing.T) {
 				}
 			}
 			check("queued", tt.queued)
-			j := fetch(t, c, "q", 1)[0]
+			j := fetchOne(t, c, "q")
 			if j.ID != first.ID {
 				t.Fatal("fetched the wrong job")
 			}
@@ -181,7 +181,7 @@ func TestRetriedJobLeavesQueuedKey(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	send(t, c, "q", 1, UniqueWhileQueued("k"))
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	if err := c.Fail(t.Context(), j.Lease(), Failure{}); err != nil {
 		t.Fatal(err)
 	}
@@ -272,8 +272,34 @@ func TestSendRejects(t *testing.T) {
 		{"negative attempts", "q", 1, []SendOption{MaxAttempts(-1)}},
 	}
 	for _, tt := range tests {
-		if _, err := c.Send(t.Context(), tt.queue, tt.data, tt.opts...); err == nil {
-			t.Errorf("%s: sent", tt.name)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := c.Send(t.Context(), tt.queue, tt.data, tt.opts...); err == nil {
+				t.Error("sent")
+			}
+		})
+	}
+	if _, err := c.Send(t.Context(), "missing", 1); !errors.Is(err, ErrQueueNotFound) {
+		t.Errorf("unknown queue: err = %v, want ErrQueueNotFound", err)
+	}
+}
+
+func TestDebounceWithExistingID(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	first := send(t, c, "q", 1)
+	again := send(t, c, "q", 2, ID(first.ID), Debounce("k"))
+	if !again.Duplicate {
+		t.Fatalf("a debounced send with a taken id = %+v, want a duplicate", again)
+	}
+}
+
+func TestSendNilRawMessageIsNull(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	sent := send(t, c, "q", json.RawMessage(nil))
+	if j := getJob(t, c, sent.ID); string(j.Data) != "null" {
+		t.Fatalf("data = %s, want null", j.Data)
 	}
 }

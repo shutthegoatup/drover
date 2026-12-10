@@ -1,11 +1,13 @@
 package drover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 	"uuid"
 
@@ -37,7 +39,25 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	if !gate.QueueExists {
 		return nil, fmt.Errorf("%w: %q", ErrQueueNotFound, queue)
 	}
-	return rawJobs(rows), nil
+	jobs := rawJobs(rows)
+	slices.SortFunc(jobs, fetchOrder)
+	return jobs, nil
+}
+
+func fetchOrder(a, b *RawJob) int {
+	return cmp.Or(
+		cmp.Compare(b.Priority, a.Priority),
+		a.RunAt.Compare(b.RunAt),
+		a.ID.Compare(b.ID),
+	)
+}
+
+// checkJSON reports whether raw, unless empty, is valid JSON.
+func checkJSON(what string, raw json.RawMessage) error {
+	if len(raw) > 0 && !json.Valid(raw) {
+		return fmt.Errorf("drover: %s is not valid JSON", what)
+	}
+	return nil
 }
 
 // Heartbeat extends a lease, and records the attempt's progress if Progress is set.
@@ -66,6 +86,9 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 	}
 	arg := dbsqlc.ExtendLeasesParams{Now: c.clock()}
 	for _, hb := range beats {
+		if err := checkJSON("progress", hb.Progress); err != nil {
+			return nil, err
+		}
 		arg.ID = append(arg.ID, hb.Lease.ID)
 		arg.Queue = append(arg.Queue, hb.Lease.Queue)
 		arg.Attempt = append(arg.Attempt, int32(hb.Lease.Attempt))
@@ -75,15 +98,19 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 	if err != nil {
 		return nil, err
 	}
-	held := make(map[uuid.UUID]dbsqlc.ExtendLeasesRow, len(rows))
+	type attempt struct {
+		id uuid.UUID
+		n  int
+	}
+	held := make(map[attempt]dbsqlc.ExtendLeasesRow, len(rows))
 	for _, r := range rows {
-		held[r.ID] = r
+		held[attempt{r.ID, int(r.Attempt)}] = r
 	}
 	out := make([]Extension, len(beats))
 	for i, hb := range beats {
 		out[i].Lease = hb.Lease
 		// A lease capped by a passed deadline is renewed to nothing: the attempt is over.
-		if r, ok := held[hb.Lease.ID]; ok && r.LeaseLeft > 0 {
+		if r, ok := held[attempt{hb.Lease.ID, hb.Lease.Attempt}]; ok && r.LeaseLeft > 0 {
 			out[i].Held = true
 			out[i].LeaseLeft = r.LeaseLeft
 			if r.HasDeadline {
@@ -96,6 +123,9 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 
 // Complete ends the attempt's job successfully, recording output, which may be nil.
 func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessage) error {
+	if err := checkJSON("output", output); err != nil {
+		return err
+	}
 	n, err := c.queries.CompleteJob(ctx, c.conn(), dbsqlc.CompleteJobParams{
 		Output: output, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
 	})
@@ -121,6 +151,9 @@ func ErrorJSON(err error) json.RawMessage {
 // Fail records a failed attempt. The job runs again after the retry delay or, with its
 // attempts spent, fails for good, sending a copy to the queue's dead-letter queue.
 func (c *Client) Fail(ctx context.Context, lease Lease, f Failure) error {
+	if err := checkJSON("error", f.Error); err != nil {
+		return err
+	}
 	rows, err := c.queries.FailJobs(ctx, c.conn(), dbsqlc.FailJobsParams{
 		Now:           c.clock(),
 		ID:            []uuid.UUID{lease.ID},
@@ -146,6 +179,9 @@ func (c *Client) Release(ctx context.Context, lease Lease, delay time.Duration) 
 // Cancel ends the attempt's job for good, without retrying it. Reason, which may be nil,
 // is stored as the job's error.
 func (c *Client) Cancel(ctx context.Context, lease Lease, reason json.RawMessage) error {
+	if err := checkJSON("reason", reason); err != nil {
+		return err
+	}
 	n, err := c.queries.CancelLease(ctx, c.conn(), dbsqlc.CancelLeaseParams{
 		Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
 	})

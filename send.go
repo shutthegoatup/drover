@@ -174,6 +174,9 @@ func (c *Client) message(msg Message) (prepared, error) {
 
 func encode(v any) ([]byte, error) {
 	if raw, ok := v.(json.RawMessage); ok {
+		if raw == nil {
+			return []byte("null"), nil
+		}
 		if !json.Valid(raw) {
 			return nil, errors.New("invalid JSON")
 		}
@@ -258,6 +261,9 @@ func (c *Client) debounce(ctx context.Context, m prepared, trace []byte) (Sent, 
 		Delay:       o.delay,
 	})
 	switch {
+	case pgCode(err) == uniqueViolation:
+		// The key's conflict is handled in SQL; this is a job with the same id.
+		return Sent{Duplicate: true}, nil
 	case err != nil:
 		return Sent{}, err
 	case !r.QueueExists:

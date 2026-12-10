@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 //go:embed migrations/*.sql
@@ -49,7 +51,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	schema := strings.TrimSuffix(c.sql.prefix, ".")
+	schema := pgx.Identifier{c.schema}.Sanitize()
 	return c.inTx(ctx, func(tx templated) error {
 		if _, err := tx.db.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "drover.migrate."+c.schema); err != nil {
 			return err

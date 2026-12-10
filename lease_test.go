@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -52,7 +54,7 @@ func TestSettleIsFenced(t *testing.T) {
 	declare(t, c, "q", QueueConfig{})
 	declare(t, c, "other", QueueConfig{})
 	send(t, c, "q", 1)
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 
 	stale := j.Lease()
 	stale.Attempt--
@@ -92,18 +94,20 @@ func TestRepeatedSettle(t *testing.T) {
 	declare(t, c, "q", QueueConfig{})
 	for first, settle := range settles {
 		for second, again := range settles {
-			send(t, c, "q", 1)
-			l := fetch(t, c, "q", 1)[0].Lease()
-			if err := settle(c, l); err != nil {
-				t.Fatalf("%s: %v", first, err)
-			}
-			err := again(c, l)
-			if first == second && err != nil {
-				t.Errorf("%s repeated: %v", first, err)
-			}
-			if first != second && !errors.Is(err, ErrLeaseLost) {
-				t.Errorf("%s after %s: err = %v, want ErrLeaseLost", second, first, err)
-			}
+			t.Run(first+" then "+second, func(t *testing.T) {
+				send(t, c, "q", 1)
+				l := fetchOne(t, c, "q").Lease()
+				if err := settle(c, l); err != nil {
+					t.Fatal(err)
+				}
+				err := again(c, l)
+				if first == second && err != nil {
+					t.Errorf("repeated: %v", err)
+				}
+				if first != second && !errors.Is(err, ErrLeaseLost) {
+					t.Errorf("err = %v, want ErrLeaseLost", err)
+				}
+			})
 		}
 	}
 }
@@ -113,7 +117,7 @@ func TestFailAfterExpiryIsLost(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{Lease: time.Minute})
 	send(t, c, "q", 1)
-	l := fetch(t, c, "q", 1)[0].Lease()
+	l := fetchOne(t, c, "q").Lease()
 	clock.Advance(time.Minute)
 	runOnce(t, NewSupervisor(c, SupervisorConfig{}))
 	if err := c.Fail(t.Context(), l, Failure{}); !errors.Is(err, ErrLeaseLost) {
@@ -131,7 +135,7 @@ func TestFailRetriesWithBackoff(t *testing.T) {
 	// Failure n waits RetryDelay·2ⁿ⁻¹ plus up to as much again, capped at RetryDelayMax.
 	bounds := [][2]time.Duration{{10 * time.Second, 20 * time.Second}, {20 * time.Second, 25 * time.Second}}
 	for i, b := range bounds {
-		j := fetch(t, c, "q", 1)[0]
+		j := fetchOne(t, c, "q")
 		if err := c.Fail(t.Context(), j.Lease(), Failure{Error: ErrorJSON(errors.New("boom"))}); err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +153,7 @@ func TestFailRetriesWithBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	if err := c.Fail(t.Context(), j.Lease(), Failure{}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +167,7 @@ func TestFailRetryAfterOverridesBackoff(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	send(t, c, "q", 1)
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	if err := c.Fail(t.Context(), j.Lease(), Failure{RetryAfter: 3 * time.Minute}); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +182,7 @@ func TestExhaustedJobGoesToDeadLetterQueue(t *testing.T) {
 	declare(t, c, "dead", QueueConfig{})
 	declare(t, c, "q", QueueConfig{MaxAttempts: 1, DeadLetter: "dead"})
 	sent := send(t, c, "q", map[string]string{"photo": "a.jpg"}, Priority(4))
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	reason := json.RawMessage(`{"message":"corrupt"}`)
 	if err := c.Fail(t.Context(), j.Lease(), Failure{Error: reason}); err != nil {
 		t.Fatal(err)
@@ -210,7 +214,7 @@ func TestReleaseKeepsBudget(t *testing.T) {
 	send(t, c, "q", 1)
 	s := NewSupervisor(c, SupervisorConfig{})
 
-	first := fetch(t, c, "q", 1)[0]
+	first := fetchOne(t, c, "q")
 	if err := c.Release(t.Context(), first.Lease(), time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +225,7 @@ func TestReleaseKeepsBudget(t *testing.T) {
 	if err := s.RunOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	second := fetch(t, c, "q", 1)[0]
+	second := fetchOne(t, c, "q")
 	if second.Attempt != 2 {
 		t.Fatalf("second claim is attempt %d, want 2", second.Attempt)
 	}
@@ -274,7 +278,7 @@ func TestHeartbeatIsHOTUpdate(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	send(t, c, "q", 1)
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 
 	// A connection's pending statistics include its earlier transactions, so measure on a
 	// fresh one.
@@ -308,7 +312,7 @@ func TestLeaseExpiry(t *testing.T) {
 	declare(t, c, "q", QueueConfig{Lease: time.Minute, RetryDelay: -1})
 	send(t, c, "q", 1)
 	s := NewSupervisor(c, SupervisorConfig{})
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 
 	clock.Advance(59 * time.Second)
 	if err := s.RunOnce(t.Context()); err != nil {
@@ -337,15 +341,25 @@ func TestTimeLimit(t *testing.T) {
 	declare(t, c, "q", QueueConfig{Lease: time.Minute, TimeLimit: 2 * time.Minute})
 	send(t, c, "q", 1)
 	s := NewSupervisor(c, SupervisorConfig{})
-	j := fetch(t, c, "q", 1)[0]
-	for range 3 {
+	j := fetchOne(t, c, "q")
+	steps := []struct {
+		held         bool
+		deadlineLeft time.Duration
+	}{
+		{true, 70 * time.Second},
+		{true, 20 * time.Second},
+		{false, 0},
+	}
+	for i, want := range steps {
 		clock.Advance(50 * time.Second)
-		if _, err := c.Extend(ctx, Heartbeat{Lease: j.Lease()}); err != nil {
+		ext, err := c.Extend(ctx, Heartbeat{Lease: j.Lease()})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.RunOnce(ctx); err != nil {
-			t.Fatal(err)
+		if ext[0].Held != want.held || ext[0].DeadlineLeft != want.deadlineLeft {
+			t.Errorf("heartbeat %d = %+v, want held %v with %v left", i+1, ext[0], want.held, want.deadlineLeft)
 		}
+		runOnce(t, s)
 	}
 	got := getJob(t, c, j.ID)
 	if got.State != StateScheduled || string(got.Error) != `{"message": "time limit exceeded"}` {
@@ -359,7 +373,7 @@ func TestCancelJobEndsLease(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	send(t, c, "q", 1)
-	j := fetch(t, c, "q", 1)[0]
+	j := fetchOne(t, c, "q")
 	got, err := c.CancelJob(ctx, j.ID)
 	if err != nil || got.State != StateCancelled {
 		t.Fatalf("CancelJob = %+v, %v", got, err)
@@ -378,23 +392,62 @@ func TestFetchOrder(t *testing.T) {
 	t.Parallel()
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
-	var want []string
+	var sent []uuid.UUID
 	for _, p := range []int{0, 5, 0, 5} {
 		clock.Advance(time.Second)
-		id := send(t, c, "q", p, Priority(p)).ID.String()
-		if p == 5 {
-			want = append([]string{id}, want...)
-		} else {
-			want = append(want, id)
-		}
+		sent = append(sent, send(t, c, "q", p, Priority(p)).ID)
 	}
-	want[0], want[1] = want[1], want[0]
-	var got []string
+	// Higher priority first, then oldest first.
+	want := []uuid.UUID{sent[1], sent[3], sent[0], sent[2]}
+	var got []uuid.UUID
 	for _, j := range fetch(t, c, "q", 10) {
-		got = append(got, j.ID.String())
+		got = append(got, j.ID)
 	}
-	if len(got) != 4 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || got[3] != want[3] {
+	if !slices.Equal(got, want) {
 		t.Fatalf("fetch order %v, want %v", got, want)
+	}
+}
+
+func TestExtendMatchesAttempt(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	current := fetchOne(t, c, "q").Lease()
+	stale := current
+	stale.Attempt--
+	ext, err := c.Extend(t.Context(), Heartbeat{Lease: stale}, Heartbeat{Lease: current})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ext[0].Held || !ext[1].Held {
+		t.Fatalf("extensions = %+v, want only the current attempt held", ext)
+	}
+}
+
+func TestSettlesRejectInvalidJSON(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	send(t, c, "q", 2)
+	good, other := fetchOne(t, c, "q"), fetchOne(t, c, "q")
+	bad := json.RawMessage(`{`)
+	if _, err := c.Extend(ctx, Heartbeat{Lease: good.Lease()}, Heartbeat{Lease: other.Lease(), Progress: bad}); err == nil {
+		t.Error("Extend accepted invalid progress")
+	}
+	if err := c.Complete(ctx, good.Lease(), bad); err == nil {
+		t.Error("Complete accepted invalid output")
+	}
+	if err := c.Fail(ctx, good.Lease(), Failure{Error: bad}); err == nil {
+		t.Error("Fail accepted an invalid error")
+	}
+	if err := c.Cancel(ctx, good.Lease(), bad); err == nil {
+		t.Error("Cancel accepted an invalid reason")
+	}
+	if got := getJob(t, c, good.ID); got.State != StateRunning {
+		t.Fatalf("a rejected settle changed the job to %s", got.State)
 	}
 }
 

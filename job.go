@@ -109,26 +109,26 @@ func Decode[T any](j *RawJob) (*Job[T], error) {
 
 func rawJob(r dbsqlc.Job) *RawJob {
 	j := &RawJob{
-		ID:          r.ID,
-		Queue:       r.Queue,
-		State:       State(r.State),
-		Data:        json.RawMessage(r.Data),
-		Priority:    int(r.Priority),
-		RunAt:       r.RunAt,
-		Attempt:     int(r.Attempt),
-		Failures:    int(r.Failures),
-		MaxAttempts: int(deref(r.MaxAttempts)),
-		Key:         deref(r.Key),
-		CreatedAt:   r.CreatedAt,
-		AttemptedAt: deref(r.AttemptedAt),
-		DeadlineAt:  deref(r.DeadlineAt),
-		FinishedAt:  deref(r.FinishedAt),
-		Progress:    json.RawMessage(r.Progress),
-		Output:      json.RawMessage(r.Output),
-		Error:       json.RawMessage(r.Error),
-		Trace:       json.RawMessage(r.Trace),
+		ID:             r.ID,
+		Queue:          r.Queue,
+		State:          State(r.State),
+		Data:           json.RawMessage(r.Data),
+		Priority:       int(r.Priority),
+		RunAt:          r.RunAt,
+		Attempt:        int(r.Attempt),
+		Failures:       int(r.Failures),
+		MaxAttempts:    int(deref(r.MaxAttempts)),
+		Key:            deref(r.Key),
+		CreatedAt:      r.CreatedAt,
+		AttemptedAt:    deref(r.AttemptedAt),
+		DeadlineAt:     deref(r.DeadlineAt),
+		LeaseExpiresAt: deref(r.LeaseExpiresAt),
+		FinishedAt:     deref(r.FinishedAt),
+		Progress:       json.RawMessage(r.Progress),
+		Output:         json.RawMessage(r.Output),
+		Error:          json.RawMessage(r.Error),
+		Trace:          json.RawMessage(r.Trace),
 	}
-	j.LeaseExpiresAt = deref(r.LeaseExpiresAt)
 	if r.OriginID != nil {
 		j.Origin = &Origin{ID: *r.OriginID, Queue: deref(r.OriginQueue), Error: json.RawMessage(r.OriginError)}
 	}
@@ -189,7 +189,7 @@ func (c *Client) RetryJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("drover: job %s is %s, not failed or cancelled", id, j.State)
+		return nil, fmt.Errorf("%w: job %s is %s, not failed or cancelled", ErrJobState, id, j.State)
 	case err != nil:
 		return nil, err
 	}

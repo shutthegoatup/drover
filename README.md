@@ -5,8 +5,8 @@ so.
 
 - Jobs are rows in one table, sent inside your transaction and settled inside it if you like.
 - A worker fetches jobs with a lease (queue, id, attempt), heartbeats while it works and
-  settles with the same lease. A lease that has run out cannot settle, so a job is never
-  finished twice.
+  settles with the same lease. Once another attempt has claimed the job, the old lease
+  cannot settle it, so a job is never finished twice.
 - Retries with backoff, dead-letter queues, time limits, dedupe keys and debounce, queues
   limited to N running jobs across the cluster, cron schedules in any time zone, and
   retention.

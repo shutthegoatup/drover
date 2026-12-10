@@ -42,7 +42,7 @@ type QueueConfig struct {
 	DeadLetter string
 
 	// MaxRunning bounds how many of the queue's jobs run at once across every worker.
-	// Default no limit.
+	// Default no limit. Negative: no limit.
 	MaxRunning int
 }
 
@@ -98,8 +98,6 @@ func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
 		return cfg, fmt.Errorf("unknown Backoff %d", cfg.Backoff)
 	case cfg.Lease < 0:
 		return cfg, errors.New("negative Lease")
-	case cfg.MaxRunning < 0:
-		return cfg, errors.New("negative MaxRunning")
 	}
 	return cfg, nil
 }
@@ -213,6 +211,7 @@ func queueInfo(q dbsqlc.Queue) *QueueInfo {
 	if q.RetryBackoff {
 		cfg.Backoff = Exponential
 	}
+	cfg.MaxRunning = -1
 	if q.MaxRunning != nil {
 		cfg.MaxRunning = int(*q.MaxRunning)
 	}
