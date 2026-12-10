@@ -49,9 +49,20 @@ while IFS= read -r -d '' commit; do
   fi
 done < <(git log --first-parent --format='%s%n%b%x00' "$range")
 
+schema=
+if [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
+  schema='This release changes the schema. `Client.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
+  while IFS= read -r file; do
+    if git show "$target:$file" | head -n 1 | grep -q '^-- drover:breaking'; then
+      breaking+="- Migration \`${file#migrations/}\` is breaking: stop every older drover before migrating, since they refuse the new schema."$'\n'
+      schema='This release changes the schema in a way older releases cannot run against: stop them before `Client.Migrate` applies it.'
+    fi
+  done < <(git diff --name-only --diff-filter=A "$last" "$target" -- 'migrations/*.up.sql')
+fi
+
 if [ -n "$breaking" ]; then
   printf '## Breaking changes\n\n%s\n' "$breaking"
 fi
-if [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
-  printf '## Schema\n\nThis release changes the schema: run `Client.Migrate` before it starts.\n\n'
+if [ -n "$schema" ]; then
+  printf '## Schema\n\n%s\n\n' "$schema"
 fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints the version to release for a commit on main, or nothing if a release already
-# contains it or it changes only .github, which the published module does not contain.
+# contains it or it changes only what the published module leaves out.
 # The bump is the largest that any pull request merged since the last release asks for, by
 # its Conventional Commits title: feat is a minor version, a breaking change (type!:) a minor
 # one before v1, anything else a patch. From v1 a breaking change needs a new module path,
@@ -19,7 +19,12 @@ last=$(git tag --merged "$target" | grep -E "$semver" | sort -V | tail -n 1 || t
 range=$target
 if [ -n "$last" ]; then
   range=$last..$target
-  if git diff --quiet "$last" "$target" -- . ':!.github'; then
+  # The published module leaves out .github and every directory that is a module of its own.
+  outside=(':!.github')
+  while IFS= read -r mod; do
+    outside+=(":!$(dirname "$mod")")
+  done < <(git ls-tree -r --name-only "$target" | grep '/go\.mod$' || true)
+  if git diff --quiet "$last" "$target" -- . "${outside[@]}"; then
     exit 0
   fi
 fi

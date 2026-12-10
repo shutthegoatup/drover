@@ -125,11 +125,24 @@ func TestMigrate(t *testing.T) {
 	if err := c.Migrate(ctx); err != nil {
 		t.Fatalf("a second Migrate: %v", err)
 	}
-	if _, err := pool(t).Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (999)"); err != nil {
+	p := pool(t)
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (998)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate on a newer, compatible schema: %v", err)
+	}
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	fetchOne(t, c, "q")
+	if err := c.MigrateTo(ctx, 1); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("MigrateTo from a version it does not know: err = %v, want ErrSchemaVersion", err)
+	}
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version, breaking) VALUES (999, true)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Migrate(ctx); !errors.Is(err, ErrSchemaVersion) {
-		t.Fatalf("Migrate on a newer schema: err = %v, want ErrSchemaVersion", err)
+		t.Fatalf("Migrate on a newer schema with a breaking step: err = %v, want ErrSchemaVersion", err)
 	}
 }
 

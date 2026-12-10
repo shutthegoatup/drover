@@ -21,8 +21,11 @@ go test -race -shuffle=on ./...
   own schema, so they run in parallel against one database.
 - A new query must not scan the job table: `DROVER_TEST_PLANS=1 go test -run TestPlans .`
   checks every query's plan at a million rows.
-- A schema change is a new file in `migrations/`, never an edit to one that has been
-  released.
+- A schema change is a new pair of files in `migrations/`, `NNN_name.up.sql` and
+  `NNN_name.down.sql`, never an edit to one that has been released. The previous release
+  must keep working against it (add first, remove in a later release once nothing reads
+  it), and CI runs that release against it to check. Only if that is impossible, open the
+  up file with `-- drover:breaking`.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
   `droverhttptest.TestProtocol` must cover it.
 - Title the pull request as a [Conventional Commits](https://www.conventionalcommits.org/)

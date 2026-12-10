@@ -95,11 +95,17 @@ it some other way can prove it conforms with `droverhttptest.TestProtocol`.
 
 ## Migrations
 
-`Client.Migrate` creates or upgrades the schema, and is safe to call from every process at
-start. To apply the DDL with your own tooling instead, take it from `Client.Migrations`.
+`Client.Migrate` creates or upgrades the schema, committing each step on its own, and is
+safe to call from every process at start. `Client.MigrateTo` moves it to a given version,
+down as well as up. To apply the DDL with your own tooling instead, take each step's up and
+down SQL from `Client.Migrations` and run each in its own transaction.
 
-A release that changes the schema says so in its release notes. Migrate before the new version
-starts; until v1, an older version is not promised to work against a newer schema.
+Migrations are written so the previous release keeps working against the new schema: during a
+rolling deploy, the old version's `Migrate` leaves the newer schema alone and carries on, and
+CI runs the last release against every change to prove it. A migration that cannot keep that
+promise is marked breaking; the old version's `Migrate` then returns `ErrSchemaVersion`, and
+the release notes say to stop older versions first. v0.2.0 and earlier refuse any newer
+schema, so v0.3.0 is breaking in that way.
 
 ## What to expect
 
