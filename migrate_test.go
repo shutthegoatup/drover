@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover/internal/schematest"
 )
 
@@ -180,8 +181,18 @@ func TestMigrateRefusesTransaction(t *testing.T) {
 // A rollback racing a process that migrates up must end, not undo each other's steps.
 func TestMigrateToRacingMigrate(t *testing.T) {
 	t.Parallel()
-	c, _ := newClient(t, Config{})
-	p := pool(t)
+	shared, _ := newClient(t, Config{})
+	// The test holds four connections at once; parallel tests could take them from the
+	// shared pool, which has only max(4, NumCPU).
+	p, err := pgxpool.NewWithConfig(t.Context(), pool(t).Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	c, err := New(p, Config{Schema: shared.Schema()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	waiting := func(n int) {
