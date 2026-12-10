@@ -186,7 +186,7 @@ func TestSQLTxReadsMatchPgx(t *testing.T) {
 	if err := c.Fail(ctx, j.Lease(), Failure{Error: ErrorJSON(errors.New("boom"))}); err != nil {
 		t.Fatal(err)
 	}
-	send(t, c, "q", nil)
+	pending := send(t, c, "q", nil, DependsOn(send(t, c, "q", nil).ID))
 	if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: "*/5 * * * *", Data: json.RawMessage(`{"x": 1}`)}); err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +204,8 @@ func TestSQLTxReadsMatchPgx(t *testing.T) {
 		"Depth":     func(c *Client) (any, error) { return c.Depth(ctx, "q") },
 		"Failed":    func(c *Client) (any, error) { return c.ListJobs(ctx, "q", StateFailed, ListOptions{}) },
 		"Dead":      func(c *Client) (any, error) { return c.ListJobs(ctx, "dead", StateAvailable, ListOptions{}) },
+		"Pending":   func(c *Client) (any, error) { return c.ListJobs(ctx, "q", StatePending, ListOptions{}) },
+		"Waiting":   func(c *Client) (any, error) { return c.GetJob(ctx, pending.ID) },
 		"Health":    func(c *Client) (any, error) { return c.Health(ctx) },
 	} {
 		viaPgx, err := read(c)
@@ -242,4 +244,38 @@ func TestSQLTxSavepointRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	getJob(t, c, sent.ID)
+}
+
+func TestDependenciesInSQLTx(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "parts", QueueConfig{})
+	declare(t, c, "report", QueueConfig{})
+	db := sqlDB(t)
+
+	tx := beginSQL(t, db)
+	bound := c.With(SQLTx(tx))
+	part, err := bound.Send(t.Context(), "parts", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := bound.Send(t.Context(), "report", "r", DependsOn(part.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, c, report.ID, StatePending)
+
+	j := fetchOne(t, c, "parts")
+	tx = beginSQL(t, db)
+	if err := c.With(SQLTx(tx)).Complete(t.Context(), j.Lease(), nil); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, c, report.ID, StatePending)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, c, report.ID, StateAvailable)
 }
