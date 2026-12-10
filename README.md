@@ -192,6 +192,12 @@ migration itself.
   passes to reach one. A release older than dependencies also deletes finished jobs past their
   retention without regard to what waits for them, so a job waiting for one it settled and
   then deleted is cancelled as if that job had not completed.
+- Every claim and settle leaves a dead row version behind, which Postgres's default
+  autovacuum keeps up with. A transaction left open anywhere in the database, though, keeps
+  vacuum from reclaiming any of them, and claims slow as they pile up: in the soak test
+  below, at 2,000 jobs a second, a claim's p99 went from 4ms to 20ms over the minute one was
+  held, and recovered within seconds of its end. Set `idle_in_transaction_session_timeout`,
+  and alert on the age of the oldest `backend_xmin` in `pg_stat_activity`.
 
 ## Development
 
@@ -207,7 +213,9 @@ changes conflict there when run at once. It skips the tests that read what Yugab
 not report, such as lock waits.
 
 `DROVER_TEST_PLANS=1` also checks every query's plan at a million rows, which takes a few
-minutes.
+minutes. `DROVER_TEST_SOAK=1` runs a steady load for a few minutes and logs claim latency
+and dead tuples, holding a transaction open in the middle third as a stuck session would;
+its doc comment lists the knobs.
 
 Benchmarks and fuzz tests run the same way:
 
