@@ -22,6 +22,7 @@ var JobQueries = map[string]string{
 	"InsertDependentJobs":         insertDependentJobs,
 	"InsertJobs":                  insertJobs,
 	"JobsByKey":                   jobsByKey,
+	"JobAttempts":                 jobAttempts,
 	"LeaseOutcome":                leaseOutcome,
 	"ListAvailable":               listAvailable,
 	"ListFinished":                listFinished,

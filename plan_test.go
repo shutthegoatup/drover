@@ -66,7 +66,12 @@ func TestPlans(t *testing.T) {
 		SELECT p.id, w.id, true
 		FROM (SELECT id, row_number() OVER () AS n FROM %[1]s.job WHERE state = 'pending') AS w
 		JOIN (SELECT id, row_number() OVER () AS n FROM %[1]s.job WHERE state = 'available') AS p USING (n);
+		INSERT INTO %[1]s.job_attempt (job_id, attempt, started_at, ended_at, outcome)
+		SELECT id, a, now(), now(), 'failed'
+		FROM %[1]s.job CROSS JOIN generate_series(1, 2) AS a
+		WHERE state IN ('completed', 'failed', 'cancelled');
 		ANALYZE %[1]s.job;
+		ANALYZE %[1]s.job_attempt;
 		ANALYZE %[1]s.job_dependency;
 		ANALYZE %[1]s.queue;`, s)
 	if _, err := p.Exec(ctx, load); err != nil {
@@ -112,13 +117,13 @@ func TestPlans(t *testing.T) {
 		walkPlan(plan, func(node map[string]any) {
 			rel, _ := node["Relation Name"].(string)
 			idx, _ := node["Index Name"].(string)
-			if rel != "job" && !strings.HasPrefix(idx, "job_") {
+			if rel != "job" && rel != "job_attempt" && !strings.HasPrefix(idx, "job_") {
 				return
 			}
 			kind, _ := node["Node Type"].(string)
 			scans = append(scans, strings.TrimSpace(kind+" "+idx))
 			if kind == "Seq Scan" && !seqScanAllowed[name] {
-				t.Errorf("%s: sequential scan of job", name)
+				t.Errorf("%s: sequential scan of %s", name, rel)
 			}
 		})
 		t.Logf("%-16s %s", name, strings.Join(scans, ", "))

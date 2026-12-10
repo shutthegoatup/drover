@@ -134,6 +134,9 @@ const (
 	OutcomeFailed    Outcome = "failed"
 	OutcomeReleased  Outcome = "released"
 	OutcomeCancelled Outcome = "cancelled"
+	// OutcomeExpired is an attempt whose lease or time limit ran out before it settled. Only
+	// Client.Attempts reports it.
+	OutcomeExpired Outcome = "expired"
 	// OutcomeLeaseLost is an attempt the worker did not settle, because it no longer held
 	// the job.
 	OutcomeLeaseLost Outcome = "lease_lost"

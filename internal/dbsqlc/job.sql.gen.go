@@ -15,6 +15,22 @@ import (
 const cancelJob = `-- name: CancelJob :one
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = $1 AND p.state IN ('pending', 'scheduled', 'available', 'running')
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'cancelled', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -22,8 +38,8 @@ SET
     finished_at = c.now,
     lease_expires_at = NULL,
     waiting = 0
-FROM clock AS c
-WHERE j.id = $1 AND j.state IN ('pending', 'scheduled', 'available', 'running')
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = $1 AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors, j.attempted_by
 `
 
@@ -73,6 +89,22 @@ func (q *Queries) CancelJob(ctx context.Context, db DBTX, arg CancelJobParams) (
 const cancelLease = `-- name: CancelLease :execrows
 WITH clock AS (
     SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = $2 AND p.queue = $3 AND p.attempt = $4 AND p.state = 'running'
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'cancelled', p.attempted_by, $1::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -81,8 +113,8 @@ SET
     error = $1::jsonb,
     finished_at = c.now,
     lease_expires_at = NULL
-FROM clock AS c
-WHERE j.id = $2 AND j.queue = $3 AND j.attempt = $4 AND j.state = 'running'
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = $2 AND j.queue = $3 AND j.attempt = $4 AND j.state = 'running'
 `
 
 type CancelLeaseParams struct {
@@ -216,6 +248,22 @@ func (q *Queries) ClaimJobs(ctx context.Context, db DBTX, arg ClaimJobsParams) (
 const completeJob = `-- name: CompleteJob :execrows
 WITH clock AS (
     SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = $2 AND p.queue = $3 AND p.attempt = $4 AND p.state = 'running'
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'completed', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -224,8 +272,8 @@ SET
     output = $1::jsonb,
     finished_at = c.now,
     lease_expires_at = NULL
-FROM clock AS c
-WHERE j.id = $2 AND j.queue = $3 AND j.attempt = $4 AND j.state = 'running'
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = $2 AND j.queue = $3 AND j.attempt = $4 AND j.state = 'running'
 `
 
 type CompleteJobParams struct {
@@ -253,6 +301,22 @@ func (q *Queries) CompleteJob(ctx context.Context, db DBTX, arg CompleteJobParam
 const completeJobByID = `-- name: CompleteJobByID :one
 WITH clock AS (
     SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = $2 AND p.state IN ('pending', 'scheduled', 'available', 'running')
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'completed', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -261,8 +325,8 @@ SET
     lease_expires_at = NULL,
     waiting = 0,
     output = $1::jsonb
-FROM clock AS c
-WHERE j.id = $2 AND j.state IN ('pending', 'scheduled', 'available', 'running')
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = $2 AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors, j.attempted_by
 `
 
@@ -744,7 +808,17 @@ failed AS (
         AND (NOT $9::boolean OR j.lease_expires_at <= c.now)
     RETURNING
         j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.errors,
-        j.trace, t.exhausted, t.dead_letter, t.dead_letter_id
+        j.trace, j.attempt, j.attempted_at, j.attempted_by, j.outcome, t.exhausted, t.dead_letter,
+        t.dead_letter_id
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT
+        f.id, f.attempt, f.attempted_at, c.now, f.outcome, f.attempted_by, f.error
+    FROM failed AS f
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = f.queue AND q.history
+    CROSS JOIN clock AS c
+    ON CONFLICT DO NOTHING
 ),
 dead AS (
     INSERT INTO /* TEMPLATE: schema */job (
@@ -1335,6 +1409,41 @@ func (q *Queries) InsertJobs(ctx context.Context, db DBTX, arg InsertJobsParams)
 	return items, nil
 }
 
+const jobAttempts = `-- name: JobAttempts :many
+SELECT job_id, attempt, started_at, ended_at, outcome, worker, error
+FROM /* TEMPLATE: schema */job_attempt
+WHERE job_id = $1
+ORDER BY attempt
+`
+
+func (q *Queries) JobAttempts(ctx context.Context, db DBTX, jobID uuid.UUID) ([]JobAttempt, error) {
+	rows, err := db.Query(ctx, jobAttempts, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []JobAttempt
+	for rows.Next() {
+		var i JobAttempt
+		if err := rows.Scan(
+			&i.JobID,
+			&i.Attempt,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.Outcome,
+			&i.Worker,
+			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const jobsByKey = `-- name: JobsByKey :many
 SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors, attempted_by
 FROM /* TEMPLATE: schema */job
@@ -1908,6 +2017,22 @@ func (q *Queries) ReleaseDependents(ctx context.Context, db DBTX, arg ReleaseDep
 const releaseJob = `-- name: ReleaseJob :execrows
 WITH clock AS (
     SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = $2 AND p.queue = $3 AND p.attempt = $4 AND p.state = 'running'
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'released', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -1915,8 +2040,8 @@ SET
     run_at = c.now + greatest($1::interval, '0'),
     lease_expires_at = NULL,
     outcome = 'released'
-FROM clock AS c
-WHERE j.id = $2 AND j.queue = $3 AND j.attempt = $4 AND j.state = 'running'
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = $2 AND j.queue = $3 AND j.attempt = $4 AND j.state = 'running'
 `
 
 type ReleaseJobParams struct {

@@ -103,6 +103,37 @@ type AttemptError struct {
 	Error  json.RawMessage `json:"error"`
 }
 
+// Attempt is one ended attempt of a job in a queue with QueueConfig.History.
+type Attempt struct {
+	Attempt   int
+	StartedAt time.Time
+	EndedAt   time.Time
+	Outcome   Outcome
+	Worker    string
+	Error     json.RawMessage
+}
+
+// Attempts returns the job's ended attempts, first first. It is empty for a job whose queue
+// keeps no history, and for attempts that ended before it was turned on.
+func (c *Client) Attempts(ctx context.Context, id uuid.UUID) ([]Attempt, error) {
+	rows, err := c.queries.JobAttempts(ctx, c.conn(), id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Attempt, len(rows))
+	for i, r := range rows {
+		out[i] = Attempt{
+			Attempt:   int(r.Attempt),
+			StartedAt: r.StartedAt,
+			EndedAt:   r.EndedAt,
+			Outcome:   Outcome(r.Outcome),
+			Worker:    deref(r.Worker),
+			Error:     r.Error,
+		}
+	}
+	return out, nil
+}
+
 // Lease identifies an attempt: the job, and which claim of it. Every settle names one, and
 // succeeds only while that attempt still holds the job.
 type Lease struct {

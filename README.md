@@ -133,6 +133,10 @@ schedule: a job sent to run later stays scheduled.
   which tags each line with its job's id, queue and attempt and the worker's `ID` under
   `job`, so your log store can show one job's run, attempt by attempt. Handlers' logs go to
   `WorkerConfig.JobLogger` if set, so they can be routed apart from the worker's own.
+- Every job keeps each failed attempt's error (`Job.Errors`) and which worker ran it last
+  (`Job.AttemptedBy`). For the whole run, as a CI system shows it, set `QueueConfig.History`:
+  `Client.Attempts` then lists each attempt with when it started and ended, how, on which
+  worker, and its error. It costs a row written as each attempt ends, deleted with its job.
 - `WorkerConfig.Middleware` wraps every handler: time it there, and continue the trace that
   `Config.Trace` stored on the job (`Job.Trace`) when it was sent.
 - `WorkerConfig.Hooks` reports fetches, heartbeats and how each attempt was settled;

@@ -4,7 +4,7 @@ WITH clock AS (
 )
 INSERT INTO /* TEMPLATE: schema */queue AS q (
     name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention,
-    dead_letter, max_running, created_at, updated_at
+    dead_letter, max_running, history, created_at, updated_at
 )
 SELECT
     @name::text,
@@ -17,6 +17,7 @@ SELECT
     sqlc.narg('retention')::interval,
     sqlc.narg('dead_letter')::text,
     sqlc.narg('max_running')::integer,
+    @history::boolean,
     c.now,
     c.now
 FROM clock AS c
@@ -30,14 +31,15 @@ ON CONFLICT (name) DO UPDATE SET
     retention = excluded.retention,
     dead_letter = excluded.dead_letter,
     max_running = excluded.max_running,
+    history = excluded.history,
     updated_at = excluded.updated_at
 WHERE (
     q.max_attempts, q.retry_delay, q.retry_backoff, q.retry_delay_max, q.lease, q.time_limit,
-    q.retention, q.dead_letter, q.max_running
+    q.retention, q.dead_letter, q.max_running, q.history
 ) IS DISTINCT FROM (
     excluded.max_attempts, excluded.retry_delay, excluded.retry_backoff, excluded.retry_delay_max,
     excluded.lease, excluded.time_limit, excluded.retention, excluded.dead_letter,
-    excluded.max_running
+    excluded.max_running, excluded.history
 );
 
 -- name: GetQueue :one

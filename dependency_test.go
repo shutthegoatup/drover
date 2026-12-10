@@ -417,7 +417,10 @@ func TestMigrateUpgradesVersionOne(t *testing.T) {
 	if _, err := p.Exec(ctx, steps[0].SQL); err != nil {
 		t.Fatal(err)
 	}
-	declare(t, c, "q", QueueConfig{})
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".queue (name, max_attempts, retry_delay, retry_backoff, lease, created_at, updated_at) "+
+		"VALUES ('q', 5, '1s', true, '1m', now(), now())"); err != nil {
+		t.Fatal(err)
+	}
 	old := uuid.NewV7()
 	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".job (id, queue, state, priority, data, run_at, created_at) "+
 		"VALUES ($1, 'q', 'available', 0, '{}', now(), now())", old); err != nil {
