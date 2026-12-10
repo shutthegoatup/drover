@@ -20,9 +20,9 @@ import (
 //
 //	err := c.With(drover.SQLTx(tx)).Send(ctx, "thumbnails", Thumbnail{Photo: 42})
 //
-// Like tx, it is for one goroutine at a time. Prefer a pgx.Tx where there is one: values
-// cross database/sql as text and are decoded again.
-func SQLTx(tx *sql.Tx) pgx.Tx {
+// It serves drover's statements only, and is not safe for concurrent use. Prefer a pgx.Tx
+// where there is one: values cross database/sql as text and are decoded again.
+func SQLTx(tx *sql.Tx) DB {
 	return &sqlTx{tx: tx, types: pgtype.NewMap()}
 }
 

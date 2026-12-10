@@ -169,3 +169,77 @@ func TestClientInSQLTx(t *testing.T) {
 		t.Fatalf("after commit: %s", got.State)
 	}
 }
+
+// Every read decodes through database/sql to what it decodes to over pgx.
+func TestSQLTxReadsMatchPgx(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "dead", QueueConfig{})
+	declare(t, c, "q", QueueConfig{
+		MaxAttempts: 1, RetryDelay: 3*time.Second + 1500*time.Microsecond, RetryDelayMax: 49 * time.Hour,
+		Lease: 36*time.Hour + time.Microsecond, TimeLimit: 400 * 24 * time.Hour, Retention: -1,
+		DeadLetter: "dead", MaxRunning: 3,
+	})
+	failed := send(t, c, "q", map[string]string{"a": "bé"}, UniqueWhileQueued("k"))
+	j := fetchOne(t, c, "q")
+	if err := c.Fail(ctx, j.Lease(), Failure{Error: ErrorJSON(errors.New("boom"))}); err != nil {
+		t.Fatal(err)
+	}
+	send(t, c, "q", nil)
+	if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: "*/5 * * * *", Data: json.RawMessage(`{"x": 1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewSupervisor(c, SupervisorConfig{}).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	bound := c.With(SQLTx(beginSQL(t, sqlDB(t))))
+	for name, read := range map[string]func(*Client) (any, error){
+		"Queue":     func(c *Client) (any, error) { return c.Queue(ctx, "q") },
+		"Queues":    func(c *Client) (any, error) { return c.Queues(ctx) },
+		"GetJob":    func(c *Client) (any, error) { return c.GetJob(ctx, failed.ID) },
+		"JobsByKey": func(c *Client) (any, error) { return c.JobsByKey(ctx, "q", "k") },
+		"Schedules": func(c *Client) (any, error) { return c.Schedules(ctx) },
+		"Depth":     func(c *Client) (any, error) { return c.Depth(ctx, "q") },
+		"Failed":    func(c *Client) (any, error) { return c.ListJobs(ctx, "q", StateFailed, ListOptions{}) },
+		"Dead":      func(c *Client) (any, error) { return c.ListJobs(ctx, "dead", StateAvailable, ListOptions{}) },
+		"Health":    func(c *Client) (any, error) { return c.Health(ctx) },
+	} {
+		viaPgx, err := read(c)
+		if err != nil {
+			t.Fatalf("%s over pgx: %v", name, err)
+		}
+		viaSQL, err := read(bound)
+		if err != nil {
+			t.Fatalf("%s over database/sql: %v", name, err)
+		}
+		want, _ := json.Marshal(viaPgx)
+		got, _ := json.Marshal(viaSQL)
+		if string(got) != string(want) {
+			t.Errorf("%s:\nover database/sql %s\nover pgx          %s", name, got, want)
+		}
+	}
+}
+
+// A step that fails inside its savepoint leaves the transaction usable.
+func TestSQLTxSavepointRollsBack(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "dead", QueueConfig{})
+	declare(t, c, "q", QueueConfig{DeadLetter: "dead"})
+	tx := beginSQL(t, sqlDB(t))
+	bound := c.With(SQLTx(tx))
+	if err := bound.DeleteQueue(ctx, "dead"); !errors.Is(err, ErrQueueInUse) {
+		t.Fatalf("deleting a dead-letter queue: err = %v, want ErrQueueInUse", err)
+	}
+	sent, err := bound.Send(ctx, "q", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	getJob(t, c, sent.ID)
+}
