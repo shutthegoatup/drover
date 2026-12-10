@@ -24,7 +24,7 @@ go test -race -shuffle=on ./...
 - A schema change is a new file in `migrations/`, never an edit to one that has been
   released.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
-  `drovertest.TestProtocol` must cover it.
+  `droverhttptest.TestProtocol` must cover it.
 - Add a line to [CHANGELOG.md](CHANGELOG.md) under Unreleased for anything a user would
   notice. Until v1 a breaking change is allowed in a minor version, but say so there.
 

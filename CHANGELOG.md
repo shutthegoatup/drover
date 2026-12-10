@@ -13,7 +13,8 @@ A change that needs `Client.Migrate` run again says so under **Schema**.
 - The job queue: `Client`, `Worker`, `Supervisor`, schedules, dead-letter queues, dedupe
   keys and debounce, and queues limited to N running jobs.
 - `droverhttp`: the lease protocol over HTTP, as a handler and a client.
-- `drovertest`: an in-memory transport, and a conformance test for the protocol.
+- `drovertest`: an in-memory transport, for testing handlers and workers without a database.
+- `droverhttptest`: a conformance test for servers of the protocol.
 - `WorkerConfig.Hooks` and `SupervisorConfig.OnPass`, for metrics.
 - `Client.Migrations`, for applying the schema with your own tooling.
 
