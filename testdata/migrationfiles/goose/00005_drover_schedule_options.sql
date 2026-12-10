@@ -1,3 +1,5 @@
+-- +goose Up
+-- +goose StatementBegin
 SELECT pg_advisory_xact_lock(hashtextextended('drover.migrate.drover', 0));
 
 ALTER TABLE "drover".schedule
@@ -5,10 +7,11 @@ ALTER TABLE "drover".schedule
     ADD COLUMN max_attempts integer CHECK (max_attempts > 0),
     ADD COLUMN unique_while_unfinished boolean NOT NULL DEFAULT false;
 
-INSERT INTO "drover".migration (version) VALUES (3);
+INSERT INTO "drover".migration (version) VALUES (5);
+-- +goose StatementEnd
 
----- create above / drop below ----
-
+-- +goose Down
+-- +goose StatementBegin
 SELECT pg_advisory_xact_lock(hashtextextended('drover.migrate.drover', 0));
 
 ALTER TABLE "drover".schedule
@@ -16,4 +19,5 @@ ALTER TABLE "drover".schedule
     DROP COLUMN max_attempts,
     DROP COLUMN unique_while_unfinished;
 
-DELETE FROM "drover".migration WHERE version = 3;
+DELETE FROM "drover".migration WHERE version = 5;
+-- +goose StatementEnd

@@ -5,4 +5,4 @@ ALTER TABLE "drover".schedule
     ADD COLUMN max_attempts integer CHECK (max_attempts > 0),
     ADD COLUMN unique_while_unfinished boolean NOT NULL DEFAULT false;
 
-INSERT INTO "drover".migration (version) VALUES (3);
+INSERT INTO "drover".migration (version) VALUES (5);

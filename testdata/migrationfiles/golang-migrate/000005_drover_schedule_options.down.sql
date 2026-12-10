@@ -5,4 +5,4 @@ ALTER TABLE "drover".schedule
     DROP COLUMN max_attempts,
     DROP COLUMN unique_while_unfinished;
 
-DELETE FROM "drover".migration WHERE version = 3;
+DELETE FROM "drover".migration WHERE version = 5;
