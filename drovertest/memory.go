@@ -20,6 +20,7 @@ import (
 type Memory struct {
 	lease     time.Duration
 	timeLimit time.Duration
+	queues    map[string]bool
 
 	mu        sync.Mutex
 	jobs      map[uuid.UUID]*drover.RawJob
@@ -27,6 +28,13 @@ type Memory struct {
 	extendErr error
 	fetches   int
 	extends   [][]drover.Heartbeat
+	// outcomes records how each job's latest attempt ended, so a repeated settle succeeds.
+	outcomes map[uuid.UUID]outcome
+}
+
+type outcome struct {
+	attempt int
+	settle  string
 }
 
 // MemoryConfig configures a Memory.
@@ -35,6 +43,9 @@ type MemoryConfig struct {
 	Lease time.Duration
 	// TimeLimit is every queue's attempt time limit. Default none.
 	TimeLimit time.Duration
+	// Queues, if set, are the only queues that exist; the rest answer
+	// drover.ErrQueueNotFound. Default: every queue exists.
+	Queues []string
 }
 
 // NewMemory returns an empty Memory.
@@ -42,7 +53,25 @@ func NewMemory(cfg MemoryConfig) *Memory {
 	if cfg.Lease <= 0 {
 		cfg.Lease = time.Minute
 	}
-	return &Memory{lease: cfg.Lease, timeLimit: cfg.TimeLimit, jobs: map[uuid.UUID]*drover.RawJob{}}
+	m := &Memory{
+		lease: cfg.Lease, timeLimit: cfg.TimeLimit,
+		jobs: map[uuid.UUID]*drover.RawJob{}, outcomes: map[uuid.UUID]outcome{},
+	}
+	if len(cfg.Queues) > 0 {
+		m.queues = map[string]bool{}
+		for _, q := range cfg.Queues {
+			m.queues[q] = true
+		}
+	}
+	return m
+}
+
+// exists reports whether the queue exists. m.mu must be held.
+func (m *Memory) exists(queue string) error {
+	if m.queues != nil && !m.queues[queue] {
+		return fmt.Errorf("%w: %q", drover.ErrQueueNotFound, queue)
+	}
+	return nil
 }
 
 var _ drover.Transport = (*Memory)(nil)
@@ -112,6 +141,9 @@ func (m *Memory) Fetch(_ context.Context, queue string, limit int) ([]*drover.Ra
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.fetches++
+	if err := m.exists(queue); err != nil {
+		return nil, err
+	}
 	now := time.Now()
 	var out []*drover.RawJob
 	for _, id := range m.order {
@@ -180,21 +212,25 @@ func (m *Memory) holding(l drover.Lease) *drover.RawJob {
 	return j
 }
 
-func (m *Memory) settle(l drover.Lease, apply func(*drover.RawJob)) error {
+func (m *Memory) settle(l drover.Lease, name string, apply func(*drover.RawJob)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.holding(l)
 	if j == nil {
+		if j, ok := m.jobs[l.ID]; ok && j.Queue == l.Queue && j.Attempt == l.Attempt && m.outcomes[l.ID] == (outcome{l.Attempt, name}) {
+			return nil
+		}
 		return fmt.Errorf("%w: job %s attempt %d", drover.ErrLeaseLost, l.ID, l.Attempt)
 	}
 	j.LeaseExpiresAt = time.Time{}
+	m.outcomes[l.ID] = outcome{l.Attempt, name}
 	apply(j)
 	return nil
 }
 
 // Complete implements drover.Transport.
 func (m *Memory) Complete(_ context.Context, l drover.Lease, output json.RawMessage) error {
-	return m.settle(l, func(j *drover.RawJob) {
+	return m.settle(l, "complete", func(j *drover.RawJob) {
 		j.State, j.Output, j.FinishedAt = drover.StateCompleted, output, time.Now()
 	})
 }
@@ -202,7 +238,7 @@ func (m *Memory) Complete(_ context.Context, l drover.Lease, output json.RawMess
 // Fail implements drover.Transport. The job is left failed, and RunAt records when it
 // would retry.
 func (m *Memory) Fail(_ context.Context, l drover.Lease, f drover.Failure) error {
-	return m.settle(l, func(j *drover.RawJob) {
+	return m.settle(l, "fail", func(j *drover.RawJob) {
 		j.State, j.Error, j.Failures, j.FinishedAt = drover.StateFailed, f.Error, j.Failures+1, time.Now()
 		j.RunAt = time.Now().Add(f.RetryAfter)
 	})
@@ -210,7 +246,7 @@ func (m *Memory) Fail(_ context.Context, l drover.Lease, f drover.Failure) error
 
 // Release implements drover.Transport. A job released with no delay is ready again.
 func (m *Memory) Release(_ context.Context, l drover.Lease, delay time.Duration) error {
-	return m.settle(l, func(j *drover.RawJob) {
+	return m.settle(l, "release", func(j *drover.RawJob) {
 		j.State, j.RunAt = drover.StateAvailable, time.Now().Add(delay)
 		if delay > 0 {
 			j.State = drover.StateScheduled
@@ -220,7 +256,7 @@ func (m *Memory) Release(_ context.Context, l drover.Lease, delay time.Duration)
 
 // Cancel implements drover.Transport.
 func (m *Memory) Cancel(_ context.Context, l drover.Lease, reason json.RawMessage) error {
-	return m.settle(l, func(j *drover.RawJob) {
+	return m.settle(l, "cancel", func(j *drover.RawJob) {
 		j.State, j.Error, j.FinishedAt = drover.StateCancelled, reason, time.Now()
 	})
 }
@@ -230,4 +266,26 @@ func earlier(a, b time.Time) time.Time {
 		return b
 	}
 	return a
+}
+
+// Depth counts the queue's ready and running jobs. Every queue exists in a Memory.
+func (m *Memory) Depth(_ context.Context, queue string) (drover.Depth, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.exists(queue); err != nil {
+		return drover.Depth{}, err
+	}
+	var d drover.Depth
+	for _, j := range m.jobs {
+		if j.Queue != queue {
+			continue
+		}
+		switch j.State {
+		case drover.StateAvailable:
+			d.Available++
+		case drover.StateRunning:
+			d.Running++
+		}
+	}
+	return d, nil
 }

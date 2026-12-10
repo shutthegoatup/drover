@@ -41,6 +41,35 @@ lease ran out, fires schedules and deletes old jobs.
 go drover.NewSupervisor(c, drover.SupervisorConfig{}).Run(ctx)
 ```
 
+## Workers
+
+A `Worker` runs handlers for its queues, renews their leases and settles each job by what
+its handler returned.
+
+```go
+w := drover.NewWorker(c, drover.WorkerConfig{})
+drover.Work(w, "thumbnails", func(ctx context.Context, j *drover.Job[Thumbnail]) error {
+	return resize(ctx, j.Data)
+}, drover.Concurrency(4))
+err := w.Run(ctx) // cancelling ctx drains
+```
+
+## Workers without a database connection
+
+`droverhttp` serves the lease protocol over HTTP and is a client of it, so the same worker
+can run anywhere that reaches the API:
+
+```go
+mux.Handle("/drover/", http.StripPrefix("/drover", droverhttp.NewHandler(c, droverhttp.HandlerConfig{})))
+
+hc, _ := droverhttp.NewClient("https://api.example.com/drover", droverhttp.ClientConfig{})
+w := drover.NewWorker(hc, drover.WorkerConfig{})
+```
+
+The protocol is specified in [`droverhttp/openapi.json`](droverhttp/openapi.json), which
+also documents the lease lifecycle for clients in other languages. A server that implements
+it some other way can prove it conforms with `drovertest.TestProtocol`.
+
 ## Development
 
 Tests that need Postgres read `DROVER_TEST_DATABASE_URL` and skip without it (in CI they

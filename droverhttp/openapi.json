@@ -1,0 +1,633 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "drover lease protocol",
+    "version": "0.1.0",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, forbidden, queue_not_found, lease_lost, overloaded or internal. Clients may retry every request but fetch after a network error, a 5xx or a 429, honouring Retry-After."
+  },
+  "paths": {
+    "/queues/{queue}/fetch": {
+      "post": {
+        "operationId": "fetchJobs",
+        "summary": "Lease up to limit ready jobs, highest priority first, then oldest first.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queue"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FetchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The leased jobs; none if the queue has no ready job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FetchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/leases/extend": {
+      "post": {
+        "operationId": "extendLeases",
+        "summary": "Renew leases, recording progress, and report which are still held.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtendRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One answer per lease, in request order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtendResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/jobs/{id}/complete": {
+      "post": {
+        "operationId": "completeJob",
+        "summary": "End the job successfully.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queue"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Settled, now or by an earlier identical request."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/jobs/{id}/fail": {
+      "post": {
+        "operationId": "failJob",
+        "summary": "Fail the attempt. The job retries after the queue's backoff, or retry_after_ms, unless its attempts are spent.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queue"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Settled, now or by an earlier identical request."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/jobs/{id}/release": {
+      "post": {
+        "operationId": "releaseJob",
+        "summary": "Give the job back unfinished, ready after delay_ms. The attempt does not count against its retries.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queue"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Settled, now or by an earlier identical request."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/jobs/{id}/cancel": {
+      "post": {
+        "operationId": "cancelJob",
+        "summary": "End the job for good, without retrying it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queue"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Settled, now or by an earlier identical request."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/depth": {
+      "get": {
+        "operationId": "queueDepth",
+        "summary": "Count the queue's ready and running jobs, each up to the server's cap.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queue"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The counts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Depth"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "queue": {
+        "name": "queue",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "id": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "An RFC 9457 problem.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Attempt": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Which claim of the job this lease is."
+      },
+      "Millis": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "AnyJSON": {
+        "description": "Any JSON value."
+      },
+      "FetchRequest": {
+        "type": "object",
+        "required": [
+          "limit"
+        ],
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "FetchResponse": {
+        "type": "object",
+        "required": [
+          "jobs"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            }
+          }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "required": [
+          "id",
+          "queue",
+          "attempt",
+          "failures",
+          "priority",
+          "data",
+          "created_at",
+          "lease_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "failures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_attempts": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The job's own retry budget, when it overrides its queue's."
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AnyJSON"
+          },
+          "trace": {
+            "$ref": "#/components/schemas/AnyJSON"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lease_ms": {
+            "$ref": "#/components/schemas/Millis"
+          },
+          "deadline_ms": {
+            "$ref": "#/components/schemas/Millis"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/Origin"
+          }
+        }
+      },
+      "Origin": {
+        "type": "object",
+        "description": "On a job in a dead-letter queue: the job whose attempts ran out.",
+        "required": [
+          "id",
+          "queue"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/AnyJSON"
+          }
+        }
+      },
+      "LeaseBeat": {
+        "type": "object",
+        "required": [
+          "queue",
+          "id",
+          "attempt"
+        ],
+        "properties": {
+          "queue": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/AnyJSON"
+          }
+        }
+      },
+      "ExtendRequest": {
+        "type": "object",
+        "required": [
+          "leases"
+        ],
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LeaseBeat"
+            }
+          }
+        }
+      },
+      "Extension": {
+        "type": "object",
+        "required": [
+          "queue",
+          "id",
+          "attempt",
+          "held",
+          "lease_ms"
+        ],
+        "properties": {
+          "queue": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "held": {
+            "type": "boolean"
+          },
+          "lease_ms": {
+            "$ref": "#/components/schemas/Millis"
+          },
+          "deadline_ms": {
+            "$ref": "#/components/schemas/Millis"
+          }
+        }
+      },
+      "ExtendResponse": {
+        "type": "object",
+        "required": [
+          "leases"
+        ],
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Extension"
+            }
+          }
+        }
+      },
+      "CompleteRequest": {
+        "type": "object",
+        "required": [
+          "attempt"
+        ],
+        "properties": {
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "output": {
+            "$ref": "#/components/schemas/AnyJSON"
+          }
+        }
+      },
+      "FailRequest": {
+        "type": "object",
+        "required": [
+          "attempt"
+        ],
+        "properties": {
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "error": {
+            "$ref": "#/components/schemas/AnyJSON"
+          },
+          "retry_after_ms": {
+            "$ref": "#/components/schemas/Millis"
+          }
+        }
+      },
+      "ReleaseRequest": {
+        "type": "object",
+        "required": [
+          "attempt"
+        ],
+        "properties": {
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "delay_ms": {
+            "$ref": "#/components/schemas/Millis"
+          }
+        }
+      },
+      "CancelRequest": {
+        "type": "object",
+        "required": [
+          "attempt"
+        ],
+        "properties": {
+          "attempt": {
+            "$ref": "#/components/schemas/Attempt"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AnyJSON"
+          }
+        }
+      },
+      "Depth": {
+        "type": "object",
+        "required": [
+          "available",
+          "running"
+        ],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "title",
+          "status",
+          "code"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "bad_request",
+              "forbidden",
+              "queue_not_found",
+              "lease_lost",
+              "overloaded",
+              "internal"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

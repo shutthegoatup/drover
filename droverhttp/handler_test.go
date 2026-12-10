@@ -1,0 +1,219 @@
+package droverhttp_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+	"uuid"
+
+	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverhttp"
+	"github.com/shutthegoatup/drover/drovertest"
+)
+
+func TestProtocolOnMemory(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	drovertest.TestProtocol(t, drovertest.Protocol{
+		Handler:      droverhttp.NewHandler(m, droverhttp.HandlerConfig{}),
+		Queue:        "q",
+		MissingQueue: "missing",
+		Add:          func(_ *testing.T, queue string, data any) uuid.UUID { return m.Add(queue, data) },
+	})
+}
+
+func TestSpecIsValidJSON(t *testing.T) {
+	var spec struct {
+		OpenAPI string         `json:"openapi"`
+		Paths   map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(droverhttp.Spec, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.OpenAPI != "3.1.0" || len(spec.Paths) != 7 {
+		t.Fatalf("spec: openapi %q with %d paths", spec.OpenAPI, len(spec.Paths))
+	}
+}
+
+func TestAuthorize(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{})
+	var seen []string
+	h := droverhttp.NewHandler(m, droverhttp.HandlerConfig{
+		Authorize: func(_ *http.Request, queue string, op droverhttp.Op) error {
+			seen = append(seen, queue+":"+string(op))
+			if queue == "secret" {
+				return errors.New("not yours")
+			}
+			return nil
+		},
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	c, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Fetch(t.Context(), "open", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Fetch(t.Context(), "secret", 1)
+	var herr *droverhttp.Error
+	if !errors.As(err, &herr) || herr.Status != http.StatusForbidden || !strings.Contains(herr.Detail, "not yours") {
+		t.Fatalf("fetch from a forbidden queue: err = %v", err)
+	}
+	_, err = c.Extend(t.Context(),
+		drover.Heartbeat{Lease: drover.Lease{Queue: "open", ID: uuid.NewV7(), Attempt: 1}},
+		drover.Heartbeat{Lease: drover.Lease{Queue: "secret", ID: uuid.NewV7(), Attempt: 1}},
+	)
+	if !errors.As(err, &herr) || herr.Status != http.StatusForbidden {
+		t.Fatalf("extend naming a forbidden queue: err = %v", err)
+	}
+	want := "open:fetch,secret:fetch,open:extend,secret:extend"
+	if got := strings.Join(seen, ","); got != want {
+		t.Errorf("authorized %s, want %s", got, want)
+	}
+}
+
+func TestMaxInFlight(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{})
+	slow := &blockingBackend{Memory: drovertest.NewMemory(drovertest.MemoryConfig{}), entered: entered, block: block}
+	h := droverhttp.NewHandler(slow, droverhttp.HandlerConfig{MaxInFlight: 1})
+	go func() {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/queues/q/depth", nil))
+	}()
+	<-entered
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/queues/q/depth", nil))
+	close(block)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("second request: %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+}
+
+type blockingBackend struct {
+	*drovertest.Memory
+	entered chan struct{}
+	block   chan struct{}
+}
+
+func (b *blockingBackend) Depth(ctx context.Context, queue string) (drover.Depth, error) {
+	close(b.entered)
+	<-b.block
+	return b.Memory.Depth(ctx, queue)
+}
+
+// The client retries settles through 5xx and 429, and never retries a fetch.
+func TestClientRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var settles, fetches atomic.Int32
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/fetch") {
+				fetches.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			switch settles.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusBadGateway)
+			case 2:
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		})
+		c, err := droverhttp.NewClient("http://drover.test", droverhttp.ClientConfig{
+			HTTPClient: &http.Client{Transport: handlerTransport{h}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := c.Complete(t.Context(), drover.Lease{Queue: "q", ID: uuid.NewV7(), Attempt: 1}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if settles.Load() != 3 {
+			t.Errorf("%d settle requests, want 3", settles.Load())
+		}
+		if took := time.Since(start); took < 3*time.Second {
+			t.Errorf("retries took %v; Retry-After asked for 3s", took)
+		}
+		if _, err := c.Fetch(t.Context(), "q", 1); err == nil {
+			t.Fatal("fetch succeeded against a failing server")
+		}
+		if fetches.Load() != 1 {
+			t.Errorf("%d fetch requests, want 1", fetches.Load())
+		}
+	})
+}
+
+// handlerTransport serves requests from a handler in-process, so tests need no sockets.
+type handlerTransport struct{ h http.Handler }
+
+func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
+func TestClientErrors(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	c, err := droverhttp.NewClient("http://drover.test/prefix/", droverhttp.ClientConfig{
+		HTTPClient: &http.Client{Transport: handlerTransport{http.StripPrefix("/prefix", droverhttp.NewHandler(m, droverhttp.HandlerConfig{}))}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Fetch(t.Context(), "missing", 1); !errors.Is(err, drover.ErrQueueNotFound) {
+		t.Errorf("fetch from a missing queue: err = %v, want ErrQueueNotFound", err)
+	}
+	err = c.Complete(t.Context(), drover.Lease{Queue: "q", ID: uuid.NewV7(), Attempt: 1}, nil)
+	if !errors.Is(err, drover.ErrLeaseLost) {
+		t.Errorf("completing an unknown job: err = %v, want ErrLeaseLost", err)
+	}
+	if _, err := droverhttp.NewClient("ftp://x", droverhttp.ClientConfig{}); err == nil {
+		t.Error("NewClient accepted an ftp URL")
+	}
+}
+
+// A worker runs over HTTP exactly as over Postgres, with durations counted locally.
+func TestWorkerOverHTTP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second, Queues: []string{"q"}})
+		h := droverhttp.NewHandler(m, droverhttp.HandlerConfig{})
+		c, err := droverhttp.NewClient("http://drover.test", droverhttp.ClientConfig{
+			HTTPClient: &http.Client{Transport: handlerTransport{h}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := m.Add("q", map[string]int{"n": 7})
+		w := drover.NewWorker(c, drover.WorkerConfig{Logger: discardLogger()})
+		drover.Work(w, "q", func(ctx context.Context, j *drover.Job[map[string]int]) error {
+			time.Sleep(55 * time.Second)
+			return drover.SetOutput(ctx, j.Data["n"]*6)
+		})
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- w.Run(ctx) }()
+		time.Sleep(2 * time.Minute)
+		stop()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		j := m.Job(id)
+		if j.State != drover.StateCompleted || string(j.Output) != "42" {
+			t.Fatalf("job = %s, output %s", j.State, j.Output)
+		}
+		if n := len(m.Extends()); n != 5 {
+			t.Errorf("%d heartbeats over a 55s job renewed every 10s, want 5", n)
+		}
+	})
+}
