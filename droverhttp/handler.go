@@ -27,8 +27,9 @@ type Backend interface {
 	Depth(ctx context.Context, queue string) (drover.Depth, error)
 }
 
-// Sender is what a Backend also implements to accept sends, as a *drover.Client does. The
-// Handler answers a send to any other Backend 404, with code unsupported.
+// Sender is what a Backend also implements to accept sends, as a *drover.Client does. Unless
+// HandlerConfig.Send is set and the Backend is a Sender, the Handler answers a send 404,
+// with code unsupported.
 type Sender interface {
 	Send(ctx context.Context, queue string, data any, opts ...drover.SendOption) (drover.Sent, error)
 	SendMany(ctx context.Context, msgs ...drover.Message) ([]drover.Sent, error)
@@ -76,6 +77,10 @@ type HandlerConfig struct {
 
 	// MaxLeases bounds the leases in one extend. Default 10,000.
 	MaxLeases int
+
+	// Send makes the Handler accept sends, if its Backend is a Sender. Authorize then sees
+	// OpSend, for each queue a send names.
+	Send bool
 
 	// MaxSend bounds the jobs in one send. Default 1,000.
 	MaxSend int
@@ -322,6 +327,7 @@ func hasNUL(body []byte) bool {
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -422,7 +428,7 @@ func (s server) QueueDepth(ctx context.Context, req wire.QueueDepthRequestObject
 
 func (s server) SendJobs(ctx context.Context, req wire.SendJobsRequestObject) (wire.SendJobsResponseObject, error) {
 	snd, ok := s.h.b.(Sender)
-	if !ok {
+	if !ok || !s.h.cfg.Send {
 		return nil, &problem{http.StatusNotFound, wire.Unsupported, "this server does not accept sends"}
 	}
 	jobs := req.Body.Jobs
@@ -435,7 +441,7 @@ func (s server) SendJobs(ctx context.Context, req wire.SendJobsRequestObject) (w
 		if err != nil {
 			return nil, &problem{http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("/jobs/%d: %v", i, err)}
 		}
-		msgs[i] = drover.Message{Queue: j.Queue, Data: json.RawMessage(j.Data), Options: opts}
+		msgs[i] = drover.Message{Queue: j.Queue, Data: j.Data, Options: opts}
 	}
 	var sent []drover.Sent
 	if len(msgs) == 1 {

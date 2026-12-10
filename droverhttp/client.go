@@ -290,7 +290,8 @@ const (
 // Send sends the jobs as drover.Client.SendMany does: all of them, or none. A duplicate
 // of a job that already had the id sent reports that id, where drover reports none. Once
 // the client has retried the request, though, it cannot tell such a job from one its own
-// earlier try made, and reports it sent. A server older than sending answers 404 with
+// earlier try made, and reports it sent. A debounce is retried only when the server
+// refused it unseen, as a fetch is. A server older than sending answers 404 with
 // CodeNotFound; one that does not accept sends, with CodeUnsupported.
 func (c *Client) Send(ctx context.Context, msgs ...Message) ([]drover.Sent, error) {
 	if len(msgs) == 0 {
@@ -317,7 +318,14 @@ func (c *Client) Send(ctx context.Context, msgs ...Message) ([]drover.Sent, erro
 		}
 	}
 	var tries int
-	resp, err := c.api.SendJobsWithResponse(context.WithValue(ctx, triesKey{}, &tries), req)
+	ctx = context.WithValue(ctx, triesKey{}, &tries)
+	for _, m := range msgs {
+		if m.Debounce != "" {
+			// A repeated debounce could find its first try's job claimed, and add another.
+			ctx = context.WithValue(ctx, notRepeatable{}, true)
+		}
+	}
+	resp, err := c.api.SendJobsWithResponse(ctx, req)
 	if err != nil {
 		return nil, err
 	}

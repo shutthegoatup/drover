@@ -66,7 +66,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 		if _, err := c.CancelJob(t.Context(), parent.ID); err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}))
+		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger(), Send: true}))
 		defer srv.Close()
 		hc, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
 		if err != nil {
@@ -80,16 +80,31 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Fatalf("fetched %+v, want the child depending on %s", jobs, parent.ID)
 		}
 	})
+	t.Run("sends are off by default", func(t *testing.T) {
+		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
+		req := httptest.NewRequest("POST", "/jobs", strings.NewReader(`{"jobs":[{"queue":"q","id":"`+uuid.NewV7().String()+`"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"unsupported"`) {
+			t.Fatalf("send without HandlerConfig.Send: %d %s", rec.Code, rec.Body)
+		}
+	})
 	t.Run("send over the wire", func(t *testing.T) {
 		testSend(t, c)
 	})
-	t.Run("NUL is a bad request", func(t *testing.T) {
-		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
+	t.Run("data Postgres refuses is a bad request", func(t *testing.T) {
+		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger(), Send: true})
 		id := uuid.NewV7().String()
 		for _, r := range []struct{ path, body string }{
 			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","data":"\u0000"}]}`},
 			{"/jobs", `{"jobs":[{"queue":"q\u0000","id":"` + id + `"}]}`},
 			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","unique":{"key":"\u0000","scope":"queued"}}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","data":[1e400,"\u0000"]}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","data":"\ud800"}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","data":1e-20000}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","data":"` + "\xff" + `"}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","unique":{"key":"` + randomHex(12000) + `","scope":"queued"}}]}`},
 			{"/queues/q%00/fetch", `{"limit":1}`},
 			{"/leases/extend", `{"leases":[{"queue":"q\u0000","id":"` + id + `","attempt":1}]}`},
 		} {
@@ -111,7 +126,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 	})
 	droverhttptest.TestProtocol(t, droverhttptest.Protocol{
 		Sends:        true,
-		Handler:      droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}),
+		Handler:      droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger(), Send: true}),
 		Queue:        "q",
 		MissingQueue: "missing",
 		Add: func(t *testing.T, queue string, data any) uuid.UUID {
@@ -131,7 +146,7 @@ func testSend(t *testing.T, c *drover.Client) {
 	}
 	// The first send's answer is lost after the server committed it.
 	var lost atomic.Bool
-	h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
+	h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger(), Send: true})
 	flaky := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/jobs" && lost.CompareAndSwap(false, true) {
 			h.ServeHTTP(httptest.NewRecorder(), r)
@@ -222,4 +237,12 @@ func testSend(t *testing.T, c *drover.Client) {
 	if _, err := hc.Send(ctx, droverhttp.Message{Queue: "send", ID: x, DependsOn: []uuid.UUID{x}}); !errors.Is(err, drover.ErrInvalid) {
 		t.Errorf("a job depending on itself: err = %v, want ErrInvalid", err)
 	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n/2)
+	for i := range b {
+		b[i] = byte(rand.Uint32())
+	}
+	return fmt.Sprintf("%x", b)
 }

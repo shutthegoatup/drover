@@ -61,6 +61,15 @@ func invalidf(format string, args ...any) error {
 	return invalidError{fmt.Errorf(format, args...)}
 }
 
+// refused marks as ErrInvalid an error of Postgres refusing the values it was given, such
+// as JSON it cannot store or a key too long for its index.
+func refused(err error) error {
+	if code := pgCode(err); strings.HasPrefix(code, "22") || code == programLimitExceeded {
+		return invalidError{err}
+	}
+	return err
+}
+
 func pgCode(err error) string {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
@@ -77,6 +86,7 @@ const (
 	serializationFailure = "40001"
 	internalError        = "XX000"
 	inFailedTransaction  = "25P02"
+	programLimitExceeded = "54000"
 )
 
 // raced reports a transaction that failed uncommitted because it raced another, so that

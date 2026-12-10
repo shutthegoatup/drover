@@ -144,11 +144,12 @@ func (c *Client) Send(ctx context.Context, queue string, data any, opts ...SendO
 	}
 	trace := c.traceOf(ctx)
 	if m.opts.debounce {
-		return c.debounce(ctx, m, trace)
+		sent, err := c.debounce(ctx, m, trace)
+		return sent, refused(err)
 	}
 	sent, err := c.insert(ctx, []prepared{m}, trace)
 	if err != nil {
-		return Sent{}, err
+		return Sent{}, refused(err)
 	}
 	return sent[0], nil
 }
@@ -179,7 +180,8 @@ func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) 
 	if err := checkBatchDeps(batch, byID); err != nil {
 		return nil, err
 	}
-	return c.insert(ctx, batch, c.traceOf(ctx))
+	sent, err := c.insert(ctx, batch, c.traceOf(ctx))
+	return sent, refused(err)
 }
 
 // checkBatchDeps refuses dependencies within a batch that could never be met: on a job

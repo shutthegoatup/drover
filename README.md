@@ -97,7 +97,8 @@ w := drover.NewWorker(hc, drover.WorkerConfig{})
 
 A worker over HTTP runs no supervisor: the host serving the protocol runs one.
 
-Services can send jobs over HTTP too, with the same options as `SendMany`:
+Services can send jobs over HTTP too, with the same options as `SendMany`, once the handler
+allows it with `HandlerConfig{Send: true}`:
 
 ```go
 sent, err := hc.Send(ctx, droverhttp.Message{Queue: "emails", Data: email, Delay: time.Minute})

@@ -30,8 +30,7 @@ type Protocol struct {
 	MissingQueue string
 	// Add sends a ready job with the payload to the queue and returns its id.
 	Add func(t *testing.T, queue string, data any) uuid.UUID
-	// Sends reports that the server accepts sendJobs; one that does not must answer it 404,
-	// with code unsupported or, as servers older than sendJobs do, not_found.
+	// Sends reports that the server accepts sendJobs, whose subtests run only then.
 	Sends bool
 }
 
@@ -140,13 +139,6 @@ func TestProtocol(t *testing.T, p Protocol) {
 		return fmt.Sprintf(`{"jobs":[{"queue":%q,"id":%q%s}]}`, p.Queue, id, fields)
 	}
 	if !p.Sends {
-		t.Run("send unsupported", func(t *testing.T) {
-			resp := c.call(t, "sendJobs", "POST", "/jobs", sendOne(uuid.NewV7(), ""))
-			resp.status(t, 404)
-			if code := resp.body["code"]; code != "unsupported" && code != "not_found" {
-				t.Fatalf("problem code %v, want unsupported or not_found: %s", code, resp.raw)
-			}
-		})
 		return
 	}
 

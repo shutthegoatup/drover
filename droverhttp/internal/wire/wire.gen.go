@@ -225,7 +225,7 @@ type ReleaseRequest struct {
 
 // SendJob A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job.
 type SendJob struct {
-	// AfterFinished Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it.
+	// AfterFinished Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.
 	AfterFinished []uuid.UUID `json:"after_finished,omitempty,omitzero"`
 
 	// Data Any JSON value.
@@ -235,7 +235,7 @@ type SendJob struct {
 	Debounce string `json:"debounce,omitempty,omitzero"`
 	DelayMS  Millis `json:"delay_ms,omitempty,omitzero"`
 
-	// DependsOn Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it.
+	// DependsOn Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.
 	DependsOn []uuid.UUID `json:"depends_on,omitempty,omitzero"`
 
 	// ID Chosen by the client; not the nil UUID. A job whose id exists already is a duplicate.
@@ -257,6 +257,7 @@ type SendJob struct {
 
 // SendRequest defines model for SendRequest.
 type SendRequest struct {
+	// Jobs A server may bound how many; droverhttp's default is 1,000.
 	Jobs []SendJob `json:"jobs"`
 }
 

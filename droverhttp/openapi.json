@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, not_found, too_large, forbidden, unsupported, queue_not_found, job_not_found, lease_lost, overloaded or internal. Clients may retry every request after a network error, a 5xx or a 429, honouring Retry-After, except fetch: a fetch is retried only after a 503 with code overloaded, which the server sends before it claims any job.\n\nA send adds jobs, all of them or none. The client chooses each job's id, so a repeated send finds the jobs its first try made and adds none. A server that does not accept sends answers 404 with code unsupported, and one older than sending with code not_found.\n\nNo string may hold U+0000, which Postgres cannot store; a request with one is a bad request."
+    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, not_found, too_large, forbidden, unsupported, queue_not_found, job_not_found, lease_lost, overloaded or internal. Clients may retry every request after a network error, a 5xx or a 429, honouring Retry-After, except fetch: a fetch is retried only after a 503 with code overloaded, which the server sends before it claims any job.\n\nA send adds jobs, all of them or none. The client chooses each job's id, so a repeated send finds the jobs its first try made and adds none. A server that does not accept sends answers 404 with code unsupported, and one older than sending with code not_found.\n\nNo string may hold U+0000, which Postgres cannot store; a request with one is a bad request, as is a send with data or a key Postgres refuses to store."
   },
   "paths": {
     "/queues/{queue}/fetch": {
@@ -728,7 +728,8 @@
             "minItems": 1,
             "items": {
               "$ref": "#/components/schemas/SendJob"
-            }
+            },
+            "description": "A server may bound how many; droverhttp's default is 1,000."
           }
         }
       },
@@ -782,7 +783,7 @@
           },
           "depends_on": {
             "type": "array",
-            "description": "Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it.",
+            "description": "Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.",
             "items": {
               "type": "string",
               "format": "uuid"
@@ -790,7 +791,7 @@
           },
           "after_finished": {
             "type": "array",
-            "description": "Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it.",
+            "description": "Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.",
             "items": {
               "type": "string",
               "format": "uuid"
