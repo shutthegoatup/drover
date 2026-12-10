@@ -25,15 +25,17 @@ go test -race -shuffle=on ./...
   released.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
   `droverhttptest.TestProtocol` must cover it.
-- Add a line to [CHANGELOG.md](CHANGELOG.md) under Unreleased for anything a user would
-  notice. Until v1 a breaking change is allowed in a minor version, but say so there.
+- Title the pull request as a [Conventional Commits](https://www.conventionalcommits.org/)
+  header, such as `fix(worker): …`. The title is the release note, so write it for a user.
+  Mark a breaking change with `!`, as in `feat!: …`, and start a paragraph of the
+  description with `BREAKING CHANGE:` saying what users must change; the release quotes it.
+  CI fails a change to the exported API that is not marked. Until v1 a breaking change is
+  allowed in a minor version.
 
 ## Releasing
 
-Move the changelog's Unreleased entries under the new version, merge, then tag:
-
-```sh
-git tag v0.x.y && git push origin v0.x.y
-```
-
-The tag publishes a GitHub release and asks the Go module proxy to index the version.
+Every merge to main is released once CI passes on it. The version comes from the titles of
+the pull requests merged since the last release: `feat` makes a minor version, `!` a major
+one from v1 and a minor one before, and anything else a patch. The release's notes list
+those pull requests and say when the schema changed. To publish a prerelease, push its tag
+by hand, such as `v0.3.0-rc.1`.

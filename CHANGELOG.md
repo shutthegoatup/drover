@@ -6,7 +6,9 @@ minor version may break the API, and a patch version never does.
 
 A change that needs `Client.Migrate` run again says so under **Schema**.
 
-## Unreleased
+From v0.2.0, every merge to main is released and the changes are in each
+[release's notes](https://github.com/shutthegoatup/drover/releases), which open with any
+breaking changes and say when the schema changed.
 
 ## [0.1.0] - 2026-12-10
 
