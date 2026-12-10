@@ -156,7 +156,8 @@ migration itself.
   `PollIntervalMax` (1s and 5s by default), so a job sent to an idle queue starts within
   that. There is no LISTEN/NOTIFY, so a worker holds no connection of its own and behaves
   the same over HTTP as over Postgres.
-- The database is reached through pgx; there is no `database/sql` driver.
+- The database is reached through pgx. A `database/sql` transaction on pgx's stdlib driver,
+  such as an ORM opens, can still send and settle jobs: `c.With(drover.SQLTx(tx))`.
 - A job waiting for others is released as soon as the last of them settles. A settle inside
   a REPEATABLE READ or SERIALIZABLE transaction cannot see a job sent to wait for it after
   the transaction began, and neither can a release older than dependencies, running beside
