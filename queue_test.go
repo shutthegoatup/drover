@@ -1,0 +1,159 @@
+package drover
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestQueueDefaults(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{QueueDefaults: QueueConfig{MaxAttempts: 2, Lease: 2 * time.Minute}})
+	declare(t, c, "dead", QueueConfig{})
+	declare(t, c, "q", QueueConfig{Lease: 30 * time.Second, Backoff: Constant, DeadLetter: "dead", MaxRunning: 4})
+	q, err := c.Queue(ctx, "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := QueueConfig{
+		MaxAttempts:   2,
+		RetryDelay:    10 * time.Second,
+		Backoff:       Constant,
+		RetryDelayMax: time.Hour,
+		Lease:         30 * time.Second,
+		TimeLimit:     -1,
+		Retention:     7 * 24 * time.Hour,
+		DeadLetter:    "dead",
+		MaxRunning:    4,
+	}
+	if q.Config != want {
+		t.Fatalf("config = %+v, want %+v", q.Config, want)
+	}
+}
+
+func TestQueueSettingsApplyToWaitingJobs(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{Lease: time.Minute})
+	send(t, c, "q", 1)
+	declare(t, c, "q", QueueConfig{Lease: 5 * time.Minute})
+	j := fetch(t, c, "q", 1)[0]
+	if got := j.LeaseExpiresAt.Sub(j.AttemptedAt); got != 5*time.Minute {
+		t.Fatalf("lease = %v, want the updated 5m", got)
+	}
+}
+
+func TestQueues(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	for _, name := range []string{"b", "a", "c"} {
+		declare(t, c, name, QueueConfig{})
+	}
+	qs, err := c.Queues(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qs) != 3 || qs[0].Name != "a" || qs[1].Name != "b" || qs[2].Name != "c" {
+		t.Fatalf("queues = %v", qs)
+	}
+}
+
+func TestDeleteQueue(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "dead", QueueConfig{})
+	declare(t, c, "q", QueueConfig{DeadLetter: "dead"})
+	sent := send(t, c, "q", 1)
+
+	if err := c.DeleteQueue(ctx, "dead"); !errors.Is(err, ErrQueueInUse) {
+		t.Fatalf("deleting a dead-letter queue in use: err = %v, want ErrQueueInUse", err)
+	}
+	if err := c.DeleteQueue(ctx, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetJob(ctx, sent.ID); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("a deleted queue's job remains: %v", err)
+	}
+	if _, err := c.Queue(ctx, "q"); !errors.Is(err, ErrQueueNotFound) {
+		t.Fatalf("Queue after delete: err = %v", err)
+	}
+	if err := c.DeleteQueue(ctx, "q"); !errors.Is(err, ErrQueueNotFound) {
+		t.Fatalf("deleting twice: err = %v", err)
+	}
+}
+
+func TestDeclareQueueRejects(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	tests := []struct {
+		name  string
+		queue string
+		cfg   QueueConfig
+		is    error
+	}{
+		{"empty name", "", QueueConfig{}, nil},
+		{"own dead letter", "q", QueueConfig{DeadLetter: "q"}, nil},
+		{"missing dead letter", "q", QueueConfig{DeadLetter: "nope"}, ErrQueueNotFound},
+		{"negative attempts", "q", QueueConfig{MaxAttempts: -1}, nil},
+		{"negative lease", "q", QueueConfig{Lease: -1}, nil},
+		{"unknown backoff", "q", QueueConfig{Backoff: 9}, nil},
+	}
+	for _, tt := range tests {
+		err := c.DeclareQueue(ctx, tt.queue, tt.cfg)
+		if err == nil || (tt.is != nil && !errors.Is(err, tt.is)) {
+			t.Errorf("%s: err = %v", tt.name, err)
+		}
+	}
+}
+
+func TestMigrate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatalf("a second Migrate: %v", err)
+	}
+	if _, err := pool(t).Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (999)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(ctx); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("Migrate on a newer schema: err = %v, want ErrSchemaVersion", err)
+	}
+}
+
+func TestMigrateRace(t *testing.T) {
+	t.Parallel()
+	p := pool(t)
+	c, _ := newClient(t, Config{Schema: "drover_test_race"})
+	if _, err := p.Exec(t.Context(), "DROP SCHEMA drover_test_race CASCADE"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := c.Migrate(context.WithoutCancel(t.Context())); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	declare(t, c, "q", QueueConfig{})
+}
+
+func TestNewRejectsSchema(t *testing.T) {
+	t.Parallel()
+	var p *pgxpool.Pool
+	for _, schema := range []string{`drover"; DROP TABLE x; --`, "Drover", "1drover", "a-b"} {
+		if _, err := New(p, Config{Schema: schema}); err == nil {
+			t.Errorf("schema %q was accepted", schema)
+		}
+	}
+}

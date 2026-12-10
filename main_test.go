@@ -1,0 +1,126 @@
+package drover
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"sync"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Tests that need Postgres read DROVER_TEST_DATABASE_URL. Without it they skip, unless CI
+// is set, where they fail.
+var testPool = sync.OnceValues(func() (*pgxpool.Pool, error) {
+	url := os.Getenv("DROVER_TEST_DATABASE_URL")
+	if url == "" {
+		return nil, nil
+	}
+	return pgxpool.New(context.Background(), url)
+})
+
+func pool(t testing.TB) *pgxpool.Pool {
+	t.Helper()
+	p, err := testPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p == nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("DROVER_TEST_DATABASE_URL is not set")
+		}
+		t.Skip("DROVER_TEST_DATABASE_URL is not set")
+	}
+	return p
+}
+
+// testClock is a clock a test moves by hand.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// newClient returns a client on a fresh, migrated schema that the test drops when it ends,
+// and the clock its statements read.
+func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
+	t.Helper()
+	p := pool(t)
+	clock := newTestClock()
+	if cfg.Schema == "" {
+		cfg.Schema = fmt.Sprintf("drover_test_%x", rand.Uint64())
+	}
+	if cfg.Now == nil {
+		cfg.Now = clock.Now
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(t.Output(), nil))
+	}
+	c, err := New(p, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := p.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+cfg.Schema+" CASCADE"); err != nil {
+			t.Errorf("dropping schema: %v", err)
+		}
+	})
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return c, clock
+}
+
+func declare(t testing.TB, c *Client, name string, cfg QueueConfig) {
+	t.Helper()
+	if err := c.DeclareQueue(t.Context(), name, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func send(t testing.TB, c *Client, queue string, data any, opts ...SendOption) Sent {
+	t.Helper()
+	sent, err := c.Send(t.Context(), queue, data, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sent
+}
+
+func fetch(t testing.TB, c *Client, queue string, n int) []*RawJob {
+	t.Helper()
+	jobs, err := c.Fetch(t.Context(), queue, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jobs
+}
+
+func getJob(t testing.TB, c *Client, id uuid.UUID) *RawJob {
+	t.Helper()
+	j, err := c.GetJob(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}

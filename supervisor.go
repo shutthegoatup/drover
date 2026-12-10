@@ -1,0 +1,263 @@
+package drover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/drover/internal/dbsqlc"
+)
+
+// SupervisorConfig configures a Supervisor. The zero value is ready to use.
+type SupervisorConfig struct {
+	// Interval is how often deferred jobs are made ready, run-out leases are failed and
+	// schedules fire. Default 1s.
+	Interval time.Duration
+
+	// RetainInterval is how often finished jobs past their queue's Retention are deleted.
+	// Default 1m.
+	RetainInterval time.Duration
+
+	// BatchSize is the most rows one statement touches. Default 1,000.
+	BatchSize int
+
+	// Logger receives the supervisor's logs. Default: the client's.
+	Logger *slog.Logger
+}
+
+// Supervisor keeps time for a schema: it makes deferred and retrying jobs ready, fails
+// attempts whose lease ran out, fires schedules and deletes old finished jobs. Without one
+// running, deferred jobs wait and abandoned jobs stay leased. Several may run at once; each
+// pass takes its rows with row locks, so they share the work rather than repeat it.
+type Supervisor struct {
+	c   *Client
+	cfg SupervisorConfig
+}
+
+// NewSupervisor returns a Supervisor for c's schema.
+func NewSupervisor(c *Client, cfg SupervisorConfig) *Supervisor {
+	if cfg.Interval <= 0 {
+		cfg.Interval = time.Second
+	}
+	if cfg.RetainInterval <= 0 {
+		cfg.RetainInterval = time.Minute
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = 1000
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = c.logger
+	}
+	return &Supervisor{c: c, cfg: cfg}
+}
+
+// Pass names, as Health reports them.
+const (
+	PassPromote = "promote"
+	PassExpire  = "expire"
+	PassCron    = "cron"
+	PassRetain  = "retain"
+)
+
+// Run supervises until ctx is done, then returns nil. A failed pass is logged and tried
+// again at the next tick.
+func (s *Supervisor) Run(ctx context.Context) error {
+	tick := time.NewTicker(s.cfg.Interval)
+	defer tick.Stop()
+	var lastRetain time.Time
+	for {
+		retain := time.Since(lastRetain) >= s.cfg.RetainInterval
+		if err := s.pass(ctx, retain); err != nil && ctx.Err() == nil {
+			s.cfg.Logger.ErrorContext(ctx, "drover: supervisor pass failed", "error", err)
+		} else if retain {
+			lastRetain = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+	}
+}
+
+// RunOnce runs every pass once, retention included.
+func (s *Supervisor) RunOnce(ctx context.Context) error { return s.pass(ctx, true) }
+
+func (s *Supervisor) pass(ctx context.Context, retain bool) error {
+	passes := []struct {
+		name string
+		run  func(context.Context) (int, error)
+	}{
+		{PassPromote, s.promote},
+		{PassExpire, s.expire},
+		{PassCron, s.cron},
+	}
+	if retain {
+		passes = append(passes, struct {
+			name string
+			run  func(context.Context) (int, error)
+		}{PassRetain, s.retain})
+	}
+	var ran []string
+	var errs []error
+	for _, p := range passes {
+		if _, err := p.run(ctx); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		ran = append(ran, p.name)
+	}
+	if len(ran) > 0 {
+		errs = append(errs, s.c.queries.MarkPasses(ctx, s.c.conn(), dbsqlc.MarkPassesParams{Pass: ran, Now: s.c.clock()}))
+	}
+	return errors.Join(errs...)
+}
+
+// drain repeats a statement while it fills its batch.
+func (s *Supervisor) drain(ctx context.Context, step func() (int, error)) (int, error) {
+	total := 0
+	for {
+		n, err := step()
+		total += n
+		if err != nil || n < s.cfg.BatchSize || ctx.Err() != nil {
+			return total, err
+		}
+	}
+}
+
+func (s *Supervisor) promote(ctx context.Context) (int, error) {
+	return s.drain(ctx, func() (int, error) {
+		n, err := s.c.queries.PromoteJobs(ctx, s.c.conn(), dbsqlc.PromoteJobsParams{
+			Now: s.c.clock(), Max: int32(s.cfg.BatchSize),
+		})
+		return int(n), err
+	})
+}
+
+var (
+	errLeaseExpired = ErrorJSON(errors.New("lease expired"))
+	errTimeLimit    = ErrorJSON(errors.New("time limit exceeded"))
+)
+
+func (s *Supervisor) expire(ctx context.Context) (int, error) {
+	return s.drain(ctx, func() (int, error) {
+		expired, err := s.c.queries.ExpiredLeases(ctx, s.c.conn(), dbsqlc.ExpiredLeasesParams{
+			Now: s.c.clock(), Max: int32(s.cfg.BatchSize),
+		})
+		if err != nil || len(expired) == 0 {
+			return 0, err
+		}
+		arg := dbsqlc.FailJobsParams{Now: s.c.clock(), ExpiredOnly: true}
+		for _, e := range expired {
+			reason := errLeaseExpired
+			if e.TimedOut {
+				reason = errTimeLimit
+			}
+			arg.ID = append(arg.ID, e.ID)
+			arg.Queue = append(arg.Queue, e.Queue)
+			arg.Attempt = append(arg.Attempt, e.Attempt)
+			arg.Error = append(arg.Error, reason)
+			arg.RetryAfter = append(arg.RetryAfter, 0)
+			arg.HasRetryAfter = append(arg.HasRetryAfter, false)
+			arg.DeadLetterID = append(arg.DeadLetterID, uuid.NewV7())
+		}
+		if _, err := s.c.queries.FailJobs(ctx, s.c.conn(), arg); err != nil {
+			return 0, err
+		}
+		return len(expired), nil
+	})
+}
+
+func (s *Supervisor) retain(ctx context.Context) (int, error) {
+	return s.drain(ctx, func() (int, error) {
+		n, err := s.c.queries.DeleteFinished(ctx, s.c.conn(), dbsqlc.DeleteFinishedParams{
+			Now: s.c.clock(), Max: int32(s.cfg.BatchSize),
+		})
+		return int(n), err
+	})
+}
+
+// cron fires due schedules. A schedule that missed several times while no supervisor ran
+// fires once, then waits for its next time after now.
+func (s *Supervisor) cron(ctx context.Context) (int, error) {
+	due, err := s.c.queries.AnyScheduleDue(ctx, s.c.conn(), s.c.clock())
+	if err != nil || !due {
+		return 0, err
+	}
+	fired := 0
+	err = pgx.BeginFunc(ctx, s.c.db, func(tx pgx.Tx) error {
+		c := s.c.With(tx)
+		rows, err := c.queries.LockDueSchedules(ctx, c.conn(), dbsqlc.LockDueSchedulesParams{
+			Now: c.clock(), Max: int32(s.cfg.BatchSize),
+		})
+		if err != nil {
+			return err
+		}
+		var next dbsqlc.SetScheduleNextRunsParams
+		for _, r := range rows {
+			at, err := nextRun(r.Cron, r.TimeZone, r.Now)
+			if err != nil {
+				s.cfg.Logger.ErrorContext(ctx, "drover: schedule has no next run", "schedule", r.Name, "error", err)
+				continue
+			}
+			if r.NextRunAt != nil {
+				if err := s.fire(ctx, c, r); err != nil {
+					return err
+				}
+				fired++
+			}
+			next.Name = append(next.Name, r.Name)
+			next.NextRunAt = append(next.NextRunAt, at)
+		}
+		return c.queries.SetScheduleNextRuns(ctx, c.conn(), next)
+	})
+	return fired, err
+}
+
+func (s *Supervisor) fire(ctx context.Context, c *Client, r dbsqlc.LockDueSchedulesRow) error {
+	_, err := c.Send(ctx, r.Queue, json.RawMessage(r.Data), Priority(int(r.Priority)))
+	if errors.Is(err, ErrQueueNotFound) {
+		s.cfg.Logger.WarnContext(ctx, "drover: schedule's queue does not exist", "schedule", r.Name, "queue", r.Queue)
+		return nil
+	}
+	return err
+}
+
+func nextRun(cron, zone string, after time.Time) (time.Time, error) {
+	expr, err := parseCron(cron)
+	if err != nil {
+		return time.Time{}, err
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return expr.next(after, loc)
+}
+
+// PassHealth is when a supervisor pass last ran in the schema.
+type PassHealth struct {
+	Pass  string
+	RanAt time.Time
+	// Age is how long ago, by the database's clock.
+	Age time.Duration
+}
+
+// Health reports when each supervisor pass last ran, by any supervisor. A pass that has
+// not run for several intervals means no supervisor is working.
+func (c *Client) Health(ctx context.Context) ([]PassHealth, error) {
+	rows, err := c.queries.Passes(ctx, c.conn(), c.clock())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PassHealth, len(rows))
+	for i, r := range rows {
+		out[i] = PassHealth{Pass: r.Pass, RanAt: r.RanAt, Age: r.Age}
+	}
+	return out, nil
+}

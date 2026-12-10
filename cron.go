@@ -1,0 +1,235 @@
+package drover
+
+import (
+	"fmt"
+	"math/bits"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// cronExpr is a parsed cron expression: five fields, or six with seconds first.
+type cronExpr struct {
+	second, minute, hour, dom, month, dow uint64
+	domAny, dowAny                        bool
+}
+
+var cronMacros = map[string]string{
+	"@yearly":   "0 0 1 1 *",
+	"@annually": "0 0 1 1 *",
+	"@monthly":  "0 0 1 * *",
+	"@weekly":   "0 0 * * 0",
+	"@daily":    "0 0 * * *",
+	"@midnight": "0 0 * * *",
+	"@hourly":   "0 * * * *",
+}
+
+var (
+	monthNames = map[string]int{"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+		"jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+	dayNames = map[string]int{"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+)
+
+func parseCron(expression string) (*cronExpr, error) {
+	if macro, ok := cronMacros[strings.ToLower(strings.TrimSpace(expression))]; ok {
+		expression = macro
+	}
+	fields := strings.Fields(expression)
+	switch len(fields) {
+	case 5:
+		fields = append([]string{"0"}, fields...)
+	case 6:
+	default:
+		return nil, fmt.Errorf("drover: cron %q: want 5 or 6 fields", expression)
+	}
+	var c cronExpr
+	specs := []struct {
+		into     *uint64
+		min, max int
+		names    map[string]int
+	}{
+		{&c.second, 0, 59, nil},
+		{&c.minute, 0, 59, nil},
+		{&c.hour, 0, 23, nil},
+		{&c.dom, 1, 31, nil},
+		{&c.month, 1, 12, monthNames},
+		{&c.dow, 0, 7, dayNames},
+	}
+	for i, s := range specs {
+		set, err := parseCronField(fields[i], s.min, s.max, s.names)
+		if err != nil {
+			return nil, fmt.Errorf("drover: cron %q: %w", expression, err)
+		}
+		*s.into = set
+	}
+	if c.dow&(1<<7) != 0 {
+		c.dow |= 1
+	}
+	c.domAny = isWildcard(fields[3])
+	c.dowAny = isWildcard(fields[5])
+	return &c, nil
+}
+
+func isWildcard(field string) bool { return field == "*" || field == "?" }
+
+func parseCronField(raw string, min, max int, names map[string]int) (uint64, error) {
+	var set uint64
+	for part := range strings.SplitSeq(raw, ",") {
+		span, stepText, stepped := strings.Cut(part, "/")
+		step := 1
+		if stepped {
+			n, err := strconv.Atoi(stepText)
+			if err != nil || n < 1 {
+				return 0, fmt.Errorf("invalid step in %q", part)
+			}
+			step = n
+		}
+		lo, hi := min, max
+		switch {
+		case isWildcard(span):
+		case strings.Contains(span, "-"):
+			a, b, _ := strings.Cut(span, "-")
+			var err error
+			if lo, err = parseCronValue(a, names); err != nil {
+				return 0, fmt.Errorf("invalid range %q", part)
+			}
+			if hi, err = parseCronValue(b, names); err != nil {
+				return 0, fmt.Errorf("invalid range %q", part)
+			}
+		default:
+			n, err := parseCronValue(span, names)
+			if err != nil {
+				return 0, fmt.Errorf("invalid value %q", part)
+			}
+			lo, hi = n, n
+			if stepped {
+				hi = max
+			}
+		}
+		if lo < min || hi > max || lo > hi {
+			return 0, fmt.Errorf("%q is out of range %d-%d", part, min, max)
+		}
+		for v := lo; v <= hi; v += step {
+			set |= 1 << v
+		}
+	}
+	return set, nil
+}
+
+func parseCronValue(s string, names map[string]int) (int, error) {
+	if n, ok := names[strings.ToLower(s)]; ok {
+		return n, nil
+	}
+	return strconv.Atoi(s)
+}
+
+func has(set uint64, v int) bool { return set&(1<<v) != 0 }
+
+// nextIn returns the lowest value in set that is at least v, or -1.
+func nextIn(set uint64, v int) int {
+	rest := set >> v << v
+	if rest == 0 {
+		return -1
+	}
+	return bits.TrailingZeros64(rest)
+}
+
+func (c *cronExpr) dayMatches(y int, m time.Month, d int) bool {
+	dom := has(c.dom, d)
+	dow := has(c.dow, int(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Weekday()))
+	switch {
+	case !c.domAny && !c.dowAny:
+		return dom || dow
+	case !c.domAny:
+		return dom
+	case !c.dowAny:
+		return dow
+	}
+	return true
+}
+
+func (c *cronExpr) everyHour() bool { return c.hour == 1<<24-1 }
+
+// next returns the first time after ref that the expression names, read in loc. A time that
+// clocks skip runs as soon as they resume, and a time they repeat runs once, except that an
+// expression for every hour runs in both copies of a repeated hour.
+func (c *cronExpr) next(ref time.Time, loc *time.Location) (time.Time, error) {
+	limit := ref.AddDate(9, 0, 0)
+	var t time.Time
+	if c.everyHour() {
+		t = c.nextElapsed(ref, loc, limit)
+	} else {
+		t = c.nextWallClock(ref, loc, limit)
+	}
+	if t.IsZero() {
+		return t, fmt.Errorf("drover: cron has no time before %s", limit.UTC().Format(time.RFC3339))
+	}
+	return t, nil
+}
+
+// nextElapsed walks forward in elapsed time, so it passes through a repeated hour twice.
+func (c *cronExpr) nextElapsed(ref time.Time, loc *time.Location, limit time.Time) time.Time {
+	t := ref.In(loc).Truncate(time.Second).Add(time.Second)
+	for t.Before(limit) {
+		y, m, d := t.Date()
+		switch {
+		case !has(c.month, int(m)):
+			t = wallClock(y, m+1, 1, 0, 0, 0, loc)
+		case !c.dayMatches(y, m, d):
+			t = wallClock(y, m, d+1, 0, 0, 0, loc)
+		case !has(c.minute, t.Minute()):
+			t = t.Add(time.Duration(60-t.Second()) * time.Second)
+		case !has(c.second, t.Second()):
+			t = t.Add(time.Second)
+		default:
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+// nextWallClock searches the calendar, so each wall-clock time is a candidate once.
+func (c *cronExpr) nextWallClock(ref time.Time, loc *time.Location, limit time.Time) time.Time {
+	start := ref.In(loc)
+	y, m, d := start.Date()
+	hh, mm, ss := start.Clock()
+	for {
+		if time.Date(y, m, d, 0, 0, 0, 0, loc).After(limit) {
+			return time.Time{}
+		}
+		if has(c.month, int(m)) && c.dayMatches(y, m, d) {
+			for h := nextIn(c.hour, hh); h >= 0; h = nextIn(c.hour, h+1) {
+				firstMinute := 0
+				if h == hh {
+					firstMinute = mm
+				}
+				for mi := nextIn(c.minute, firstMinute); mi >= 0; mi = nextIn(c.minute, mi+1) {
+					firstSecond := 0
+					if h == hh && mi == mm {
+						firstSecond = ss
+					}
+					for s := nextIn(c.second, firstSecond); s >= 0; s = nextIn(c.second, s+1) {
+						if t := wallClock(y, m, d, h, mi, s, loc); t.After(ref) {
+							return t
+						}
+					}
+				}
+			}
+		}
+		y, m, d = time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC).Date()
+		hh, mm, ss = 0, 0, 0
+	}
+}
+
+// wallClock is time.Date, except that a time clocks skip moves forward by the length of
+// the skip, where time.Date moves it back.
+func wallClock(y int, m time.Month, d, h, mi, s int, loc *time.Location) time.Time {
+	t := time.Date(y, m, d, h, mi, s, 0, loc)
+	if t.Hour() == h && t.Minute() == mi {
+		return t
+	}
+	_, before := t.Zone()
+	_, end := t.ZoneBounds()
+	_, after := end.Zone()
+	return t.Add(time.Duration(after-before) * time.Second)
+}

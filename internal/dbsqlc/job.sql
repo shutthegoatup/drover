@@ -1,0 +1,487 @@
+-- Every statement that reads the clock takes an optional now, which only tests set.
+
+-- name: InsertJobs :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+input AS (
+    SELECT
+        generate_subscripts(@id::uuid[], 1) AS ord,
+        unnest(@id::uuid[]) AS id,
+        unnest(@queue::text[]) AS queue,
+        unnest(@priority::integer[]) AS priority,
+        unnest(@data::jsonb[]) AS data,
+        unnest(@run_at::timestamptz[]) AS run_at,
+        unnest(@absolute::boolean[]) AS absolute,
+        unnest(@delay::interval[]) AS delay,
+        unnest(@max_attempts::integer[]) AS max_attempts,
+        unnest(@key::text[]) AS key,
+        unnest(@unique_scope::text[]) AS unique_scope,
+        unnest(@unique_period::interval[]) AS unique_period,
+        unnest(@trace::jsonb[]) AS trace
+),
+inserted AS (
+    INSERT INTO /* TEMPLATE: schema */job AS j (
+        id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, unique_slot,
+        trace, created_at
+    )
+    SELECT
+        i.id,
+        i.queue,
+        CASE WHEN t.run_at > c.now THEN 'scheduled' ELSE 'available' END::/* TEMPLATE: schema */job_state,
+        i.priority,
+        i.data,
+        t.run_at,
+        nullif(i.max_attempts, 0),
+        nullif(i.key, ''),
+        nullif(i.unique_scope, '')::/* TEMPLATE: schema */unique_scope,
+        CASE WHEN i.unique_scope = 'period' THEN date_bin(i.unique_period, c.now, 'epoch') END,
+        i.trace,
+        c.now
+    FROM input AS i
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
+    CROSS JOIN clock AS c
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN i.absolute THEN i.run_at ELSE c.now + i.delay END AS run_at
+    ) AS t
+    WHERE NOT EXISTS (
+        SELECT FROM input AS m
+        WHERE NOT EXISTS (SELECT FROM /* TEMPLATE: schema */queue AS mq WHERE mq.name = m.queue)
+    )
+    -- Within a batch, the first message holding a key wins.
+    ORDER BY i.ord
+    ON CONFLICT DO NOTHING
+    RETURNING j.id
+)
+SELECT
+    i.id::uuid AS id,
+    (q.name IS NOT NULL)::boolean AS queue_exists,
+    (ins.id IS NOT NULL)::boolean AS inserted
+FROM input AS i
+LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
+LEFT JOIN inserted AS ins ON ins.id = i.id;
+
+-- A debounced send replaces the payload and run time of the job that holds its key
+-- until first claimed, or inserts a new one.
+-- name: DebounceJob :one
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+upserted AS (
+    INSERT INTO /* TEMPLATE: schema */job AS j (
+        id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, trace, created_at
+    )
+    SELECT
+        @id::uuid,
+        q.name,
+        CASE WHEN t.run_at > c.now THEN 'scheduled' ELSE 'available' END::/* TEMPLATE: schema */job_state,
+        @priority::integer,
+        @data::jsonb,
+        t.run_at,
+        sqlc.narg('max_attempts')::integer,
+        @key::text,
+        'queued',
+        sqlc.narg('trace')::jsonb,
+        c.now
+    FROM /* TEMPLATE: schema */queue AS q
+    CROSS JOIN clock AS c
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN @absolute::boolean THEN @run_at::timestamptz ELSE c.now + @delay::interval END AS run_at
+    ) AS t
+    WHERE q.name = @queue::text
+    ON CONFLICT (queue, key, unique_slot) WHERE CASE unique_scope
+        WHEN 'queued' THEN attempt = 0 AND state IN ('scheduled', 'available')
+        WHEN 'unfinished' THEN state IN ('scheduled', 'available', 'running')
+        WHEN 'period' THEN state <> 'cancelled'
+    END
+    DO UPDATE SET
+        state = excluded.state,
+        priority = excluded.priority,
+        data = excluded.data,
+        run_at = excluded.run_at,
+        max_attempts = excluded.max_attempts,
+        trace = excluded.trace
+    WHERE j.unique_scope = 'queued' AND j.attempt = 0
+    RETURNING j.id
+)
+SELECT
+    EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */queue AS e WHERE e.name = @queue::text
+    )::boolean AS queue_exists,
+    coalesce((SELECT u.id FROM upserted AS u), '00000000-0000-0000-0000-000000000000')::uuid AS id;
+
+-- Runs before ClaimJobs in the same transaction. On a queue with max_running it takes the
+-- queue's row lock, so that ClaimJobs, a later statement, counts every earlier claim.
+-- name: GateQueue :one
+WITH locked AS (
+    SELECT l.name
+    FROM /* TEMPLATE: schema */queue AS l
+    WHERE l.name = @queue::text AND l.max_running IS NOT NULL
+    FOR NO KEY UPDATE
+)
+SELECT
+    EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */queue AS e WHERE e.name = @queue::text
+    )::boolean AS queue_exists,
+    EXISTS (SELECT 1 FROM locked)::boolean AS limited;
+
+-- name: ClaimJobs :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+settings AS (
+    SELECT name, lease, time_limit, max_running
+    FROM /* TEMPLATE: schema */queue
+    WHERE name = @queue
+),
+room AS (
+    SELECT CASE
+        WHEN s.max_running IS NULL THEN @max::integer
+        ELSE greatest(0, least(@max::integer, s.max_running - (
+            SELECT count(*)
+            FROM /* TEMPLATE: schema */job AS r
+            WHERE r.queue = s.name AND r.state = 'running'
+        )::integer))
+    END AS n
+    FROM settings AS s
+),
+picked AS (
+    SELECT p.id
+    FROM /* TEMPLATE: schema */job AS p
+    WHERE p.queue = @queue AND p.state = 'available'
+    ORDER BY p.priority DESC, p.run_at, p.id
+    LIMIT coalesce((SELECT n FROM room), 0)
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'running',
+    attempt = j.attempt + 1,
+    attempted_at = c.now,
+    deadline_at = c.now + s.time_limit,
+    lease_expires_at = least(c.now + s.lease, c.now + s.time_limit),
+    progress = NULL
+FROM picked AS p, settings AS s, clock AS c
+WHERE j.id = p.id
+RETURNING j.*;
+
+-- name: ExtendLeases :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+input AS (
+    SELECT
+        unnest(@id::uuid[]) AS id,
+        unnest(@queue::text[]) AS queue,
+        unnest(@attempt::integer[]) AS attempt,
+        unnest(@progress::jsonb[]) AS progress
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    lease_expires_at = least(c.now + q.lease, j.deadline_at),
+    progress = coalesce(i.progress, j.progress)
+FROM input AS i, /* TEMPLATE: schema */queue AS q, clock AS c
+WHERE j.id = i.id
+    AND j.queue = i.queue
+    AND j.attempt = i.attempt
+    AND j.state = 'running'
+    AND q.name = j.queue
+RETURNING
+    j.id,
+    (j.lease_expires_at - c.now)::interval AS lease_left,
+    (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
+    coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left;
+
+-- name: CompleteJob :execrows
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'completed',
+    output = sqlc.narg('output')::jsonb,
+    finished_at = c.now,
+    lease_expires_at = NULL
+FROM clock AS c
+WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
+
+-- A failed attempt goes back to the queue after the retry delay, or ends the job once the
+-- retry budget is spent, sending a copy to the queue's dead-letter queue. With expired_only
+-- it fails only attempts whose lease has run out, which is how the supervisor expires them.
+-- name: FailJobs :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+input AS (
+    SELECT
+        unnest(@id::uuid[]) AS id,
+        unnest(@queue::text[]) AS queue,
+        unnest(@attempt::integer[]) AS attempt,
+        unnest(@error::jsonb[]) AS error,
+        unnest(@retry_after::interval[]) AS retry_after,
+        unnest(@has_retry_after::boolean[]) AS has_retry_after,
+        unnest(@dead_letter_id::uuid[]) AS dead_letter_id
+),
+target AS (
+    SELECT
+        j.id,
+        j.attempt,
+        i.error,
+        i.dead_letter_id,
+        q.dead_letter,
+        j.failures + 1 >= coalesce(j.max_attempts, q.max_attempts) AS exhausted,
+        CASE
+            WHEN i.has_retry_after THEN i.retry_after
+            WHEN q.retry_backoff THEN least(
+                q.retry_delay_max,
+                q.retry_delay * power(2, least(j.failures, 16)) * (1 + random())
+            )
+            ELSE q.retry_delay
+        END AS delay
+    FROM input AS i
+    JOIN /* TEMPLATE: schema */job AS j
+        ON j.id = i.id AND j.queue = i.queue AND j.attempt = i.attempt AND j.state = 'running'
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = j.queue
+    CROSS JOIN clock AS c
+    WHERE NOT @expired_only::boolean OR j.lease_expires_at <= c.now
+),
+failed AS (
+    UPDATE /* TEMPLATE: schema */job AS j
+    SET
+        failures = j.failures + 1,
+        error = t.error,
+        lease_expires_at = NULL,
+        state = CASE
+            WHEN t.exhausted THEN 'failed'
+            WHEN t.delay > '0' THEN 'scheduled'
+            ELSE 'available'
+        END::/* TEMPLATE: schema */job_state,
+        run_at = CASE WHEN t.exhausted THEN j.run_at ELSE c.now + greatest(t.delay, '0') END,
+        finished_at = CASE WHEN t.exhausted THEN c.now END
+    FROM target AS t, clock AS c
+    WHERE j.id = t.id
+        AND j.attempt = t.attempt
+        AND j.state = 'running'
+        AND (NOT @expired_only::boolean OR j.lease_expires_at <= c.now)
+    RETURNING
+        j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.trace,
+        t.exhausted, t.dead_letter, t.dead_letter_id
+),
+dead AS (
+    INSERT INTO /* TEMPLATE: schema */job (
+        id, queue, state, priority, data, run_at, trace, origin_id, origin_queue, origin_error,
+        created_at
+    )
+    SELECT
+        f.dead_letter_id, f.dead_letter, 'available', f.priority, f.data, c.now, f.trace, f.id,
+        f.queue, f.error, c.now
+    FROM failed AS f
+    CROSS JOIN clock AS c
+    WHERE f.exhausted AND f.dead_letter IS NOT NULL
+    RETURNING origin_id
+)
+SELECT
+    f.id::uuid AS id,
+    f.state::/* TEMPLATE: schema */job_state AS state,
+    f.run_at::timestamptz AS run_at,
+    f.failures::integer AS failures,
+    (d.origin_id IS NOT NULL)::boolean AS dead_lettered
+FROM failed AS f
+LEFT JOIN dead AS d ON d.origin_id = f.id;
+
+-- name: ReleaseJob :execrows
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = CASE WHEN @delay::interval > '0' THEN 'scheduled' ELSE 'available' END::/* TEMPLATE: schema */job_state,
+    run_at = c.now + greatest(@delay::interval, '0'),
+    lease_expires_at = NULL
+FROM clock AS c
+WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
+
+-- name: CancelLease :execrows
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'cancelled',
+    error = sqlc.narg('error')::jsonb,
+    finished_at = c.now,
+    lease_expires_at = NULL
+FROM clock AS c
+WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
+
+-- name: LeaseOutcome :one
+SELECT queue, state, attempt
+FROM /* TEMPLATE: schema */job
+WHERE id = @id;
+
+-- name: CancelJob :one
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'cancelled',
+    finished_at = c.now,
+    lease_expires_at = NULL
+FROM clock AS c
+WHERE j.id = @id AND j.state IN ('scheduled', 'available', 'running')
+RETURNING j.*;
+
+-- name: RetryJob :one
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'available',
+    run_at = c.now,
+    finished_at = NULL,
+    max_attempts = greatest(coalesce(j.max_attempts, q.max_attempts), j.failures + 1)
+FROM /* TEMPLATE: schema */queue AS q, clock AS c
+WHERE j.id = @id AND j.state IN ('failed', 'cancelled') AND q.name = j.queue
+RETURNING j.*;
+
+-- name: GetJob :one
+SELECT *
+FROM /* TEMPLATE: schema */job
+WHERE id = @id;
+
+-- The predicate repeats job_unique's, which lets the planner use that index.
+-- name: JobsByKey :many
+SELECT *
+FROM /* TEMPLATE: schema */job
+WHERE queue = @queue
+    AND key = @key::text
+    AND CASE unique_scope
+        WHEN 'queued' THEN attempt = 0 AND state IN ('scheduled', 'available')
+        WHEN 'unfinished' THEN state IN ('scheduled', 'available', 'running')
+        WHEN 'period' THEN state <> 'cancelled'
+    END
+ORDER BY id;
+
+-- Ready jobs in fetch order. A page resumes after (priority, run_at, id): first the rest of
+-- that priority, then lower priorities, so each branch is one range of job_available.
+-- name: ListAvailable :many
+(
+    SELECT a.*
+    FROM /* TEMPLATE: schema */job AS a
+    WHERE a.queue = @queue::text
+        AND a.state = 'available'
+        AND a.priority = @after_priority::integer
+        AND (a.run_at, a.id) > (@after_run_at::timestamptz, @after_id::uuid)
+    ORDER BY a.run_at, a.id
+    LIMIT @max::integer
+)
+UNION ALL
+(
+    SELECT b.*
+    FROM /* TEMPLATE: schema */job AS b
+    WHERE b.queue = @queue::text AND b.state = 'available' AND b.priority < @after_priority::integer
+    ORDER BY b.priority DESC, b.run_at, b.id
+    LIMIT @max::integer
+)
+LIMIT @max::integer;
+
+-- job_scheduled holds every queue's deferred jobs, so this reads past other queues' rows.
+-- name: ListScheduled :many
+SELECT *
+FROM /* TEMPLATE: schema */job
+WHERE state = 'scheduled'
+    AND queue = @queue
+    AND (run_at, id) > (@after_run_at::timestamptz, @after_id::uuid)
+ORDER BY run_at, id
+LIMIT @max;
+
+-- name: ListRunning :many
+SELECT *
+FROM /* TEMPLATE: schema */job
+WHERE queue = @queue AND state = 'running' AND id > @after_id
+ORDER BY id
+LIMIT @max;
+
+-- name: ListFinished :many
+SELECT *
+FROM /* TEMPLATE: schema */job
+WHERE queue = @queue
+    AND state = @state
+    AND state IN ('completed', 'failed', 'cancelled')
+    AND (finished_at, id) > (@after_finished_at::timestamptz, @after_id::uuid)
+ORDER BY finished_at, id
+LIMIT @max;
+
+-- name: Depth :one
+SELECT
+    EXISTS (SELECT 1 FROM /* TEMPLATE: schema */queue WHERE name = @queue)::boolean AS queue_exists,
+    (
+        SELECT count(*)
+        FROM (
+            SELECT 1
+            FROM /* TEMPLATE: schema */job
+            WHERE queue = @queue AND state = 'available'
+            LIMIT @cap
+        ) AS a
+    )::integer AS available,
+    (
+        SELECT count(*)
+        FROM (
+            SELECT 1
+            FROM /* TEMPLATE: schema */job
+            WHERE queue = @queue AND state = 'running'
+            LIMIT @cap
+        ) AS r
+    )::integer AS running;
+
+-- name: ExpiredLeases :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+SELECT j.id, j.queue, j.attempt, (j.deadline_at IS NOT NULL AND j.deadline_at <= c.now)::boolean AS timed_out
+FROM /* TEMPLATE: schema */job AS j
+CROSS JOIN clock AS c
+WHERE j.state = 'running' AND j.lease_expires_at <= c.now
+LIMIT @max;
+
+-- name: PromoteJobs :execrows
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+due AS (
+    SELECT d.id
+    FROM /* TEMPLATE: schema */job AS d
+    CROSS JOIN clock AS c
+    WHERE d.state = 'scheduled' AND d.run_at <= c.now
+    ORDER BY d.run_at, d.id
+    LIMIT @max
+    FOR UPDATE OF d SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET state = 'available'
+FROM due
+WHERE j.id = due.id;
+
+-- name: DeleteFinished :execrows
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+doomed AS (
+    SELECT f.id
+    FROM /* TEMPLATE: schema */queue AS q
+    CROSS JOIN clock AS c
+    CROSS JOIN LATERAL (
+        SELECT d.id
+        FROM /* TEMPLATE: schema */job AS d
+        WHERE d.queue = q.name
+            AND d.state IN ('completed', 'failed', 'cancelled')
+            AND d.finished_at <= c.now - q.retention
+        LIMIT @max
+    ) AS f
+    WHERE q.retention IS NOT NULL
+    LIMIT @max
+)
+DELETE FROM /* TEMPLATE: schema */job
+WHERE id IN (SELECT id FROM doomed);

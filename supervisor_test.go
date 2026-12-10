@@ -1,0 +1,230 @@
+package drover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+func runOnce(t testing.TB, s *Supervisor) {
+	t.Helper()
+	if err := s.RunOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPromote(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	s := NewSupervisor(c, SupervisorConfig{BatchSize: 2})
+	var ids []string
+	for i := range 5 {
+		ids = append(ids, send(t, c, "q", i, After(time.Duration(i+1)*time.Minute)).ID.String())
+	}
+	clock.Advance(3 * time.Minute)
+	runOnce(t, s)
+	d, err := c.Depth(t.Context(), "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Available != 3 {
+		t.Fatalf("%d jobs ready after 3 minutes, want 3", d.Available)
+	}
+	for i, j := range fetch(t, c, "q", 5) {
+		if j.ID.String() != ids[i] {
+			t.Errorf("job %d is %s, want %s", i, j.ID, ids[i])
+		}
+	}
+}
+
+func TestRetention(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "short", QueueConfig{Retention: time.Hour})
+	declare(t, c, "forever", QueueConfig{Retention: -1})
+	s := NewSupervisor(c, SupervisorConfig{BatchSize: 2})
+	var short, forever []Sent
+	for i := range 3 {
+		short = append(short, send(t, c, "short", i))
+		forever = append(forever, send(t, c, "forever", i))
+	}
+	for _, q := range []string{"short", "forever"} {
+		for _, j := range fetch(t, c, q, 3) {
+			if err := c.Complete(ctx, j.Lease(), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pending := send(t, c, "short", "unfinished")
+
+	clock.Advance(time.Hour - time.Second)
+	runOnce(t, s)
+	getJob(t, c, short[0].ID)
+
+	clock.Advance(time.Second)
+	runOnce(t, s)
+	for _, sent := range short {
+		if _, err := c.GetJob(ctx, sent.ID); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("finished job %s outlived its retention: %v", sent.ID, err)
+		}
+	}
+	getJob(t, c, pending.ID)
+	for _, sent := range forever {
+		getJob(t, c, sent.ID)
+	}
+}
+
+func TestCronFiresOncePerOccurrence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	err := c.PutSchedule(ctx, Schedule{
+		Name: "report", Queue: "q", Cron: "*/5 * * * *", Data: map[string]string{"kind": "report"}, Priority: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisors := []*Supervisor{NewSupervisor(c, SupervisorConfig{}), NewSupervisor(c, SupervisorConfig{})}
+	runAll := func() {
+		t.Helper()
+		var wg sync.WaitGroup
+		for _, s := range supervisors {
+			wg.Go(func() {
+				if err := s.RunOnce(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	runAll()
+	scheds, err := c.Schedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := clock.Now().Add(5 * time.Minute); len(scheds) != 1 || !scheds[0].NextRunAt.Equal(want) {
+		t.Fatalf("schedules = %+v, want next run at %s", scheds, want)
+	}
+	if d, _ := c.Depth(ctx, "q"); d.Available != 0 {
+		t.Fatal("a new schedule fired before its first time")
+	}
+
+	clock.Advance(5 * time.Minute)
+	runAll()
+	runAll()
+	jobs := fetch(t, c, "q", 10)
+	if len(jobs) != 1 {
+		t.Fatalf("%d jobs for one occurrence, want 1", len(jobs))
+	}
+	if string(jobs[0].Data) != `{"kind": "report"}` || jobs[0].Priority != 3 {
+		t.Fatalf("scheduled job = %+v", jobs[0])
+	}
+
+	// An outage of several occurrences fires once.
+	clock.Advance(time.Hour)
+	runAll()
+	if jobs := fetch(t, c, "q", 10); len(jobs) != 1 {
+		t.Fatalf("%d jobs after an hour's outage, want 1", len(jobs))
+	}
+}
+
+func TestPutScheduleKeepsNextRunUnlessTimingChanges(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	s := NewSupervisor(c, SupervisorConfig{})
+	put := func(cron string, data any) time.Time {
+		t.Helper()
+		if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: cron, Data: data}); err != nil {
+			t.Fatal(err)
+		}
+		runOnce(t, s)
+		scheds, err := c.Schedules(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return scheds[0].NextRunAt
+	}
+	hourly := put("0 * * * *", 1)
+	if again := put("0 * * * *", 2); !again.Equal(hourly) {
+		t.Errorf("changing only the payload moved the next run from %s to %s", hourly, again)
+	}
+	if daily := put("0 0 * * *", 2); daily.Equal(hourly) {
+		t.Error("changing the expression kept the old next run")
+	}
+	if ok, err := c.DeleteSchedule(ctx, "s"); !ok || err != nil {
+		t.Fatalf("DeleteSchedule = %v, %v", ok, err)
+	}
+}
+
+func TestPutScheduleRejects(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	for _, s := range []Schedule{
+		{Name: "", Queue: "q", Cron: "* * * * *"},
+		{Name: "s", Queue: "q", Cron: "not cron"},
+		{Name: "s", Queue: "q", Cron: "* * * * *", TimeZone: "Mars/Olympus"},
+		{Name: "s", Queue: "q", Cron: "0 0 30 2 *"},
+	} {
+		if err := c.PutSchedule(t.Context(), s); err == nil {
+			t.Errorf("%+v was accepted", s)
+		}
+	}
+}
+
+func TestHealth(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	if h, err := c.Health(ctx); err != nil || len(h) != 0 {
+		t.Fatalf("health before any pass = %+v, %v", h, err)
+	}
+	runOnce(t, NewSupervisor(c, SupervisorConfig{}))
+	clock.Advance(time.Minute)
+	h, err := c.Health(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]time.Duration{}
+	for _, p := range h {
+		got[p.Pass] = p.Age
+	}
+	for _, pass := range []string{PassPromote, PassExpire, PassCron, PassRetain} {
+		if got[pass] != time.Minute {
+			t.Errorf("%s: age %v, want 1m", pass, got[pass])
+		}
+	}
+}
+
+func TestSupervisorRunStopsWithContext(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- NewSupervisor(c, SupervisorConfig{Interval: time.Millisecond}).Run(ctx) }()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+}
+
+func TestScheduleToMissingQueueSkips(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "missing", Cron: "* * * * *", Data: json.RawMessage(`1`)}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSupervisor(c, SupervisorConfig{})
+	runOnce(t, s)
+	clock.Advance(time.Minute)
+	runOnce(t, s)
+}

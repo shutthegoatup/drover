@@ -1,0 +1,168 @@
+package drover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/drover/internal/dbsqlc"
+)
+
+// Fetch leases up to max of the queue's ready jobs, highest priority first and then in the
+// order they became ready. Each job carries its lease, which its settle must name.
+func (c *Client) Fetch(ctx context.Context, queue string, max int) ([]*RawJob, error) {
+	if max <= 0 || max > math.MaxInt32 {
+		return nil, fmt.Errorf("drover: fetch max %d out of range", max)
+	}
+	var b pgx.Batch
+	dbsqlc.QueueClaim(&b, c.sql.rewrite, dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(max)})
+	br := c.db.SendBatch(ctx, &b)
+	gate, rows, err := dbsqlc.ReadClaim(br)
+	if closeErr := br.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !gate.QueueExists {
+		return nil, fmt.Errorf("%w: %q", ErrQueueNotFound, queue)
+	}
+	return rawJobs(rows), nil
+}
+
+// Heartbeat extends a lease, and records the attempt's progress if Progress is set.
+type Heartbeat struct {
+	Lease    Lease
+	Progress json.RawMessage
+}
+
+// Extension is the outcome of a heartbeat.
+type Extension struct {
+	Lease Lease
+	// Held reports that the attempt still holds its job.
+	Held bool
+	// LeaseLeft is how long the lease now has, by the database's clock.
+	LeaseLeft time.Duration
+	// DeadlineLeft is how long the attempt's time limit has; zero means no limit.
+	DeadlineLeft time.Duration
+}
+
+// Extend renews leases, all in one statement, and reports for each whether its attempt
+// still holds the job. A lease that has run out is renewed too, if no one has reclaimed it.
+func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, error) {
+	if len(beats) == 0 {
+		return nil, nil
+	}
+	arg := dbsqlc.ExtendLeasesParams{Now: c.clock()}
+	for _, hb := range beats {
+		arg.ID = append(arg.ID, hb.Lease.ID)
+		arg.Queue = append(arg.Queue, hb.Lease.Queue)
+		arg.Attempt = append(arg.Attempt, int32(hb.Lease.Attempt))
+		arg.Progress = append(arg.Progress, []byte(hb.Progress))
+	}
+	rows, err := c.queries.ExtendLeases(ctx, c.conn(), arg)
+	if err != nil {
+		return nil, err
+	}
+	held := make(map[uuid.UUID]dbsqlc.ExtendLeasesRow, len(rows))
+	for _, r := range rows {
+		held[r.ID] = r
+	}
+	out := make([]Extension, len(beats))
+	for i, hb := range beats {
+		out[i].Lease = hb.Lease
+		if r, ok := held[hb.Lease.ID]; ok {
+			out[i].Held = r.LeaseLeft > 0
+			out[i].LeaseLeft = r.LeaseLeft
+			if r.HasDeadline {
+				out[i].DeadlineLeft = max(r.DeadlineLeft, time.Nanosecond)
+			}
+		}
+	}
+	return out, nil
+}
+
+// Complete ends the attempt's job successfully, recording output, which may be nil.
+func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessage) error {
+	n, err := c.queries.CompleteJob(ctx, c.conn(), dbsqlc.CompleteJobParams{
+		Output: output, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	})
+	return c.settled(ctx, lease, n, err, StateCompleted)
+}
+
+// Failure says why an attempt failed.
+type Failure struct {
+	// Error is stored as the job's error; any JSON. ErrorJSON makes one from an error.
+	Error json.RawMessage
+	// RetryAfter, if positive, replaces the queue's retry delay.
+	RetryAfter time.Duration
+}
+
+// ErrorJSON encodes err as {"message": err.Error()}.
+func ErrorJSON(err error) json.RawMessage {
+	raw, _ := json.Marshal(struct {
+		Message string `json:"message"`
+	}{err.Error()})
+	return raw
+}
+
+// Fail records a failed attempt. The job runs again after the retry delay or, with its
+// attempts spent, fails for good, sending a copy to the queue's dead-letter queue.
+func (c *Client) Fail(ctx context.Context, lease Lease, f Failure) error {
+	rows, err := c.queries.FailJobs(ctx, c.conn(), dbsqlc.FailJobsParams{
+		Now:           c.clock(),
+		ID:            []uuid.UUID{lease.ID},
+		Queue:         []string{lease.Queue},
+		Attempt:       []int32{int32(lease.Attempt)},
+		Error:         [][]byte{f.Error},
+		RetryAfter:    []time.Duration{max(f.RetryAfter, 0)},
+		HasRetryAfter: []bool{f.RetryAfter > 0},
+		DeadLetterID:  []uuid.UUID{uuid.NewV7()},
+	})
+	return c.settled(ctx, lease, int64(len(rows)), err, StateScheduled, StateAvailable, StateFailed)
+}
+
+// Release gives the job back unfinished, ready again after delay. The attempt does not
+// count against the job's retries.
+func (c *Client) Release(ctx context.Context, lease Lease, delay time.Duration) error {
+	n, err := c.queries.ReleaseJob(ctx, c.conn(), dbsqlc.ReleaseJobParams{
+		Delay: max(delay, 0), ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	})
+	return c.settled(ctx, lease, n, err, StateScheduled, StateAvailable)
+}
+
+// Cancel ends the attempt's job for good, without retrying it. Reason, which may be nil,
+// is stored as the job's error.
+func (c *Client) Cancel(ctx context.Context, lease Lease, reason json.RawMessage) error {
+	n, err := c.queries.CancelLease(ctx, c.conn(), dbsqlc.CancelLeaseParams{
+		Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	})
+	return c.settled(ctx, lease, n, err, StateCancelled)
+}
+
+// settled finishes a settle that changed n rows. When it changed none, the settle still
+// succeeds if the same attempt already left the job in one of the states it would have:
+// a retried request whose first answer was lost.
+func (c *Client) settled(ctx context.Context, lease Lease, n int64, err error, states ...State) error {
+	if err != nil || n > 0 {
+		return err
+	}
+	r, err := c.queries.LeaseOutcome(ctx, c.conn(), lease.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: job %s no longer exists", ErrLeaseLost, lease.ID)
+	}
+	if err != nil {
+		return err
+	}
+	if r.Queue == lease.Queue && int(r.Attempt) == lease.Attempt && slices.Contains(states, State(r.State)) {
+		return nil
+	}
+	return fmt.Errorf("%w: job %s attempt %d", ErrLeaseLost, lease.ID, lease.Attempt)
+}

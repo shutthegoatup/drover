@@ -1,0 +1,260 @@
+package drover
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/drover/internal/dbsqlc"
+)
+
+// QueueConfig is a queue's settings. A zero field takes the client's default
+// (Config.QueueDefaults), and failing that drover's, given below. Where a negative value
+// means something, the field says so.
+type QueueConfig struct {
+	// MaxAttempts is how many attempts may fail before the job fails for good. Default 5.
+	// Attempts released unfinished, at shutdown or by snoozing, do not count.
+	MaxAttempts int
+
+	// RetryDelay is the wait after a failed attempt. Default 10s. Negative retries at once.
+	RetryDelay time.Duration
+
+	// Backoff says how the wait grows with each failure. Default Exponential.
+	Backoff Backoff
+
+	// RetryDelayMax caps the wait. Default 1h. Negative: no cap.
+	RetryDelayMax time.Duration
+
+	// Lease is how long an attempt holds its job without a heartbeat. Default 1m.
+	Lease time.Duration
+
+	// TimeLimit bounds an attempt however often it heartbeats. Default none. Negative: none.
+	TimeLimit time.Duration
+
+	// Retention is how long a finished job is kept. Default 7 days. Negative keeps it.
+	Retention time.Duration
+
+	// DeadLetter names a queue that gets a copy of each job whose attempts run out.
+	DeadLetter string
+
+	// MaxRunning bounds how many of the queue's jobs run at once across every worker.
+	// Default no limit.
+	MaxRunning int
+}
+
+// Backoff is how the wait after a failed attempt grows.
+type Backoff int
+
+const (
+	// Exponential doubles the wait with each failure, adding up to as much again at random.
+	Exponential Backoff = iota + 1
+
+	// Constant waits RetryDelay every time.
+	Constant
+)
+
+var builtinQueueDefaults = QueueConfig{
+	MaxAttempts:   5,
+	RetryDelay:    10 * time.Second,
+	Backoff:       Exponential,
+	RetryDelayMax: time.Hour,
+	Lease:         time.Minute,
+	TimeLimit:     -1,
+	Retention:     7 * 24 * time.Hour,
+}
+
+// resolve fills cfg's zero fields from defaults and checks the result.
+func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
+	fill := func(v *time.Duration, d time.Duration) {
+		if *v == 0 {
+			*v = d
+		}
+	}
+	if cfg.MaxAttempts == 0 {
+		cfg.MaxAttempts = defaults.MaxAttempts
+	}
+	if cfg.Backoff == 0 {
+		cfg.Backoff = defaults.Backoff
+	}
+	fill(&cfg.RetryDelay, defaults.RetryDelay)
+	fill(&cfg.RetryDelayMax, defaults.RetryDelayMax)
+	fill(&cfg.Lease, defaults.Lease)
+	fill(&cfg.TimeLimit, defaults.TimeLimit)
+	fill(&cfg.Retention, defaults.Retention)
+	if cfg.DeadLetter == "" {
+		cfg.DeadLetter = defaults.DeadLetter
+	}
+	if cfg.MaxRunning == 0 {
+		cfg.MaxRunning = defaults.MaxRunning
+	}
+	switch {
+	case cfg.MaxAttempts < 0:
+		return cfg, errors.New("negative MaxAttempts")
+	case cfg.Backoff < 0 || cfg.Backoff > Constant:
+		return cfg, fmt.Errorf("unknown Backoff %d", cfg.Backoff)
+	case cfg.Lease < 0:
+		return cfg, errors.New("negative Lease")
+	case cfg.MaxRunning < 0:
+		return cfg, errors.New("negative MaxRunning")
+	}
+	return cfg, nil
+}
+
+// QueueInfo is a queue as stored.
+type QueueInfo struct {
+	Name      string
+	Config    QueueConfig
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// DeclareQueue creates the queue, or updates its settings if it exists. Settings are read
+// when they apply, so a change reaches the queue's jobs already waiting.
+func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig) error {
+	if name == "" {
+		return errors.New("drover: empty queue name")
+	}
+	cfg, err := cfg.resolve(c.defaults)
+	if err != nil {
+		return fmt.Errorf("drover: queue %q: %w", name, err)
+	}
+	if cfg.DeadLetter == name {
+		return fmt.Errorf("drover: queue %q cannot be its own dead-letter queue", name)
+	}
+	err = c.queries.DeclareQueue(ctx, c.conn(), dbsqlc.DeclareQueueParams{
+		Name:          name,
+		MaxAttempts:   int32(cfg.MaxAttempts),
+		RetryDelay:    max(cfg.RetryDelay, 0),
+		RetryBackoff:  cfg.Backoff == Exponential,
+		RetryDelayMax: positive(cfg.RetryDelayMax),
+		Lease:         cfg.Lease,
+		TimeLimit:     positive(cfg.TimeLimit),
+		Retention:     nonNegative(cfg.Retention),
+		DeadLetter:    nonEmpty(cfg.DeadLetter),
+		MaxRunning:    positiveInt(cfg.MaxRunning),
+		Now:           c.clock(),
+	})
+	if pgCode(err) == foreignKeyViolation {
+		return fmt.Errorf("%w: dead-letter queue %q of %q", ErrQueueNotFound, cfg.DeadLetter, name)
+	}
+	return err
+}
+
+// Queue returns the queue's settings.
+func (c *Client) Queue(ctx context.Context, name string) (*QueueInfo, error) {
+	q, err := c.queries.GetQueue(ctx, c.conn(), name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return queueInfo(q), nil
+}
+
+// Queues returns every queue, by name.
+func (c *Client) Queues(ctx context.Context) ([]*QueueInfo, error) {
+	const page = 1000
+	var all []*QueueInfo
+	after := ""
+	for {
+		rows, err := c.queries.ListQueues(ctx, c.conn(), dbsqlc.ListQueuesParams{After: after, Max: page})
+		if err != nil {
+			return nil, err
+		}
+		for _, q := range rows {
+			all = append(all, queueInfo(q))
+		}
+		if len(rows) < page {
+			return all, nil
+		}
+		after = rows[len(rows)-1].Name
+	}
+}
+
+// DeleteQueue deletes the queue and all its jobs, which costs time in proportion to the
+// number of jobs. Stop sending to the queue first: a job sent while it is deleted can be
+// left behind.
+func (c *Client) DeleteQueue(ctx context.Context, name string) error {
+	return c.inTx(ctx, func(tx templated) error {
+		n, err := c.queries.DeleteQueue(ctx, tx, name)
+		if pgCode(err) == foreignKeyViolation {
+			return fmt.Errorf("%w: %q", ErrQueueInUse, name)
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+		}
+		_, err = c.queries.DeleteQueueJobs(ctx, tx, name)
+		return err
+	})
+}
+
+func queueInfo(q dbsqlc.Queue) *QueueInfo {
+	cfg := QueueConfig{
+		MaxAttempts:   int(q.MaxAttempts),
+		RetryDelay:    q.RetryDelay,
+		Backoff:       Constant,
+		RetryDelayMax: orNegative(q.RetryDelayMax),
+		Lease:         q.Lease,
+		TimeLimit:     orNegative(q.TimeLimit),
+		Retention:     orNegative(q.Retention),
+		DeadLetter:    deref(q.DeadLetter),
+	}
+	if q.RetryBackoff {
+		cfg.Backoff = Exponential
+	}
+	if q.MaxRunning != nil {
+		cfg.MaxRunning = int(*q.MaxRunning)
+	}
+	return &QueueInfo{Name: q.Name, Config: cfg, CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt}
+}
+
+func positive(d time.Duration) *time.Duration {
+	if d <= 0 {
+		return nil
+	}
+	return &d
+}
+
+func nonNegative(d time.Duration) *time.Duration {
+	if d < 0 {
+		return nil
+	}
+	return &d
+}
+
+func positiveInt(n int) *int32 {
+	if n <= 0 {
+		return nil
+	}
+	v := int32(n)
+	return &v
+}
+
+func nonEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func orNegative(d *time.Duration) time.Duration {
+	if d == nil {
+		return -1
+	}
+	return *d
+}
+
+func deref[T any](p *T) T {
+	var zero T
+	if p == nil {
+		return zero
+	}
+	return *p
+}

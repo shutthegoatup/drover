@@ -1,0 +1,42 @@
+package drover
+
+import (
+	"errors"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+var (
+	// ErrQueueNotFound reports a queue that does not exist.
+	ErrQueueNotFound = errors.New("drover: queue not found")
+
+	// ErrQueueInUse reports a queue that another queue names as its dead-letter queue.
+	ErrQueueInUse = errors.New("drover: queue is another queue's dead-letter queue")
+
+	// ErrJobNotFound reports a job that does not exist, or no longer does.
+	ErrJobNotFound = errors.New("drover: job not found")
+
+	// ErrLeaseLost reports an attempt that no longer holds its job: its lease expired, the
+	// job was cancelled, or another outcome was recorded for it.
+	ErrLeaseLost = errors.New("drover: lease lost")
+
+	// ErrDuplicate reports a job that cannot take back its key because a newer job holds it.
+	ErrDuplicate = errors.New("drover: a newer job holds the key")
+
+	// ErrSchemaVersion reports a database schema newer than this version of drover.
+	ErrSchemaVersion = errors.New("drover: the schema is newer than this version of drover")
+)
+
+func pgCode(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
+const (
+	uniqueViolation     = "23505"
+	foreignKeyViolation = "23503"
+	checkViolation      = "23514"
+)
