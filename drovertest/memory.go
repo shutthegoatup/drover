@@ -14,9 +14,10 @@ import (
 )
 
 // Memory is an in-memory drover.Transport for testing handlers and workers without a
-// database. It keeps time with time.Now, so it runs on virtual time inside a
-// testing/synctest bubble. It does not retry or schedule: a failed or released job stays
-// as its settle left it.
+// database, and a sender for testing code that sends jobs. It keeps time with time.Now, so
+// it runs on virtual time inside a testing/synctest bubble. It does not retry or schedule:
+// a failed or released job stays as its settle left it, and a failed job counts as failed
+// for good by the jobs that wait for it.
 type Memory struct {
 	lease     time.Duration
 	timeLimit time.Duration
@@ -31,6 +32,10 @@ type Memory struct {
 	extends   [][]drover.Heartbeat
 	// outcomes records how each job's latest attempt ended, so a repeated settle succeeds.
 	outcomes map[uuid.UUID]outcome
+	unique   map[uuid.UUID]unique
+	// dependents lists the jobs waiting for each job, and waiting counts what each waits for.
+	dependents map[uuid.UUID][]edge
+	waiting    map[uuid.UUID]int
 }
 
 type outcome struct {
@@ -57,6 +62,7 @@ func NewMemory(cfg MemoryConfig) *Memory {
 	m := &Memory{
 		lease: cfg.Lease, timeLimit: cfg.TimeLimit,
 		jobs: map[uuid.UUID]*drover.RawJob{}, outcomes: map[uuid.UUID]outcome{},
+		unique: map[uuid.UUID]unique{}, dependents: map[uuid.UUID][]edge{}, waiting: map[uuid.UUID]int{},
 	}
 	if len(cfg.Queues) > 0 {
 		m.queues = map[string]bool{}
@@ -235,6 +241,9 @@ func (m *Memory) settle(l drover.Lease, name string, apply func(*drover.RawJob))
 	j.LeaseExpiresAt = time.Time{}
 	m.outcomes[l.ID] = outcome{l.Attempt, name}
 	apply(j)
+	if j.State.Finished() {
+		m.finished(j, time.Now())
+	}
 	return nil
 }
 
