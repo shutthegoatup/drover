@@ -2,6 +2,7 @@ package drover_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -74,6 +75,44 @@ func TestWorkerCompletes(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestJobLoggerTagsEachLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		id := m.Add("q", 1)
+		var buf strings.Builder
+		cfg := quietConfig()
+		cfg.ID = "w1"
+		cfg.JobLogger = slog.New(slog.NewJSONHandler(&buf, nil))
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			drover.Logger(ctx).InfoContext(ctx, "working", "n", 1)
+			return nil
+		})
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		var line struct {
+			Msg string
+			N   int
+			Job struct {
+				ID, Queue, Worker string
+				Attempt           int
+			}
+		}
+		if err := json.Unmarshal([]byte(buf.String()), &line); err != nil {
+			t.Fatalf("logged %q: %v", buf.String(), err)
+		}
+		if line.Msg != "working" || line.N != 1 || line.Job.ID != id.String() || line.Job.Queue != "q" || line.Job.Attempt != 1 || line.Job.Worker != "w1" {
+			t.Fatalf("logged %+v, want the line tagged with its job", line)
+		}
+	})
+	if drover.Logger(context.Background()) != slog.Default() {
+		t.Error("outside a handler, Logger is not slog.Default()")
+	}
 }
 
 func TestWorkerHeartbeats(t *testing.T) {

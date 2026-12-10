@@ -75,6 +75,9 @@ type WorkerConfig struct {
 
 	// Logger receives the worker's logs. Default slog.Default().
 	Logger *slog.Logger
+
+	// JobLogger receives what handlers log through Logger(ctx). Default Logger.
+	JobLogger *slog.Logger
 }
 
 // WorkerHooks observe what a worker does around its handlers; Middleware observes the
@@ -184,6 +187,9 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.JobLogger == nil {
+		cfg.JobLogger = cfg.Logger
 	}
 	if cfg.ID == "" {
 		cfg.ID = defaultWorkerID()
@@ -435,8 +441,20 @@ func setOnAttempt(ctx context.Context, v any, set func(*attempt, json.RawMessage
 }
 
 type attemptHandle struct {
-	w *Worker
-	a *attempt
+	w   *Worker
+	a   *attempt
+	log *slog.Logger
+}
+
+// Logger returns the logger for the job whose handler ctx is: WorkerConfig.JobLogger, each
+// line tagged with the job's id, queue and attempt and the worker's ID under "job". Log with
+// the handler's ctx (InfoContext and the like) for a handler that adds trace ids to keep
+// them. Outside a handler it returns slog.Default().
+func Logger(ctx context.Context) *slog.Logger {
+	if h, ok := ctx.Value(attemptKey{}).(*attemptHandle); ok {
+		return h.log
+	}
+	return slog.Default()
 }
 
 // work runs the job's handler and settles the job by its result. Durations from the job
@@ -468,7 +486,10 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	w.poke()
 
 	started := time.Now()
-	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a}), r, job)
+	log := w.cfg.JobLogger.With(slog.Group("job",
+		slog.String("id", job.ID.String()), slog.String("queue", job.Queue),
+		slog.Int("attempt", job.Attempt), slog.String("worker", w.cfg.ID)))
+	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, log}), r, job)
 	ran := time.Since(started)
 
 	w.mu.Lock()
