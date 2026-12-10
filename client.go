@@ -67,16 +67,25 @@ type Client struct {
 
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
+const defaultSchema = "drover"
+
+func checkSchema(schema string) error {
+	if !identifier.MatchString(schema) || len(schema) > 63 {
+		return fmt.Errorf("drover: schema %q is not a lower-case SQL identifier", schema)
+	}
+	return nil
+}
+
 // New returns a Client that runs its statements on db, usually a *pgxpool.Pool.
 func New(db DB, cfg Config) (*Client, error) {
 	if db == nil {
 		return nil, errors.New("drover: nil DB")
 	}
 	if cfg.Schema == "" {
-		cfg.Schema = "drover"
+		cfg.Schema = defaultSchema
 	}
-	if !identifier.MatchString(cfg.Schema) || len(cfg.Schema) > 63 {
-		return nil, fmt.Errorf("drover: schema %q is not a lower-case SQL identifier", cfg.Schema)
+	if err := checkSchema(cfg.Schema); err != nil {
+		return nil, err
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()

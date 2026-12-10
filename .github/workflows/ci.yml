@@ -65,6 +65,11 @@ jobs:
           last=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
           go -C internal/previous get "github.com/shutthegoatup/drover@$last"
           DROVER_TEST_PREVIOUS=1 go test -run TestPreviousRelease -count=1 -v .
+      - name: goose, golang-migrate and tern make the schema Migrate makes
+        run: |
+          go -C internal/tooltest vet ./...
+          go -C internal/tooltest mod tidy -diff
+          go -C internal/tooltest test -count=1 ./...
 
   lint:
     runs-on: ubuntu-latest
