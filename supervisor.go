@@ -77,6 +77,8 @@ const (
 	PassExpire  Pass = "expire"
 	PassCron    Pass = "cron"
 	PassRetain  Pass = "retain"
+	// PassRelease releases jobs left waiting for jobs that have already finished.
+	PassRelease Pass = "release"
 )
 
 // PassInfo describes one supervisor pass.
@@ -125,7 +127,7 @@ type pass struct {
 
 // pass runs the passes and returns those that succeeded.
 func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
-	passes := []pass{{PassPromote, s.promote}, {PassExpire, s.expire}, {PassCron, s.cron}}
+	passes := []pass{{PassPromote, s.promote}, {PassExpire, s.expire}, {PassRelease, s.release}, {PassCron, s.cron}}
 	if retain {
 		passes = append(passes, pass{PassRetain, s.retain})
 	}
@@ -190,6 +192,19 @@ var (
 
 // expire fails the attempts whose lease ran out. The rows stay locked from selection to
 // failure, so other supervisors skip them.
+// release releases the dependents of jobs that finished without releasing them.
+func (s *Supervisor) release(ctx context.Context) (int, error) {
+	return s.drain(ctx, func() (int, error) {
+		ids, err := s.c.queries.StrandedDependencies(ctx, s.c.conn(), int32(s.cfg.BatchSize))
+		if err != nil || len(ids) == 0 {
+			return 0, err
+		}
+		return len(ids), s.c.inTx(ctx, func(tx templated) error {
+			return s.c.releaseDependents(ctx, tx, ids)
+		})
+	})
+}
+
 func (s *Supervisor) expire(ctx context.Context) (int, error) {
 	return s.drain(ctx, func() (int, error) {
 		failed := 0
@@ -216,7 +231,16 @@ func (s *Supervisor) expire(ctx context.Context) (int, error) {
 			}
 			rows, err := s.c.queries.FailJobs(ctx, tx, arg)
 			failed = len(rows)
-			return err
+			if err != nil {
+				return err
+			}
+			var ended []uuid.UUID
+			for _, r := range rows {
+				if r.State == dbsqlc.JobStateFailed {
+					ended = append(ended, r.ID)
+				}
+			}
+			return s.c.releaseDependents(ctx, tx, ended)
 		})
 		return failed, err
 	})

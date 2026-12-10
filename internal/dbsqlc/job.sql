@@ -61,6 +61,133 @@ FROM input AS i
 LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
 LEFT JOIN inserted AS ins ON ins.id = i.id;
 
+-- InsertJobs, for a batch in which some job depends on others: kept apart so that a
+-- batch without dependencies does not pay to plan them.
+-- name: InsertDependentJobs :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+input AS (
+    SELECT
+        generate_subscripts(@id::uuid[], 1) AS ord,
+        unnest(@id::uuid[]) AS id,
+        unnest(@queue::text[]) AS queue,
+        unnest(@priority::integer[]) AS priority,
+        unnest(@data::jsonb[]) AS data,
+        unnest(@run_at::timestamptz[]) AS run_at,
+        unnest(@absolute::boolean[]) AS absolute,
+        unnest(@delay::interval[]) AS delay,
+        unnest(@max_attempts::integer[]) AS max_attempts,
+        unnest(@key::text[]) AS key,
+        unnest(@unique_scope::text[]) AS unique_scope,
+        unnest(@unique_period::interval[]) AS unique_period,
+        unnest(@trace::jsonb[]) AS trace
+),
+deps AS (
+    SELECT
+        unnest(@dep_ord::integer[]) AS ord,
+        unnest(@dep_job::uuid[]) AS job_id,
+        unnest(@dep_on::uuid[]) AS depends_on_id,
+        unnest(@dep_required::boolean[]) AS required
+),
+-- Locking the jobs depended on orders this send against any settle that finishes one: the
+-- settle waits until this send commits and then sees its edges, or this send waits until
+-- the settle commits and then sees how the job ended.
+parents AS MATERIALIZED (
+    SELECT p.id, p.state
+    FROM /* TEMPLATE: schema */job AS p
+    WHERE p.id = ANY (@dep_on::uuid[])
+    FOR SHARE
+),
+dep_status AS (
+    SELECT
+        d.ord,
+        d.job_id,
+        d.depends_on_id,
+        d.required,
+        CASE
+            WHEN p.state = 'completed' THEN 'met'
+            WHEN p.state IN ('failed', 'cancelled') THEN CASE WHEN d.required THEN 'broken' ELSE 'met' END
+            WHEN p.id IS NOT NULL THEN 'waiting'
+            WHEN EXISTS (SELECT FROM input AS b WHERE b.id = d.depends_on_id) THEN 'waiting'
+            ELSE 'missing'
+        END AS status
+    FROM deps AS d
+    LEFT JOIN parents AS p ON p.id = d.depends_on_id
+),
+tally AS (
+    SELECT
+        s.job_id,
+        array_agg(s.depends_on_id ORDER BY s.ord) AS depends_on,
+        count(*) FILTER (WHERE s.status = 'waiting')::integer AS waiting,
+        (array_agg(s.depends_on_id ORDER BY s.ord) FILTER (WHERE s.status = 'broken'))[1] AS broken,
+        (array_agg(s.depends_on_id ORDER BY s.ord) FILTER (WHERE s.status = 'missing'))[1] AS missing
+    FROM dep_status AS s
+    GROUP BY s.job_id
+),
+inserted AS (
+    INSERT INTO /* TEMPLATE: schema */job AS j (
+        id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, unique_slot,
+        trace, created_at, depends_on, waiting, finished_at, error
+    )
+    SELECT
+        i.id,
+        i.queue,
+        CASE
+            WHEN d.broken IS NOT NULL THEN 'cancelled'
+            WHEN d.waiting > 0 THEN 'pending'
+            WHEN t.run_at > c.now THEN 'scheduled'
+            ELSE 'available'
+        END::/* TEMPLATE: schema */job_state,
+        i.priority,
+        i.data,
+        t.run_at,
+        nullif(i.max_attempts, 0),
+        nullif(i.key, ''),
+        nullif(i.unique_scope, '')::/* TEMPLATE: schema */unique_scope,
+        CASE WHEN i.unique_scope = 'period' THEN date_bin(i.unique_period, c.now, 'epoch') END,
+        i.trace,
+        c.now,
+        d.depends_on,
+        CASE WHEN d.broken IS NULL THEN coalesce(d.waiting, 0) ELSE 0 END,
+        CASE WHEN d.broken IS NOT NULL THEN c.now END,
+        CASE WHEN d.broken IS NOT NULL THEN
+            jsonb_build_object('message', 'dependency ' || d.broken || ' did not complete')
+        END
+    FROM input AS i
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
+    CROSS JOIN clock AS c
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN i.absolute THEN i.run_at ELSE c.now + i.delay END AS run_at
+    ) AS t
+    LEFT JOIN tally AS d ON d.job_id = i.id
+    WHERE NOT EXISTS (
+        SELECT FROM input AS m
+        WHERE NOT EXISTS (SELECT FROM /* TEMPLATE: schema */queue AS mq WHERE mq.name = m.queue)
+    )
+        AND NOT EXISTS (SELECT FROM tally AS m WHERE m.missing IS NOT NULL)
+    -- Within a batch, the first message holding a key wins.
+    ORDER BY i.ord
+    ON CONFLICT DO NOTHING
+    RETURNING j.id, j.state
+),
+edges AS (
+    INSERT INTO /* TEMPLATE: schema */job_dependency (depends_on_id, job_id, required)
+    SELECT s.depends_on_id, s.job_id, s.required
+    FROM dep_status AS s
+    JOIN inserted AS ins ON ins.id = s.job_id
+    WHERE ins.state = 'pending' AND s.status = 'waiting'
+)
+SELECT
+    i.id::uuid AS id,
+    (q.name IS NOT NULL)::boolean AS queue_exists,
+    (ins.id IS NOT NULL)::boolean AS inserted,
+    coalesce(t.missing, '00000000-0000-0000-0000-000000000000')::uuid AS missing_dependency
+FROM input AS i
+LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
+LEFT JOIN inserted AS ins ON ins.id = i.id
+LEFT JOIN tally AS t ON t.job_id = i.id;
+
 -- A debounced send replaces the payload and run time of the job that holds its key
 -- until first claimed, or inserts a new one.
 -- name: DebounceJob :one
@@ -320,6 +447,68 @@ SET
 FROM clock AS c
 WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
 
+-- Settles the edges of jobs that have finished or been deleted: a waiting job whose last
+-- edge goes becomes ready, and one that needed a job to complete that did not is
+-- cancelled. It must run as a later statement than the one that finished those jobs, in
+-- its transaction, so that it sees every edge sent while that statement waited for their
+-- locks. Jobs that have not finished are skipped.
+-- name: ReleaseDependents :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+ended AS (
+    SELECT i.id, coalesce(p.state = 'completed', false) AS completed
+    FROM unnest(@id::uuid[]) AS i (id)
+    LEFT JOIN /* TEMPLATE: schema */job AS p ON p.id = i.id
+    WHERE p.id IS NULL OR p.state IN ('completed', 'failed', 'cancelled')
+),
+edges AS (
+    DELETE FROM /* TEMPLATE: schema */job_dependency AS e
+    USING ended AS x
+    WHERE e.depends_on_id = x.id
+    RETURNING e.job_id, e.depends_on_id, e.required AND NOT x.completed AS broken
+),
+tally AS (
+    SELECT
+        e.job_id,
+        count(*)::integer AS met,
+        (array_agg(e.depends_on_id ORDER BY e.depends_on_id) FILTER (WHERE e.broken))[1] AS broken
+    FROM edges AS e
+    GROUP BY e.job_id
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    waiting = CASE WHEN t.broken IS NULL THEN j.waiting - t.met ELSE 0 END,
+    state = CASE
+        WHEN t.broken IS NOT NULL THEN 'cancelled'
+        WHEN j.waiting > t.met THEN 'pending'
+        WHEN j.run_at > c.now THEN 'scheduled'
+        ELSE 'available'
+    END::/* TEMPLATE: schema */job_state,
+    finished_at = CASE WHEN t.broken IS NOT NULL THEN c.now END,
+    error = CASE
+        WHEN t.broken IS NOT NULL THEN
+            jsonb_build_object('message', 'dependency ' || t.broken || ' did not complete')
+        ELSE j.error
+    END
+FROM tally AS t, clock AS c
+WHERE j.id = t.job_id AND j.state = 'pending'
+RETURNING j.id, j.state;
+
+-- Jobs that have finished, or no longer exist, while a job still waits for them. A settle
+-- releases its job's dependents as it commits, so these are left only by a drover that does
+-- not know dependencies, during a rolling deploy, or by a settle in a REPEATABLE READ
+-- transaction, which cannot see a dependent sent after it began. Each job waited for is
+-- looked up by its key, so the cost is that of the waiting jobs, not of the table.
+-- name: StrandedDependencies :many
+SELECT w.depends_on_id::uuid
+FROM (SELECT DISTINCT d.depends_on_id FROM /* TEMPLATE: schema */job_dependency AS d) AS w
+WHERE NOT EXISTS (
+    SELECT FROM /* TEMPLATE: schema */job AS p
+    WHERE p.id = w.depends_on_id AND p.state IN ('pending', 'scheduled', 'available', 'running')
+)
+LIMIT @max;
+
 -- name: LeaseOutcome :one
 SELECT queue, attempt, outcome
 FROM /* TEMPLATE: schema */job
@@ -333,9 +522,10 @@ UPDATE /* TEMPLATE: schema */job AS j
 SET
     state = 'cancelled',
     finished_at = c.now,
-    lease_expires_at = NULL
+    lease_expires_at = NULL,
+    waiting = 0
 FROM clock AS c
-WHERE j.id = @id AND j.state IN ('scheduled', 'available', 'running')
+WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.*;
 
 -- name: CompleteJobByID :one
@@ -347,9 +537,10 @@ SET
     state = 'completed',
     finished_at = c.now,
     lease_expires_at = NULL,
+    waiting = 0,
     output = sqlc.narg('output')::jsonb
 FROM clock AS c
-WHERE j.id = @id AND j.state IN ('scheduled', 'available', 'running')
+WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.*;
 
 -- name: RetryJob :one
@@ -419,6 +610,13 @@ WHERE state = 'scheduled'
     AND queue = @queue
     AND (run_at, id) > (@after_run_at::timestamptz, @after_id::uuid)
 ORDER BY run_at, id
+LIMIT @max;
+
+-- name: ListPending :many
+SELECT *
+FROM /* TEMPLATE: schema */job
+WHERE queue = @queue AND state = 'pending' AND id > @after_id
+ORDER BY id
 LIMIT @max;
 
 -- name: ListRunning :many

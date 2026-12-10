@@ -32,7 +32,7 @@ func TestPlans(t *testing.T) {
 		INSERT INTO %[1]s.queue (name, max_attempts, retry_delay, retry_backoff, lease, created_at, updated_at)
 		SELECT 'q' || n, 5, '10s', true, '1m', now(), now() FROM generate_series(0, 999) AS n;
 		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at, attempt,
-			attempted_at, lease_expires_at, finished_at, key, unique_scope, unique_slot)
+			attempted_at, lease_expires_at, finished_at, key, unique_scope, unique_slot, waiting)
 		SELECT
 			gen_random_uuid(),
 			CASE WHEN n %% 10 < 6 THEN 'q0' ELSE 'q' || (n %% 999 + 1) END,
@@ -41,13 +41,14 @@ func TestPlans(t *testing.T) {
 			'{}',
 			now() + CASE WHEN st = 'scheduled' THEN interval '1 hour' ELSE interval '0' END,
 			now(),
-			CASE WHEN st IN ('scheduled', 'available') THEN 0 ELSE 1 END,
-			CASE WHEN st IN ('scheduled', 'available') THEN NULL ELSE now() END,
+			CASE WHEN st IN ('pending', 'scheduled', 'available') THEN 0 ELSE 1 END,
+			CASE WHEN st IN ('pending', 'scheduled', 'available') THEN NULL ELSE now() END,
 			CASE WHEN st = 'running' THEN now() + interval '1 minute' END,
 			CASE WHEN st IN ('completed', 'failed', 'cancelled') THEN now() - (n %% 1000) * interval '1 minute' END,
-			CASE WHEN n %% 5 = 0 THEN 'k' || n END,
-			CASE WHEN n %% 5 = 0 THEN 'period'::%[1]s.unique_scope END,
-			CASE WHEN n %% 5 = 0 THEN now() END
+			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN 'k' || n END,
+			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN 'period'::%[1]s.unique_scope END,
+			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN now() END,
+			CASE WHEN st = 'pending' THEN 1 ELSE 0 END
 		FROM generate_series(1, 1000000) AS n
 		CROSS JOIN LATERAL (SELECT (CASE
 			WHEN n %% 100 < 70 THEN 'completed'
@@ -55,9 +56,13 @@ func TestPlans(t *testing.T) {
 			WHEN n %% 100 < 90 THEN 'scheduled'
 			WHEN n %% 100 < 91 THEN 'running'
 			WHEN n %% 100 < 96 THEN 'failed'
-			ELSE 'cancelled'
+			WHEN n %% 100 < 98 THEN 'cancelled'
+			ELSE 'pending'
 		END)::%[1]s.job_state AS st) AS s;
+		INSERT INTO %[1]s.job_dependency (depends_on_id, job_id, required)
+		SELECT gen_random_uuid(), id, true FROM %[1]s.job WHERE state = 'pending';
 		ANALYZE %[1]s.job;
+		ANALYZE %[1]s.job_dependency;
 		ANALYZE %[1]s.queue;`, s)
 	if _, err := p.Exec(ctx, load); err != nil {
 		t.Fatal(err)

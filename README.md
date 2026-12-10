@@ -13,6 +13,8 @@ so.
 - Retries with backoff, dead-letter queues, time limits, dedupe keys and debounce, queues
   limited to N running jobs across the cluster, cron schedules in any time zone, and
   retention.
+- Jobs that wait for other jobs: run after they complete, or after they finish however
+  they ended, for pipelines and fan-in.
 - Every operation's cost is bounded by what it touches, not by the size of the table.
 
 Status: v0.x. The API may change between minor versions until v1; a release that breaks it
@@ -63,6 +65,23 @@ drover.Work(w, "thumbnails", func(ctx context.Context, j *drover.Job[Thumbnail])
 }, drover.Concurrency(4))
 err := w.Run(ctx) // cancelling ctx drains
 ```
+
+## Jobs that wait for other jobs
+
+A job sent with `DependsOn` waits, in state `pending`, until every job it names has
+completed. If one of them fails for good or is cancelled instead, the waiting job is
+cancelled, and so are the jobs waiting for it. `AfterFinished` waits until they have
+finished however they ended, which suits the job that reports on a batch.
+
+```go
+a, _ := c.Send(ctx, "extract", Source{"a"})
+b, _ := c.Send(ctx, "extract", Source{"b"})
+c.Send(ctx, "merge", Merge{}, drover.DependsOn(a.ID, b.ID))
+c.Send(ctx, "report", Report{}, drover.AfterFinished(a.ID, b.ID))
+```
+
+In one `SendMany`, give jobs their ids with `drover.ID` and the others can depend on them.
+A job that waits for others cannot hold a dedupe key.
 
 ## Workers without a database connection
 
@@ -118,6 +137,10 @@ migration itself.
   that. There is no LISTEN/NOTIFY, so a worker holds no connection of its own and behaves
   the same over HTTP as over Postgres.
 - The database is reached through pgx; there is no `database/sql` driver.
+- A job waiting for others is released as soon as the last of them settles. A settle inside
+  a REPEATABLE READ or SERIALIZABLE transaction cannot see a job sent to wait for it after
+  the transaction began, and neither can a release older than dependencies, running beside
+  a newer one during a deploy: such a job is released by the supervisor's next pass instead.
 
 ## Development
 
