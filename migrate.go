@@ -118,19 +118,26 @@ type Migration struct {
 // its DDL through its own tooling. Run each in its own transaction, in order; Migrate then
 // finds the work done.
 func (c *Client) Migrations() ([]Migration, error) {
+	return migrationSteps(c.schema, c.sql)
+}
+
+func migrationSteps(schemaName string, sql *schemaSQL) ([]Migration, error) {
 	all, err := migrations()
 	if err != nil {
 		return nil, err
 	}
-	schema := pgx.Identifier{c.schema}.Sanitize()
+	schema := pgx.Identifier{schemaName}.Sanitize()
 	out := make([]Migration, len(all))
+	// Migrate's lock, so that Migrate waits for a step run by other tooling.
+	lock := fmt.Sprintf("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));\n\n", quoteLiteral(migrateLock(schemaName)))
 	for i, m := range all {
 		var up strings.Builder
+		up.WriteString(lock)
 		if i == 0 {
 			fmt.Fprintf(&up, "%s;\n\n%s;\n\n", createSchema(schema), createMigrationTable(schema))
 		}
-		fmt.Fprintf(&up, "%s\n\n%s;\n", strings.TrimSpace(c.sql.rewrite(m.up)), recordVersion(schema, m))
-		down := fmt.Sprintf("%s\n\n%s;\n", strings.TrimSpace(c.sql.rewrite(m.down)), forgetVersion(schema, m))
+		fmt.Fprintf(&up, "%s\n\n%s;\n", strings.TrimSpace(sql.rewrite(m.up)), recordVersion(schema, m))
+		down := fmt.Sprintf("%s%s\n\n%s;\n", lock, strings.TrimSpace(sql.rewrite(m.down)), forgetVersion(schema, m))
 		out[i] = Migration{Version: m.version, Name: m.name, SQL: up.String(), Down: down, Requires: m.requires}
 	}
 	return out, nil
@@ -201,7 +208,7 @@ func (c *Client) migrate(ctx context.Context, target int) error {
 func (c *Client) migrateStep(ctx context.Context, all []migration, target int) (current int, done bool, err error) {
 	schema := pgx.Identifier{c.schema}.Sanitize()
 	err = c.inTx(ctx, func(tx templated) error {
-		if _, err := tx.db.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "drover.migrate."+c.schema); err != nil {
+		if _, err := tx.db.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", migrateLock(c.schema)); err != nil {
 			return fmt.Errorf("drover: migrate: %w", err)
 		}
 		if _, err := tx.db.Exec(ctx, createSchema(schema)); err != nil {
@@ -260,6 +267,42 @@ func (c *Client) newerSchema(ctx context.Context, tx templated, schema string, c
 	c.logger.InfoContext(ctx, "drover: running against a schema a newer drover migrated",
 		"schema", c.schema, "version", current, "known", known)
 	*done = true
+	return nil
+}
+
+func migrateLock(schema string) string { return "drover.migrate." + schema }
+
+// quoteLiteral quotes s, a checked schema name with no quotes in it, as an SQL string.
+func quoteLiteral(s string) string { return "'" + s + "'" }
+
+// CheckSchema reports whether this drover can run against the schema as it is, without
+// changing it: for a host that applies drover's migrations with its own tooling and so does
+// not call Migrate. It returns ErrSchemaBehind if a step this drover needs has not been
+// applied, and ErrSchemaVersion if the schema is newer and requires a newer drover.
+func (c *Client) CheckSchema(ctx context.Context) error {
+	all, err := migrations()
+	if err != nil {
+		return err
+	}
+	schema := pgx.Identifier{c.schema}.Sanitize()
+	var current, requires int
+	err = c.db.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM "+schema+".migration").Scan(&current)
+	if code := pgCode(err); code == undefinedTable || code == invalidSchemaName {
+		err, current = nil, 0
+	}
+	if err != nil {
+		return fmt.Errorf("drover: check schema: %w", err)
+	}
+	if current < len(all) {
+		return fmt.Errorf("%w: schema %q is at version %d; this drover needs %d", ErrSchemaBehind, c.schema, current, len(all))
+	}
+	if err := c.db.QueryRow(ctx, "SELECT coalesce(max(requires), 0) FROM "+schema+".migration").Scan(&requires); err != nil {
+		return fmt.Errorf("drover: check schema: %w", err)
+	}
+	if requires > len(all) {
+		return fmt.Errorf("%w: schema %q is at version %d and needs a drover that knows version %d; this one knows %d",
+			ErrSchemaVersion, c.schema, current, requires, len(all))
+	}
 	return nil
 }
 
