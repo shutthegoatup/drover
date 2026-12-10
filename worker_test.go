@@ -1,0 +1,388 @@
+package drover_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+	"uuid"
+
+	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovertest"
+)
+
+// runWorker runs w until stop is called, which waits for Run to return and gives its error.
+func runWorker(t *testing.T, w *drover.Worker) (stop func() error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	return func() error {
+		cancel()
+		return <-done
+	}
+}
+
+func quietConfig() drover.WorkerConfig {
+	return drover.WorkerConfig{Logger: discardLogger()}
+}
+
+func TestWorkerCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		type photo struct{ ID int }
+		var ids []uuid.UUID
+		for i := range 4 {
+			ids = append(ids, m.Add("photos", photo{i}))
+		}
+		var running, peak atomic.Int32
+		release := make(chan struct{})
+		w := drover.NewWorker(m, quietConfig())
+		drover.Work(w, "photos", func(ctx context.Context, j *drover.Job[photo]) error {
+			n := running.Add(1)
+			defer running.Add(-1)
+			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
+			<-release
+			return drover.SetOutput(ctx, map[string]int{"done": j.Data.ID})
+		}, drover.Concurrency(2))
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if got := running.Load(); got != 2 {
+			t.Fatalf("%d handlers running, want 2", got)
+		}
+		close(release)
+		time.Sleep(10 * time.Second)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if peak.Load() != 2 {
+			t.Errorf("peak concurrency %d, want 2", peak.Load())
+		}
+		for i, id := range ids {
+			j := m.Job(id)
+			want := fmt.Sprintf(`{"done":%d}`, i)
+			if j.State != drover.StateCompleted || string(j.Output) != want {
+				t.Errorf("job %d: %s with output %s, want completed with %s", i, j.State, j.Output, want)
+			}
+		}
+	})
+}
+
+func TestWorkerHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
+		a, b := m.Add("q", 1), m.Add("q", 2)
+		release := make(chan struct{})
+		w := drover.NewWorker(m, quietConfig())
+		w.Handle("q", func(ctx context.Context, j *drover.RawJob) error {
+			if err := drover.SetProgress(ctx, map[string]string{"job": j.ID.String()}); err != nil {
+				return err
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		}, drover.Concurrency(2))
+		stop := runWorker(t, w)
+		time.Sleep(65 * time.Second)
+		close(release)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+
+		extends := m.Extends()
+		// Renewed every 10s, a third of the lease: at 10, 20, ..., 60.
+		if len(extends) != 6 {
+			t.Fatalf("%d heartbeat calls in 65s, want 6", len(extends))
+		}
+		for i, beats := range extends {
+			if len(beats) != 2 {
+				t.Errorf("heartbeat %d carried %d leases, want both", i, len(beats))
+			}
+			for _, hb := range beats {
+				if !strings.Contains(string(hb.Progress), hb.Lease.ID.String()) {
+					t.Errorf("heartbeat %d: progress %s does not name its job", i, hb.Progress)
+				}
+			}
+		}
+		for _, id := range []uuid.UUID{a, b} {
+			if j := m.Job(id); j.State != drover.StateCompleted {
+				t.Errorf("job %s is %s, want completed", id, j.State)
+			}
+		}
+	})
+}
+
+func TestWorkerLostLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
+		id := m.Add("q", 1)
+		cause := make(chan error, 1)
+		w := drover.NewWorker(m, quietConfig())
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			<-ctx.Done()
+			cause <- context.Cause(ctx)
+			return ctx.Err()
+		})
+		stop := runWorker(t, w)
+		synctest.Wait()
+		m.LoseLease(id)
+		time.Sleep(10 * time.Second)
+		if err := <-cause; !errors.Is(err, drover.ErrLeaseLost) {
+			t.Fatalf("handler's cause = %v, want ErrLeaseLost", err)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if j := m.Job(id); j.State != drover.StateRunning {
+			t.Fatalf("a lost job was settled: %s", j.State)
+		}
+	})
+}
+
+// With every heartbeat failing, the worker gives the job up when its lease runs out.
+func TestWorkerWatchdog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
+		m.Add("q", 1)
+		m.FailExtends(errors.New("network down"))
+		lostAt := make(chan time.Duration, 1)
+		w := drover.NewWorker(m, quietConfig())
+		start := time.Now()
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			<-ctx.Done()
+			lostAt <- time.Since(start)
+			return ctx.Err()
+		})
+		stop := runWorker(t, w)
+		if got := <-lostAt; got != 30*time.Second {
+			t.Errorf("handler cancelled after %v, want 30s", got)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestWorkerOutcomes(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler drover.Handler
+		state   drover.State
+		error   string
+		runIn   time.Duration
+	}{
+		{"error fails", func(context.Context, *drover.RawJob) error { return errors.New("boom") },
+			drover.StateFailed, `{"message":"boom"}`, 0},
+		{"panic fails", func(context.Context, *drover.RawJob) error { panic("oops") },
+			drover.StateFailed, "drover: handler panicked: oops", 0},
+		{"retry after", func(context.Context, *drover.RawJob) error {
+			return drover.RetryAfter(time.Hour, errors.New("rate limited"))
+		}, drover.StateFailed, `{"message":"rate limited"}`, time.Hour},
+		{"discard cancels", func(context.Context, *drover.RawJob) error { return drover.Discard(errors.New("bad input")) },
+			drover.StateCancelled, `{"message":"bad input"}`, 0},
+		{"snooze releases", func(context.Context, *drover.RawJob) error { return drover.Snooze(time.Minute) },
+			drover.StateScheduled, "", time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := drovertest.NewMemory(drovertest.MemoryConfig{})
+				id := m.Add("q", 1)
+				w := drover.NewWorker(m, quietConfig())
+				w.Handle("q", tt.handler)
+				stop := runWorker(t, w)
+				synctest.Wait()
+				start := time.Now()
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				j := m.Job(id)
+				if j.State != tt.state || !strings.Contains(string(j.Error), tt.error) {
+					t.Fatalf("job is %s with error %s; want %s with %s", j.State, j.Error, tt.state, tt.error)
+				}
+				if got := j.RunAt.Sub(start); tt.runIn > 0 && got != tt.runIn {
+					t.Errorf("runs again in %v, want %v", got, tt.runIn)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerUndecodablePayloadFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		id := m.Add("q", "not a number")
+		w := drover.NewWorker(m, quietConfig())
+		drover.Work(w, "q", func(context.Context, *drover.Job[int]) error { return nil })
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if j := m.Job(id); j.State != drover.StateFailed || !strings.Contains(string(j.Error), "decoding data") {
+			t.Fatalf("job = %s, %s", j.State, j.Error)
+		}
+	})
+}
+
+func TestWorkerTimeLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second, TimeLimit: 45 * time.Second})
+		id := m.Add("q", 1)
+		ended := make(chan time.Duration, 1)
+		start := time.Now()
+		w := drover.NewWorker(m, quietConfig())
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			<-ctx.Done()
+			ended <- time.Since(start)
+			return ctx.Err()
+		})
+		stop := runWorker(t, w)
+		if got := <-ended; got != 45*time.Second {
+			t.Errorf("handler cancelled after %v, want 45s", got)
+		}
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if j := m.Job(id); j.State != drover.StateFailed || !strings.Contains(string(j.Error), "time limit") {
+			t.Fatalf("job = %s, %s", j.State, j.Error)
+		}
+	})
+}
+
+func TestWorkerShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		quick, slow := m.Add("q", "quick"), m.Add("q", "slow")
+		var causes sync.Map
+		cfg := quietConfig()
+		cfg.ShutdownTimeout = 20 * time.Second
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(ctx context.Context, j *drover.RawJob) error {
+			d := 10 * time.Second
+			if string(j.Data) == `"slow"` {
+				d = time.Hour
+			}
+			select {
+			case <-time.After(d):
+				return nil
+			case <-ctx.Done():
+				causes.Store(j.ID, context.Cause(ctx))
+				return ctx.Err()
+			}
+		}, drover.Concurrency(2))
+		stop := runWorker(t, w)
+		synctest.Wait()
+		fetches := m.Fetches()
+		start := time.Now()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took != 20*time.Second {
+			t.Errorf("shutdown took %v, want the 20s timeout", took)
+		}
+		if m.Fetches() != fetches {
+			t.Error("fetched after shutdown began")
+		}
+		if j := m.Job(quick); j.State != drover.StateCompleted {
+			t.Errorf("quick job = %s, want completed within the timeout", j.State)
+		}
+		if c, _ := causes.Load(slow); !errors.Is(c.(error), drover.ErrShutdown) {
+			t.Errorf("slow job's cause = %v, want ErrShutdown", c)
+		}
+		if j := m.Job(slow); j.State != drover.StateAvailable {
+			t.Errorf("slow job = %s, want released", j.State)
+		}
+	})
+}
+
+func TestWorkerStuckHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		id := m.Add("q", 1)
+		unblock := make(chan struct{})
+		var stuck []uuid.UUID
+		cfg := quietConfig()
+		cfg.ShutdownTimeout, cfg.StuckTimeout = time.Second, time.Second
+		cfg.OnStuck = func(j *drover.RawJob) { stuck = append(stuck, j.ID) }
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(context.Context, *drover.RawJob) error {
+			<-unblock
+			return nil
+		})
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if err := stop(); err == nil {
+			t.Error("Run returned nil with a handler stuck")
+		}
+		if len(stuck) != 1 || stuck[0] != id {
+			t.Errorf("OnStuck saw %v, want %s", stuck, id)
+		}
+		close(unblock)
+	})
+}
+
+func TestWorkerMiddleware(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		m.Add("q", 1)
+		var order []string
+		mark := func(name string) drover.Middleware {
+			return func(next drover.Handler) drover.Handler {
+				return func(ctx context.Context, j *drover.RawJob) error {
+					order = append(order, name)
+					return next(ctx, j)
+				}
+			}
+		}
+		cfg := quietConfig()
+		cfg.Middleware = []drover.Middleware{mark("outer"), mark("inner")}
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(context.Context, *drover.RawJob) error {
+			order = append(order, "handler")
+			return nil
+		})
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(order, ","); got != "outer,inner,handler" {
+			t.Fatalf("order = %s", got)
+		}
+	})
+}
+
+func TestSetProgressOutsideHandler(t *testing.T) {
+	if err := drover.SetProgress(context.Background(), 1); err == nil {
+		t.Fatal("SetProgress outside a handler succeeded")
+	}
+}
+
+func TestWorkerRejectsBadSetup(t *testing.T) {
+	w := drover.NewWorker(drovertest.NewMemory(drovertest.MemoryConfig{}), quietConfig())
+	if err := w.Run(t.Context()); err == nil {
+		t.Error("Run with no handlers succeeded")
+	}
+	w.Handle("q", func(context.Context, *drover.RawJob) error { return nil })
+	defer func() {
+		if recover() == nil {
+			t.Error("registering a queue twice did not panic")
+		}
+	}()
+	w.Handle("q", func(context.Context, *drover.RawJob) error { return nil })
+}
+
+func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }

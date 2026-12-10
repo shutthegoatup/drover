@@ -1,0 +1,545 @@
+package drover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"runtime/debug"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Transport is how a Worker reaches its jobs: *Client over Postgres, or a client of the
+// HTTP lease protocol.
+type Transport interface {
+	Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error)
+	Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, error)
+	Complete(ctx context.Context, lease Lease, output json.RawMessage) error
+	Fail(ctx context.Context, lease Lease, f Failure) error
+	Release(ctx context.Context, lease Lease, delay time.Duration) error
+	Cancel(ctx context.Context, lease Lease, reason json.RawMessage) error
+}
+
+// Handler works one job. Returning nil completes it; an error fails the attempt, and the
+// queue's retry settings decide what follows. Snooze, RetryAfter and Discard return errors
+// that choose otherwise. A panic fails the attempt.
+type Handler func(ctx context.Context, job *RawJob) error
+
+// Middleware wraps every handler of a worker, outermost first.
+type Middleware func(Handler) Handler
+
+// WorkerConfig configures a Worker. The zero value is ready to use.
+type WorkerConfig struct {
+	// PollInterval is the wait after a fetch that found nothing, doubling with each empty
+	// fetch up to PollIntervalMax, with jitter. Default 1s.
+	PollInterval time.Duration
+
+	// PollIntervalMax caps the wait between empty fetches. Default 5s.
+	PollIntervalMax time.Duration
+
+	// ShutdownTimeout is how long running handlers may finish once Run's context is done,
+	// before their contexts are cancelled with cause ErrShutdown. Default 30s.
+	ShutdownTimeout time.Duration
+
+	// StuckTimeout is how long a cancelled handler may take to return before Run gives up
+	// on it and reports it to OnStuck. Default 10s.
+	StuckTimeout time.Duration
+
+	// OnStuck is called for each handler that did not return after cancellation.
+	OnStuck func(job *RawJob)
+
+	// Middleware wraps every handler.
+	Middleware []Middleware
+
+	// NoSupervisor stops a worker on *Client from running a Supervisor beside it. Run one
+	// elsewhere instead.
+	NoSupervisor bool
+
+	// Supervisor configures the Supervisor a worker on *Client runs.
+	Supervisor SupervisorConfig
+
+	// Logger receives the worker's logs. Default slog.Default().
+	Logger *slog.Logger
+}
+
+// Worker fetches jobs from its queues and runs their handlers, renewing each job's lease
+// while its handler runs. Register handlers with Handle or Work, then call Run.
+type Worker struct {
+	t       Transport
+	cfg     WorkerConfig
+	queues  []*registration
+	started bool
+
+	mu      sync.Mutex
+	running map[*attempt]struct{}
+	wake    chan struct{}
+}
+
+type registration struct {
+	queue       string
+	handler     Handler
+	concurrency int
+}
+
+// WorkOption configures one queue's registration.
+type WorkOption func(*registration)
+
+// Concurrency sets how many of the queue's jobs a worker runs at once. Default 1.
+func Concurrency(n int) WorkOption {
+	return func(r *registration) { r.concurrency = n }
+}
+
+// NewWorker returns a Worker that reaches its jobs through t.
+func NewWorker(t Transport, cfg WorkerConfig) *Worker {
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = time.Second
+	}
+	if cfg.PollIntervalMax <= 0 {
+		cfg.PollIntervalMax = 5 * time.Second
+	}
+	cfg.PollIntervalMax = max(cfg.PollIntervalMax, cfg.PollInterval)
+	if cfg.ShutdownTimeout <= 0 {
+		cfg.ShutdownTimeout = 30 * time.Second
+	}
+	if cfg.StuckTimeout <= 0 {
+		cfg.StuckTimeout = 10 * time.Second
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &Worker{
+		t:       t,
+		cfg:     cfg,
+		running: map[*attempt]struct{}{},
+		wake:    make(chan struct{}, 1),
+	}
+}
+
+// Handle registers h for the queue. It panics if called after Run, or twice for a queue.
+func (w *Worker) Handle(queue string, h Handler, opts ...WorkOption) {
+	if w.started {
+		panic("drover: Handle after Run")
+	}
+	for _, r := range w.queues {
+		if r.queue == queue {
+			panic(fmt.Sprintf("drover: queue %q registered twice", queue))
+		}
+	}
+	r := &registration{queue: queue, handler: h, concurrency: 1}
+	for _, opt := range opts {
+		opt(r)
+	}
+	if r.concurrency <= 0 {
+		panic(fmt.Sprintf("drover: queue %q: concurrency %d", queue, r.concurrency))
+	}
+	w.queues = append(w.queues, r)
+}
+
+// Work registers a handler whose jobs' payloads are decoded as T. A payload that does not
+// decode fails the attempt.
+func Work[T any](w *Worker, queue string, h func(ctx context.Context, job *Job[T]) error, opts ...WorkOption) {
+	w.Handle(queue, func(ctx context.Context, raw *RawJob) error {
+		job, err := Decode[T](raw)
+		if err != nil {
+			return err
+		}
+		return h(ctx, job)
+	}, opts...)
+}
+
+// Run works the registered queues until ctx is done, then stops fetching, lets running
+// handlers finish for ShutdownTimeout, cancels the rest with cause ErrShutdown and gives
+// their jobs back. It returns an error only if a handler never returned.
+func (w *Worker) Run(ctx context.Context) error {
+	if w.started {
+		return errors.New("drover: worker already run")
+	}
+	if len(w.queues) == 0 {
+		return errors.New("drover: worker has no handlers")
+	}
+	w.started = true
+
+	// Handlers and settles outlive ctx: shutdown cancels them one by one.
+	base := context.WithoutCancel(ctx)
+	beatCtx, stopBeats := context.WithCancel(base)
+	var beats sync.WaitGroup
+	beats.Go(func() { w.heartbeat(beatCtx) })
+
+	var supervising sync.WaitGroup
+	if c, ok := w.t.(*Client); ok && !w.cfg.NoSupervisor {
+		cfg := w.cfg.Supervisor
+		if cfg.Logger == nil {
+			cfg.Logger = w.cfg.Logger
+		}
+		supervising.Go(func() {
+			if err := NewSupervisor(c, cfg).Run(beatCtx); err != nil {
+				w.cfg.Logger.ErrorContext(ctx, "drover: supervisor stopped", "error", err)
+			}
+		})
+	}
+
+	var handlers, fetchers sync.WaitGroup
+	for _, r := range w.queues {
+		fetchers.Go(func() { w.fetchLoop(ctx, base, r, &handlers) })
+	}
+	fetchers.Wait()
+
+	err := w.drain(&handlers)
+	stopBeats()
+	beats.Wait()
+	supervising.Wait()
+	return err
+}
+
+// drain waits for running handlers after shutdown, cancelling them once ShutdownTimeout
+// passes, and gives up on them StuckTimeout later.
+func (w *Worker) drain(handlers *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		handlers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-time.After(w.cfg.ShutdownTimeout):
+	}
+	for _, a := range w.attempts() {
+		a.cancel(ErrShutdown)
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(w.cfg.StuckTimeout):
+	}
+	stuck := w.attempts()
+	for _, a := range stuck {
+		w.cfg.Logger.Error("drover: handler did not return", "queue", a.job.Queue, "job", a.job.ID)
+		if w.cfg.OnStuck != nil {
+			w.cfg.OnStuck(a.job)
+		}
+	}
+	return fmt.Errorf("drover: %d handlers did not return", len(stuck))
+}
+
+func (w *Worker) attempts() []*attempt {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]*attempt, 0, len(w.running))
+	for a := range w.running {
+		out = append(out, a)
+	}
+	return out
+}
+
+// fetchLoop fetches the queue's jobs while it has free slots, until stop is done.
+func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *registration, handlers *sync.WaitGroup) {
+	finished := make(chan struct{}, r.concurrency)
+	free, empty := r.concurrency, 0
+	for stop.Err() == nil {
+		for drained := false; !drained; {
+			select {
+			case <-finished:
+				free++
+			default:
+				drained = true
+			}
+		}
+		if free == 0 {
+			select {
+			case <-stop.Done():
+			case <-finished:
+				free++
+			}
+			continue
+		}
+		sent := time.Now()
+		jobs, err := w.t.Fetch(stop, r.queue, free)
+		if err != nil && stop.Err() == nil {
+			w.cfg.Logger.ErrorContext(stop, "drover: fetch failed", "queue", r.queue, "error", err)
+		}
+		for _, job := range jobs {
+			free--
+			handlers.Go(func() {
+				defer func() { finished <- struct{}{} }()
+				w.work(base, r, job, sent)
+			})
+		}
+		if err == nil && len(jobs) > 0 {
+			empty = 0
+			continue
+		}
+		wait := w.pollDelay(empty)
+		empty++
+		select {
+		case <-stop.Done():
+		case <-time.After(wait):
+		}
+	}
+}
+
+// pollDelay is the wait after the nth consecutive empty fetch: PollInterval doubled n
+// times, capped at PollIntervalMax, less up to a quarter at random.
+func (w *Worker) pollDelay(n int) time.Duration {
+	d := w.cfg.PollIntervalMax
+	if n < 32 {
+		d = min(w.cfg.PollInterval<<n, w.cfg.PollIntervalMax)
+	}
+	return d - rand.N(d/4+1)
+}
+
+// attempt is a job whose handler is running.
+type attempt struct {
+	job    *RawJob
+	cancel context.CancelCauseFunc
+	lease  time.Duration
+	// deadline is when the attempt's time limit runs out, by the worker's clock.
+	deadline time.Time
+
+	// Guarded by Worker.mu.
+	beating   bool
+	renewAt   time.Time
+	expiresAt time.Time
+	progress  json.RawMessage
+	output    json.RawMessage
+}
+
+type attemptKey struct{}
+
+// SetProgress records the job's progress, sent with its next heartbeat. ctx is the
+// handler's.
+func SetProgress(ctx context.Context, v any) error {
+	return setOnAttempt(ctx, v, func(a *attempt, raw json.RawMessage) { a.progress = raw })
+}
+
+// SetOutput records the job's output, stored when it completes. ctx is the handler's.
+func SetOutput(ctx context.Context, v any) error {
+	return setOnAttempt(ctx, v, func(a *attempt, raw json.RawMessage) { a.output = raw })
+}
+
+func setOnAttempt(ctx context.Context, v any, set func(*attempt, json.RawMessage)) error {
+	h, ok := ctx.Value(attemptKey{}).(*attemptHandle)
+	if !ok {
+		return errors.New("drover: not a handler's context")
+	}
+	raw, err := encode(v)
+	if err != nil {
+		return err
+	}
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	set(h.a, raw)
+	return nil
+}
+
+type attemptHandle struct {
+	w *Worker
+	a *attempt
+}
+
+var errTimeLimitExceeded = errors.New("drover: attempt time limit exceeded")
+
+// work runs the job's handler and settles the job by its result. Durations from the job
+// are counted from sent, when the fetch was sent, so the worker's clock need not agree
+// with the database's.
+func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent time.Time) {
+	ctx, cancel := context.WithCancelCause(base)
+	defer cancel(nil)
+	var deadline time.Time
+	if !job.DeadlineAt.IsZero() {
+		deadline = sent.Add(job.DeadlineAt.Sub(job.AttemptedAt))
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadlineCause(ctx, deadline, errTimeLimitExceeded)
+		defer stop()
+	}
+	lease := job.LeaseExpiresAt.Sub(job.AttemptedAt)
+	a := &attempt{
+		job:       job,
+		cancel:    cancel,
+		lease:     lease,
+		deadline:  deadline,
+		beating:   true,
+		renewAt:   renewal(sent, lease, lease),
+		expiresAt: sent.Add(lease),
+	}
+	w.mu.Lock()
+	w.running[a] = struct{}{}
+	w.mu.Unlock()
+	w.poke()
+
+	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a}), r, job)
+
+	w.mu.Lock()
+	delete(w.running, a)
+	a.beating = false
+	output := a.output
+	w.mu.Unlock()
+
+	cause := context.Cause(ctx)
+	if errors.Is(cause, ErrLeaseLost) {
+		w.cfg.Logger.WarnContext(base, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
+		return
+	}
+	if err := w.settle(base, job.Lease(), err, cause, output); err != nil {
+		w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", err)
+	}
+}
+
+func (w *Worker) call(ctx context.Context, r *registration, job *RawJob) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("drover: handler panicked: %v\n%s", p, debug.Stack())
+		}
+	}()
+	h := r.handler
+	for _, m := range slices.Backward(w.cfg.Middleware) {
+		h = m(h)
+	}
+	return h(ctx, job)
+}
+
+func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, output json.RawMessage) error {
+	var (
+		snooze  *snoozeError
+		discard *discardError
+		retry   *retryError
+	)
+	switch {
+	case err == nil:
+		return w.t.Complete(ctx, lease, output)
+	case errors.Is(cause, ErrShutdown):
+		return w.t.Release(ctx, lease, 0)
+	case errors.As(err, &snooze):
+		return w.t.Release(ctx, lease, snooze.delay)
+	case errors.As(err, &discard):
+		return w.t.Cancel(ctx, lease, ErrorJSON(discard.err))
+	case errors.As(err, &retry):
+		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(retry.err), RetryAfter: retry.delay})
+	case errors.Is(cause, errTimeLimitExceeded):
+		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cause)})
+	default:
+		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(err)})
+	}
+}
+
+func (w *Worker) poke() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// heartbeat renews leases a third of the way through, all due leases in one call, and
+// cancels a handler whose lease is lost or ran out unrenewed.
+func (w *Worker) heartbeat(ctx context.Context) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.wake:
+		case <-timer.C:
+		}
+		now := time.Now()
+		var due []*attempt
+		var beats []Heartbeat
+		next := time.Time{}
+		w.mu.Lock()
+		for a := range w.running {
+			switch {
+			case !a.beating:
+			case !now.Before(a.expiresAt):
+				// A lease that ends with the attempt's time limit is not lost: the deadline
+				// cancels the handler, which then fails the attempt.
+				a.beating = false
+				if a.deadline.IsZero() || now.Before(a.deadline) {
+					a.cancel(ErrLeaseLost)
+				}
+			case !now.Before(a.renewAt):
+				due = append(due, a)
+				beats = append(beats, Heartbeat{Lease: a.job.Lease(), Progress: a.progress})
+			default:
+				if next.IsZero() || a.renewAt.Before(next) {
+					next = a.renewAt
+				}
+			}
+		}
+		w.mu.Unlock()
+
+		if len(beats) > 0 {
+			ext, err := w.t.Extend(ctx, beats...)
+			w.mu.Lock()
+			for i, a := range due {
+				switch {
+				case !a.beating:
+				case err != nil:
+					// Try again before expiry; at expiry the check above gives the job up.
+					a.renewAt = renewal(now, a.expiresAt.Sub(now), a.lease)
+				case !ext[i].Held:
+					a.beating = false
+					a.cancel(ErrLeaseLost)
+				default:
+					a.expiresAt = now.Add(ext[i].LeaseLeft)
+					a.renewAt = renewal(now, ext[i].LeaseLeft, a.lease)
+				}
+				if a.beating && (next.IsZero() || a.renewAt.Before(next)) {
+					next = a.renewAt
+				}
+			}
+			w.mu.Unlock()
+			if err != nil && ctx.Err() == nil {
+				w.cfg.Logger.ErrorContext(ctx, "drover: heartbeat failed", "leases", len(beats), "error", err)
+			}
+		}
+
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		if !next.IsZero() {
+			timer.Reset(time.Until(next))
+		}
+	}
+}
+
+// renewal is when to renew a lease with left to run: a third of the way, but no sooner
+// than a tenth of a full lease, so that a lease cut short by a deadline or by failed
+// renewals is not renewed ever more often. Never after it runs out.
+func renewal(now time.Time, left, lease time.Duration) time.Time {
+	return now.Add(min(left, max(left/3, lease/10)))
+}
+
+type snoozeError struct{ delay time.Duration }
+
+func (e *snoozeError) Error() string { return fmt.Sprintf("drover: snooze for %v", e.delay) }
+
+// Snooze, returned by a handler, gives the job back to run again after delay. The attempt
+// does not count against the job's retries.
+func Snooze(delay time.Duration) error { return &snoozeError{delay} }
+
+type discardError struct{ err error }
+
+func (e *discardError) Error() string { return "drover: discard: " + e.err.Error() }
+func (e *discardError) Unwrap() error { return e.err }
+
+// Discard, returned by a handler, cancels the job for good, recording err as its error.
+func Discard(err error) error { return &discardError{err} }
+
+type retryError struct {
+	delay time.Duration
+	err   error
+}
+
+func (e *retryError) Error() string { return e.err.Error() }
+func (e *retryError) Unwrap() error { return e.err }
+
+// RetryAfter, returned by a handler, fails the attempt with err and retries after delay
+// instead of the queue's backoff.
+func RetryAfter(delay time.Duration, err error) error { return &retryError{delay, err} }

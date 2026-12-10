@@ -26,6 +26,10 @@ var (
 	// ErrJobState reports a job in a state the operation does not apply to.
 	ErrJobState = errors.New("drover: job is in the wrong state")
 
+	// ErrShutdown is the cause of a handler's context cancelled because its worker is
+	// stopping. The worker gives the job back, unspent.
+	ErrShutdown = errors.New("drover: worker shutting down")
+
 	// ErrScheduleNotFound reports a schedule that does not exist.
 	ErrScheduleNotFound = errors.New("drover: schedule not found")
 

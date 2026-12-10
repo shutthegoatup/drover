@@ -1,0 +1,233 @@
+// Package drovertest helps test code that uses drover.
+package drovertest
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+	"uuid"
+
+	"github.com/shutthegoatup/drover"
+)
+
+// Memory is an in-memory drover.Transport for testing handlers and workers without a
+// database. It keeps time with time.Now, so it runs on virtual time inside a
+// testing/synctest bubble. It does not retry or schedule: a failed or released job stays
+// as its settle left it.
+type Memory struct {
+	lease     time.Duration
+	timeLimit time.Duration
+
+	mu        sync.Mutex
+	jobs      map[uuid.UUID]*drover.RawJob
+	order     []uuid.UUID
+	extendErr error
+	fetches   int
+	extends   [][]drover.Heartbeat
+}
+
+// MemoryConfig configures a Memory.
+type MemoryConfig struct {
+	// Lease is every queue's lease. Default 1m.
+	Lease time.Duration
+	// TimeLimit is every queue's attempt time limit. Default none.
+	TimeLimit time.Duration
+}
+
+// NewMemory returns an empty Memory.
+func NewMemory(cfg MemoryConfig) *Memory {
+	if cfg.Lease <= 0 {
+		cfg.Lease = time.Minute
+	}
+	return &Memory{lease: cfg.Lease, timeLimit: cfg.TimeLimit, jobs: map[uuid.UUID]*drover.RawJob{}}
+}
+
+var _ drover.Transport = (*Memory)(nil)
+
+// Add queues a ready job and returns its id. Data is encoded as JSON.
+func (m *Memory) Add(queue string, data any) uuid.UUID {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		panic(fmt.Sprintf("drovertest: encoding data: %v", err))
+	}
+	j := &drover.RawJob{
+		ID: uuid.NewV7(), Queue: queue, State: drover.StateAvailable, Data: raw,
+		RunAt: time.Now(), CreatedAt: time.Now(),
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.jobs[j.ID] = j
+	m.order = append(m.order, j.ID)
+	return j.ID
+}
+
+// Job returns a copy of the job with the id, or nil.
+func (m *Memory) Job(id uuid.UUID) *drover.RawJob {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return nil
+	}
+	c := *j
+	return &c
+}
+
+// LoseLease ends the job's current attempt as if its lease had run out and another worker
+// had claimed it: the attempt can no longer heartbeat or settle.
+func (m *Memory) LoseLease(id uuid.UUID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[id]; ok && j.State == drover.StateRunning {
+		j.Attempt++
+	}
+}
+
+// FailExtends makes every Extend return err, until it is called with nil.
+func (m *Memory) FailExtends(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.extendErr = err
+}
+
+// Extends returns the heartbeats of each Extend call so far.
+func (m *Memory) Extends() [][]drover.Heartbeat {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.extends)
+}
+
+// Fetches counts Fetch calls.
+func (m *Memory) Fetches() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.fetches
+}
+
+// Fetch implements drover.Transport, in the order jobs were added.
+func (m *Memory) Fetch(_ context.Context, queue string, limit int) ([]*drover.RawJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.fetches++
+	now := time.Now()
+	var out []*drover.RawJob
+	for _, id := range m.order {
+		if len(out) == limit {
+			break
+		}
+		j := m.jobs[id]
+		if j.Queue != queue || j.State != drover.StateAvailable {
+			continue
+		}
+		j.State = drover.StateRunning
+		j.Attempt++
+		j.AttemptedAt = now
+		j.LeaseExpiresAt = now.Add(m.lease)
+		j.DeadlineAt = time.Time{}
+		if m.timeLimit > 0 {
+			j.DeadlineAt = now.Add(m.timeLimit)
+			j.LeaseExpiresAt = earlier(j.LeaseExpiresAt, j.DeadlineAt)
+		}
+		c := *j
+		out = append(out, &c)
+	}
+	return out, nil
+}
+
+// Extend implements drover.Transport.
+func (m *Memory) Extend(_ context.Context, beats ...drover.Heartbeat) ([]drover.Extension, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.extends = append(m.extends, slices.Clone(beats))
+	if m.extendErr != nil {
+		return nil, m.extendErr
+	}
+	now := time.Now()
+	out := make([]drover.Extension, len(beats))
+	for i, hb := range beats {
+		out[i].Lease = hb.Lease
+		j := m.holding(hb.Lease)
+		if j == nil {
+			continue
+		}
+		j.LeaseExpiresAt = now.Add(m.lease)
+		if !j.DeadlineAt.IsZero() {
+			j.LeaseExpiresAt = earlier(j.LeaseExpiresAt, j.DeadlineAt)
+		}
+		if hb.Progress != nil {
+			j.Progress = hb.Progress
+		}
+		if left := j.LeaseExpiresAt.Sub(now); left > 0 {
+			out[i].Held = true
+			out[i].LeaseLeft = left
+			if !j.DeadlineAt.IsZero() {
+				out[i].DeadlineLeft = j.DeadlineAt.Sub(now)
+			}
+		}
+	}
+	return out, nil
+}
+
+// holding returns the job if the lease's attempt still holds it. m.mu must be held.
+func (m *Memory) holding(l drover.Lease) *drover.RawJob {
+	j, ok := m.jobs[l.ID]
+	if !ok || j.Queue != l.Queue || j.Attempt != l.Attempt || j.State != drover.StateRunning {
+		return nil
+	}
+	return j
+}
+
+func (m *Memory) settle(l drover.Lease, apply func(*drover.RawJob)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := m.holding(l)
+	if j == nil {
+		return fmt.Errorf("%w: job %s attempt %d", drover.ErrLeaseLost, l.ID, l.Attempt)
+	}
+	j.LeaseExpiresAt = time.Time{}
+	apply(j)
+	return nil
+}
+
+// Complete implements drover.Transport.
+func (m *Memory) Complete(_ context.Context, l drover.Lease, output json.RawMessage) error {
+	return m.settle(l, func(j *drover.RawJob) {
+		j.State, j.Output, j.FinishedAt = drover.StateCompleted, output, time.Now()
+	})
+}
+
+// Fail implements drover.Transport. The job is left failed, and RunAt records when it
+// would retry.
+func (m *Memory) Fail(_ context.Context, l drover.Lease, f drover.Failure) error {
+	return m.settle(l, func(j *drover.RawJob) {
+		j.State, j.Error, j.Failures, j.FinishedAt = drover.StateFailed, f.Error, j.Failures+1, time.Now()
+		j.RunAt = time.Now().Add(f.RetryAfter)
+	})
+}
+
+// Release implements drover.Transport. A job released with no delay is ready again.
+func (m *Memory) Release(_ context.Context, l drover.Lease, delay time.Duration) error {
+	return m.settle(l, func(j *drover.RawJob) {
+		j.State, j.RunAt = drover.StateAvailable, time.Now().Add(delay)
+		if delay > 0 {
+			j.State = drover.StateScheduled
+		}
+	})
+}
+
+// Cancel implements drover.Transport.
+func (m *Memory) Cancel(_ context.Context, l drover.Lease, reason json.RawMessage) error {
+	return m.settle(l, func(j *drover.RawJob) {
+		j.State, j.Error, j.FinishedAt = drover.StateCancelled, reason, time.Now()
+	})
+}
+
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
