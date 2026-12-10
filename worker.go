@@ -1,6 +1,7 @@
 package drover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -511,9 +512,9 @@ func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, outp
 	case errors.As(err, &snooze):
 		return OutcomeReleased, w.t.Release(ctx, lease, snooze.Delay)
 	case errors.As(err, &discard):
-		return OutcomeCancelled, w.t.Cancel(ctx, lease, ErrorJSON(discard.Err))
+		return OutcomeCancelled, w.t.Cancel(ctx, lease, ErrorJSON(cmp.Or(discard.Err, error(discard))))
 	case errors.As(err, &retry):
-		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(retry.Err), RetryAfter: retry.Delay})
+		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cmp.Or(retry.Err, error(retry))), RetryAfter: retry.Delay})
 	case errors.Is(cause, ErrTimeLimit):
 		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cause)})
 	default:
@@ -633,8 +634,7 @@ func renewal(now time.Time, left, lease time.Duration) time.Time {
 	return now.Add(min(left, max(left/3, lease/10)))
 }
 
-// SnoozeError is the error Snooze returns. Code that wraps a handler can find it with
-// errors.As.
+// SnoozeError is the error Snooze returns.
 type SnoozeError struct {
 	// Delay is how long the job waits before it is ready again.
 	Delay time.Duration
@@ -646,29 +646,39 @@ func (e *SnoozeError) Error() string { return fmt.Sprintf("drover: snooze for %v
 // does not count against the job's retries.
 func Snooze(delay time.Duration) error { return &SnoozeError{Delay: delay} }
 
-// DiscardError is the error Discard returns. Code that wraps a handler can find it with
-// errors.As.
+// DiscardError is the error Discard returns.
 type DiscardError struct {
-	// Err is why the job was discarded, recorded as its error.
+	// Err is why the job was discarded, recorded as its error. It may be nil.
 	Err error
 }
 
-func (e *DiscardError) Error() string { return "drover: discard: " + e.Err.Error() }
+func (e *DiscardError) Error() string {
+	if e.Err == nil {
+		return "drover: discard"
+	}
+	return "drover: discard: " + e.Err.Error()
+}
+
 func (e *DiscardError) Unwrap() error { return e.Err }
 
 // Discard, returned by a handler, cancels the job for good, recording err as its error.
 func Discard(err error) error { return &DiscardError{Err: err} }
 
-// RetryAfterError is the error RetryAfter returns. Code that wraps a handler can find it
-// with errors.As.
+// RetryAfterError is the error RetryAfter returns.
 type RetryAfterError struct {
 	// Delay replaces the queue's retry delay for this failure.
 	Delay time.Duration
-	// Err is why the attempt failed, recorded as the job's error.
+	// Err is why the attempt failed, recorded as the job's error. It may be nil.
 	Err error
 }
 
-func (e *RetryAfterError) Error() string { return e.Err.Error() }
+func (e *RetryAfterError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("drover: retry after %v", e.Delay)
+	}
+	return e.Err.Error()
+}
+
 func (e *RetryAfterError) Unwrap() error { return e.Err }
 
 // RetryAfter, returned by a handler, fails the attempt with err and retries after delay

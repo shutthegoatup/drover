@@ -290,11 +290,6 @@ func TestWorkerOutcomes(t *testing.T) {
 // Middleware can tell how a handler chose to end its job, through any wrapping.
 func TestHandlerOutcomeErrorsAreRecognisable(t *testing.T) {
 	reason := errors.New("bad input")
-	var (
-		snooze  *drover.SnoozeError
-		discard *drover.DiscardError
-		retry   *drover.RetryAfterError
-	)
 	tests := []struct {
 		name  string
 		err   error
@@ -302,13 +297,25 @@ func TestHandlerOutcomeErrorsAreRecognisable(t *testing.T) {
 		check func(error) bool
 	}{
 		{"snooze", drover.Snooze(time.Minute), drover.StateScheduled, func(err error) bool {
-			return errors.As(err, &snooze) && snooze.Delay == time.Minute
+			snooze, ok := errors.AsType[*drover.SnoozeError](err)
+			return ok && snooze.Delay == time.Minute
 		}},
 		{"discard", drover.Discard(reason), drover.StateCancelled, func(err error) bool {
-			return errors.As(err, &discard) && errors.Is(discard.Err, reason)
+			discard, ok := errors.AsType[*drover.DiscardError](err)
+			return ok && errors.Is(discard.Err, reason)
 		}},
 		{"retry after", drover.RetryAfter(time.Hour, reason), drover.StateFailed, func(err error) bool {
-			return errors.As(err, &retry) && retry.Delay == time.Hour && errors.Is(retry.Err, reason)
+			retry, ok := errors.AsType[*drover.RetryAfterError](err)
+			return ok && retry.Delay == time.Hour && errors.Is(retry.Err, reason)
+		}},
+		// A reason left nil must not stop the job being settled.
+		{"discard without a reason", &drover.DiscardError{}, drover.StateCancelled, func(err error) bool {
+			_, ok := errors.AsType[*drover.DiscardError](err)
+			return ok
+		}},
+		{"retry after without a reason", drover.RetryAfter(time.Hour, nil), drover.StateFailed, func(err error) bool {
+			_, ok := errors.AsType[*drover.RetryAfterError](err)
+			return ok
 		}},
 	}
 	for _, tt := range tests {
