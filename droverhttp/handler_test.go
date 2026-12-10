@@ -58,6 +58,29 @@ func TestBodyTooLarge(t *testing.T) {
 	}
 }
 
+// Newer clients send fields an older server does not know, such as a fetch's worker; the
+// server must ignore them rather than refuse the request.
+func TestUnknownFieldsAreIgnored(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	id := m.Add("q", 1)
+	h := droverhttp.NewHandler(m, droverhttp.HandlerConfig{})
+	post := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post("/queues/q/fetch", `{"limit":1,"from_the_future":{"x":[1]}}`); rec.Code != http.StatusOK {
+		t.Fatalf("fetch with an unknown field: %d %s", rec.Code, rec.Body)
+	}
+	beat := `{"leases":[{"queue":"q","id":"` + id.String() + `","attempt":1,"from_the_future":"x"}],"from_the_future":1}`
+	if rec := post("/leases/extend", beat); rec.Code != http.StatusOK {
+		t.Fatalf("extend with unknown fields: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestAuthorize(t *testing.T) {
 	m := drovertest.NewMemory(drovertest.MemoryConfig{})
 	var seen []string
