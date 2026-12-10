@@ -8,6 +8,10 @@ A change that needs `Client.Migrate` run again says so under **Schema**.
 
 ## Unreleased
 
+## [0.1.0] - 2026-12-10
+
+The first release.
+
 ### Added
 
 - The job queue: `Client`, `Worker`, `Supervisor`, schedules, dead-letter queues, dedupe
@@ -21,3 +25,5 @@ A change that needs `Client.Migrate` run again says so under **Schema**.
 ### Schema
 
 - Version 1.
+
+[0.1.0]: https://github.com/shutthegoatup/drover/releases/tag/v0.1.0
