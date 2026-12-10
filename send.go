@@ -143,7 +143,7 @@ type Message struct {
 
 // Send sends a job to the queue. Data is encoded as JSON, unless it is a json.RawMessage.
 func (c *Client) Send(ctx context.Context, queue string, data any, opts ...SendOption) (Sent, error) {
-	m, err := c.message(Message{Queue: queue, Data: data, Options: opts})
+	m, err := message(Message{Queue: queue, Data: data, Options: opts})
 	if err != nil {
 		return Sent{}, err
 	}
@@ -166,10 +166,19 @@ func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) 
 	if len(msgs) == 0 {
 		return nil, nil
 	}
+	batch, err := prepareMany(msgs)
+	if err != nil {
+		return nil, err
+	}
+	sent, err := c.insert(ctx, batch, c.traceOf(ctx))
+	return sent, refused(err)
+}
+
+func prepareMany(msgs []Message) ([]prepared, error) {
 	batch := make([]prepared, len(msgs))
 	byID := make(map[uuid.UUID]*prepared, len(msgs))
 	for i, msg := range msgs {
-		m, err := c.message(msg)
+		m, err := message(msg)
 		if err != nil {
 			return nil, err
 		}
@@ -185,8 +194,7 @@ func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) 
 	if err := checkBatchDeps(batch, byID); err != nil {
 		return nil, err
 	}
-	sent, err := c.insert(ctx, batch, c.traceOf(ctx))
-	return sent, refused(err)
+	return batch, nil
 }
 
 // checkBatchDeps refuses dependencies within a batch that could never be met: on a job
@@ -238,7 +246,7 @@ type prepared struct {
 	opts  sendOptions
 }
 
-func (c *Client) message(msg Message) (prepared, error) {
+func message(msg Message) (prepared, error) {
 	if msg.Queue == "" {
 		return prepared{}, invalidf("drover: empty queue name")
 	}

@@ -25,12 +25,15 @@ func TestProtocolOnMemory(t *testing.T) {
 	const queue = "renders/a b?"
 	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{queue}})
 	droverhttptest.TestProtocol(t, droverhttptest.Protocol{
-		Handler:      droverhttp.NewHandler(m, droverhttp.HandlerConfig{}),
+		Handler:      droverhttp.NewHandler(m, droverhttp.HandlerConfig{Send: true}),
 		Queue:        queue,
 		MissingQueue: "missing",
 		Add:          func(_ *testing.T, queue string, data any) uuid.UUID { return m.Add(queue, data) },
+		Sends:        true,
 	})
 }
+
+var _ droverhttp.Sender = (*drovertest.Memory)(nil)
 
 func TestSpecIsValid(t *testing.T) {
 	doc, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec())

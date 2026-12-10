@@ -112,6 +112,21 @@ The protocol is specified in [`droverhttp/openapi.json`](droverhttp/openapi.json
 also documents the lease lifecycle for clients in other languages. A server that implements
 it some other way can prove it conforms with `droverhttptest.TestProtocol`.
 
+## Testing without a database
+
+`drovertest.Memory` is an in-memory transport and sender. Run a worker on it to test
+handlers, or pass it where your code sends jobs to see what it sent:
+
+```go
+m := drovertest.NewMemory(drovertest.MemoryConfig{})
+sent, _ := m.Send(ctx, "emails", email, drover.UniqueWhileQueued(email.To))
+job := m.Job(sent.ID) // queue, payload, priority, key, dependencies, state
+```
+
+It applies `Send` and `SendMany`'s options and refusals, dedupe keys and debounce, and
+releases or cancels the jobs that wait for one when it settles. It does not retry or
+schedule: a job sent to run later stays scheduled.
+
 ## Observability
 
 - Logs go to the `slog.Logger` in each config.
