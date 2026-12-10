@@ -367,9 +367,10 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 ),
 prior AS (
-    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
     FROM /* TEMPLATE: schema */job AS p
-    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
     WHERE p.id = @id AND p.queue = @queue AND p.attempt = @attempt AND p.state = 'running'
     FOR UPDATE OF p
 ),
@@ -494,9 +495,10 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 ),
 prior AS (
-    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
     FROM /* TEMPLATE: schema */job AS p
-    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
     WHERE p.id = @id AND p.queue = @queue AND p.attempt = @attempt AND p.state = 'running'
     FOR UPDATE OF p
 ),
@@ -522,9 +524,10 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 ),
 prior AS (
-    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
     FROM /* TEMPLATE: schema */job AS p
-    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
     WHERE p.id = @id AND p.queue = @queue AND p.attempt = @attempt AND p.state = 'running'
     FOR UPDATE OF p
 ),
@@ -648,9 +651,10 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 ),
 prior AS (
-    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
     FROM /* TEMPLATE: schema */job AS p
-    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
     WHERE p.id = @id AND p.state IN ('pending', 'scheduled', 'available', 'running')
     FOR UPDATE OF p
 ),
@@ -677,9 +681,10 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 ),
 prior AS (
-    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
     FROM /* TEMPLATE: schema */job AS p
-    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
     WHERE p.id = @id AND p.state IN ('pending', 'scheduled', 'available', 'running')
     FOR UPDATE OF p
 ),

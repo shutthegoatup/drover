@@ -98,6 +98,15 @@ func TestHistoryRecordsEachAttempt(t *testing.T) {
 	ended("plain", "cancelled without history", func(j *RawJob) error { _, err := c.CancelJob(ctx, j.ID); return err })
 	ended("plain", "failed without history", func(j *RawJob) error { return c.Fail(ctx, j.Lease(), Failure{}) })
 
+	send(t, c, "plain", 3)
+	orphan := fetchOne(t, c, "plain")
+	if _, err := pool(t).Exec(ctx, "DELETE FROM "+c.Schema()+".queue WHERE name = 'plain'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Complete(ctx, orphan.Lease(), nil); err != nil {
+		t.Errorf("completing a job whose queue is gone: %v", err)
+	}
+
 	if err := c.DeleteQueue(ctx, "q"); err != nil {
 		t.Fatal(err)
 	}
