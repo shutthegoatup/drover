@@ -216,8 +216,9 @@ func (c *Client) CompleteJob(ctx context.Context, id uuid.UUID, output json.RawM
 }
 
 // RetryJob makes a failed or cancelled job ready again, with at least one more attempt, and
-// returns it. It returns ErrDuplicate if a newer job holds the job's key. A job cancelled
-// because a job it depended on did not complete runs without waiting again.
+// returns it. It returns ErrDuplicate if a newer job holds the job's key. A job that was
+// cancelled while it waited, whether by CancelJob or because a job it depended on did not
+// complete, runs without waiting again.
 func (c *Client) RetryJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
 	r, err := c.queries.RetryJob(ctx, c.conn(), dbsqlc.RetryJobParams{ID: id, Now: c.clock()})
 	switch {

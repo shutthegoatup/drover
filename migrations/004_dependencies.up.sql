@@ -13,5 +13,8 @@ CREATE TABLE /* TEMPLATE: schema */job_dependency (
     PRIMARY KEY (depends_on_id, job_id)
 );
 
-CREATE INDEX job_pending ON /* TEMPLATE: schema */job (queue, id)
+-- Building it reads the whole job table, and writes to the table wait meanwhile. To avoid
+-- that on a large table, run the same statement with CREATE INDEX CONCURRENTLY first; this
+-- step then keeps that index.
+CREATE INDEX IF NOT EXISTS job_pending ON /* TEMPLATE: schema */job (queue, id)
 WHERE state = 'pending';

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 	"uuid"
 
@@ -47,6 +48,12 @@ type SupervisorConfig struct {
 type Supervisor struct {
 	c   *Client
 	cfg SupervisorConfig
+
+	// sweep is where the release pass reads the dependency table next.
+	sweep struct {
+		sync.Mutex
+		after uuid.UUID
+	}
 }
 
 // NewSupervisor returns a Supervisor for c's schema.
@@ -190,21 +197,42 @@ var (
 	timeLimitJSON    = ErrorJSON(errors.New("time limit exceeded"))
 )
 
-// expire fails the attempts whose lease ran out. The rows stay locked from selection to
-// failure, so other supervisors skip them.
-// release releases the dependents of jobs that finished without releasing them.
+// release reads the next slice of the dependency table and releases the jobs waiting on
+// those of it that finished without releasing them. A pass reads one slice, so its cost
+// does not grow with the number of jobs waiting; a full sweep takes as many passes as the
+// table has slices of BatchSize.
 func (s *Supervisor) release(ctx context.Context) (int, error) {
-	return s.drain(ctx, func() (int, error) {
-		ids, err := s.c.queries.StrandedDependencies(ctx, s.c.conn(), int32(s.cfg.BatchSize))
-		if err != nil || len(ids) == 0 {
-			return 0, err
+	s.sweep.Lock()
+	defer s.sweep.Unlock()
+	slice, err := s.c.queries.DependencySlice(ctx, s.c.conn(), dbsqlc.DependencySliceParams{
+		After: s.sweep.after, Max: int32(s.cfg.BatchSize),
+	})
+	if err != nil {
+		return 0, err
+	}
+	var finished []uuid.UUID
+	edges := 0
+	for _, w := range slice {
+		edges += int(w.Edges)
+		if w.Finished {
+			finished = append(finished, w.DependsOnID)
 		}
-		return len(ids), s.c.inTx(ctx, func(tx templated) error {
-			return s.c.releaseDependents(ctx, tx, ids)
-		})
+	}
+	if edges < s.cfg.BatchSize {
+		s.sweep.after = uuid.UUID{}
+	} else {
+		s.sweep.after = slice[len(slice)-1].DependsOnID
+	}
+	if len(finished) == 0 {
+		return 0, nil
+	}
+	return len(finished), s.c.inTx(ctx, func(tx templated) error {
+		return s.c.releaseDependents(ctx, tx, finished)
 	})
 }
 
+// expire fails the attempts whose lease ran out. The rows stay locked from selection to
+// failure, so other supervisors skip them.
 func (s *Supervisor) expire(ctx context.Context) (int, error) {
 	return s.drain(ctx, func() (int, error) {
 		failed := 0

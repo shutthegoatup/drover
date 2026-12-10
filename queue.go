@@ -195,6 +195,13 @@ func (c *Client) DeleteQueue(ctx context.Context, name string) error {
 		if n == 0 {
 			return fmt.Errorf("%w: %q", ErrQueueNotFound, name)
 		}
+		finished, err := c.queries.FinishedDependenciesOfQueue(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if err := c.releaseDependents(ctx, tx, finished); err != nil {
+			return err
+		}
 		unfinished, err := c.queries.DeleteQueueJobs(ctx, tx, name)
 		if err != nil {
 			return err

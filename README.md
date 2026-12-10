@@ -140,7 +140,11 @@ migration itself.
 - A job waiting for others is released as soon as the last of them settles. A settle inside
   a REPEATABLE READ or SERIALIZABLE transaction cannot see a job sent to wait for it after
   the transaction began, and neither can a release older than dependencies, running beside
-  a newer one during a deploy: such a job is released by the supervisor's next pass instead.
+  a newer one during a deploy. The supervisor releases such jobs instead: each pass reads the
+  next `BatchSize` rows of the dependency table, so with many jobs waiting it takes several
+  passes to reach one. A release older than dependencies also deletes finished jobs past their
+  retention without regard to what waits for them, so a job waiting for one it settled and
+  then deleted is cancelled as if that job had not completed.
 
 ## Development
 

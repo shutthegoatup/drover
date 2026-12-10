@@ -396,6 +396,8 @@ doomed AS (
         WHERE d.queue = q.name
             AND d.state IN ('completed', 'failed', 'cancelled')
             AND d.finished_at <= c.now - q.retention
+            -- Kept until the jobs waiting for it are released, which needs its outcome.
+            AND NOT EXISTS (SELECT FROM /* TEMPLATE: schema */job_dependency AS e WHERE e.depends_on_id = d.id)
         LIMIT $2
         FOR UPDATE OF d SKIP LOCKED
     ) AS f
@@ -417,6 +419,66 @@ func (q *Queries) DeleteFinished(ctx context.Context, db DBTX, arg DeleteFinishe
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const dependencySlice = `-- name: DependencySlice :many
+SELECT
+    w.depends_on_id::uuid AS depends_on_id,
+    w.edges::integer AS edges,
+    (p.state IS NULL OR p.state IN ('completed', 'failed', 'cancelled'))::boolean AS finished
+FROM (
+    SELECT e.depends_on_id, count(*) AS edges
+    FROM (
+        SELECT d.depends_on_id
+        FROM /* TEMPLATE: schema */job_dependency AS d
+        WHERE d.depends_on_id > $1::uuid
+        ORDER BY d.depends_on_id
+        LIMIT $2
+    ) AS e
+    GROUP BY e.depends_on_id
+) AS w
+LEFT JOIN LATERAL (
+    SELECT j.state FROM /* TEMPLATE: schema */job AS j WHERE j.id = w.depends_on_id LIMIT 1
+) AS p ON true
+ORDER BY w.depends_on_id
+`
+
+type DependencySliceParams struct {
+	After uuid.UUID
+	Max   int32
+}
+
+type DependencySliceRow struct {
+	DependsOnID uuid.UUID
+	Edges       int32
+	Finished    bool
+}
+
+// A slice of the jobs waited for, in key order after @after, and whether each has finished
+// or no longer exists. The supervisor walks the dependency table with it, a slice a pass, to
+// release jobs a settle left waiting: one by a drover that does not know dependencies,
+// during a rolling deploy, or one in a REPEATABLE READ transaction, which cannot see a
+// dependent sent after it began. The slice is limited by edges, so a job many wait for
+// cannot make it long, and each job in it is looked up by its key in a LATERAL ... LIMIT 1
+// that the planner cannot turn into a join reading the whole job table.
+func (q *Queries) DependencySlice(ctx context.Context, db DBTX, arg DependencySliceParams) ([]DependencySliceRow, error) {
+	rows, err := db.Query(ctx, dependencySlice, arg.After, arg.Max)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DependencySliceRow
+	for rows.Next() {
+		var i DependencySliceRow
+		if err := rows.Scan(&i.DependsOnID, &i.Edges, &i.Finished); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const depth = `-- name: Depth :one
@@ -728,6 +790,35 @@ func (q *Queries) FailJobs(ctx context.Context, db DBTX, arg FailJobsParams) ([]
 	return items, nil
 }
 
+const finishedDependenciesOfQueue = `-- name: FinishedDependenciesOfQueue :many
+SELECT DISTINCT d.depends_on_id::uuid
+FROM /* TEMPLATE: schema */job_dependency AS d
+JOIN /* TEMPLATE: schema */job AS p ON p.id = d.depends_on_id
+WHERE p.queue = $1 AND p.state IN ('completed', 'failed', 'cancelled')
+`
+
+// Jobs of a queue that have finished while others still wait for them, to release before
+// the queue's jobs are deleted and their outcome with them.
+func (q *Queries) FinishedDependenciesOfQueue(ctx context.Context, db DBTX, queue string) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, finishedDependenciesOfQueue, queue)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var d_depends_on_id uuid.UUID
+		if err := rows.Scan(&d_depends_on_id); err != nil {
+			return nil, err
+		}
+		items = append(items, d_depends_on_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const gateQueue = `-- name: GateQueue :one
 WITH locked AS (
     SELECT l.name
@@ -913,6 +1004,7 @@ SELECT
     i.id::uuid AS id,
     (q.name IS NOT NULL)::boolean AS queue_exists,
     (ins.id IS NOT NULL)::boolean AS inserted,
+    coalesce(ins.state = 'cancelled', false)::boolean AS cancelled,
     coalesce(t.missing, '00000000-0000-0000-0000-000000000000')::uuid AS missing_dependency
 FROM input AS i
 LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
@@ -944,6 +1036,7 @@ type InsertDependentJobsRow struct {
 	ID                uuid.UUID
 	QueueExists       bool
 	Inserted          bool
+	Cancelled         bool
 	MissingDependency uuid.UUID
 }
 
@@ -983,6 +1076,7 @@ func (q *Queries) InsertDependentJobs(ctx context.Context, db DBTX, arg InsertDe
 			&i.ID,
 			&i.QueueExists,
 			&i.Inserted,
+			&i.Cancelled,
 			&i.MissingDependency,
 		); err != nil {
 			return nil, err
@@ -1759,39 +1853,4 @@ func (q *Queries) RetryJob(ctx context.Context, db DBTX, arg RetryJobParams) (Jo
 		&i.Waiting,
 	)
 	return i, err
-}
-
-const strandedDependencies = `-- name: StrandedDependencies :many
-SELECT w.depends_on_id::uuid
-FROM (SELECT DISTINCT d.depends_on_id FROM /* TEMPLATE: schema */job_dependency AS d) AS w
-WHERE NOT EXISTS (
-    SELECT FROM /* TEMPLATE: schema */job AS p
-    WHERE p.id = w.depends_on_id AND p.state IN ('pending', 'scheduled', 'available', 'running')
-)
-LIMIT $1
-`
-
-// Jobs that have finished, or no longer exist, while a job still waits for them. A settle
-// releases its job's dependents as it commits, so these are left only by a drover that does
-// not know dependencies, during a rolling deploy, or by a settle in a REPEATABLE READ
-// transaction, which cannot see a dependent sent after it began. Each job waited for is
-// looked up by its key, so the cost is that of the waiting jobs, not of the table.
-func (q *Queries) StrandedDependencies(ctx context.Context, db DBTX, max int32) ([]uuid.UUID, error) {
-	rows, err := db.Query(ctx, strandedDependencies, max)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []uuid.UUID
-	for rows.Next() {
-		var w_depends_on_id uuid.UUID
-		if err := rows.Scan(&w_depends_on_id); err != nil {
-			return nil, err
-		}
-		items = append(items, w_depends_on_id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }

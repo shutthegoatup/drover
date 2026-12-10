@@ -13,8 +13,9 @@ import (
 )
 
 // seqScanAllowed names the statements that may read the whole job table: deleting a queue
-// reads all its jobs, which no index narrows across every state.
-var seqScanAllowed = map[string]bool{"DeleteQueueJobs": true}
+// reads all its jobs, which no index narrows across every state, and first those of them
+// others still wait for.
+var seqScanAllowed = map[string]bool{"DeleteQueueJobs": true, "FinishedDependenciesOfQueue": true}
 
 // TestPlans loads a million jobs and checks that no statement plans a sequential scan of
 // the job table. It is slow, so it runs only with DROVER_TEST_PLANS set.
@@ -59,8 +60,12 @@ func TestPlans(t *testing.T) {
 			WHEN n %% 100 < 98 THEN 'cancelled'
 			ELSE 'pending'
 		END)::%[1]s.job_state AS st) AS s;
+		-- Every waiting job waits for one that has not finished, as most do, so that nothing
+		-- cuts short a statement that has to look at each of them.
 		INSERT INTO %[1]s.job_dependency (depends_on_id, job_id, required)
-		SELECT gen_random_uuid(), id, true FROM %[1]s.job WHERE state = 'pending';
+		SELECT p.id, w.id, true
+		FROM (SELECT id, row_number() OVER () AS n FROM %[1]s.job WHERE state = 'pending') AS w
+		JOIN (SELECT id, row_number() OVER () AS n FROM %[1]s.job WHERE state = 'available') AS p USING (n);
 		ANALYZE %[1]s.job;
 		ANALYZE %[1]s.job_dependency;
 		ANALYZE %[1]s.queue;`, s)

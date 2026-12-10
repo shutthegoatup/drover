@@ -35,13 +35,18 @@ type dependency struct {
 }
 
 // DependsOn makes the job wait, in StatePending, until each of the jobs with the ids has
-// completed; its run time then applies as usual. If one of them fails for good or is
-// cancelled instead, the job is cancelled, and so are the jobs that depend on it.
+// completed. Its run time still counts from the send: a job sent with After(time.Hour) runs
+// an hour after it was sent or once released, whichever is later. If one of them fails for
+// good or is cancelled instead, the job is cancelled, and so are the jobs that depend on it.
 // Retrying a failed job does not bring back the jobs it cancelled.
 //
 // Each id must be of a job that exists, or of one sent earlier or later in the same
 // SendMany; a job deleted by its queue's Retention no longer exists. Sending fails with
 // ErrJobNotFound otherwise. A job that depends on others cannot hold a dedupe key.
+//
+// Sending locks the jobs depended on against settling until the send commits, so in a
+// transaction of your own (Client.With) commit soon after: a worker settling one of them,
+// or extending its lease, waits for you.
 //
 // Depending on many jobs gives fan-in: send the parts, then a job that depends on them all.
 func DependsOn(ids ...uuid.UUID) SendOption {
@@ -324,9 +329,31 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 			arg.DepRequired = append(arg.DepRequired, d.required)
 		}
 	}
-	rows, err := c.insertRows(ctx, arg)
-	if err != nil {
-		return nil, err
+	var rows []dbsqlc.InsertDependentJobsRow
+	if !dependsWithin(batch) {
+		var err error
+		if rows, err = c.insertRows(ctx, c.conn(), arg); err != nil {
+			return nil, err
+		}
+	} else {
+		// A job the batch inserts cancelled, because a job it needs already failed, leaves
+		// those of the batch waiting for it to be released by a later statement.
+		err := c.inTx(ctx, func(tx templated) error {
+			var err error
+			if rows, err = c.insertRows(ctx, tx, arg); err != nil {
+				return err
+			}
+			var cancelled []uuid.UUID
+			for _, r := range rows {
+				if r.Cancelled {
+					cancelled = append(cancelled, r.ID)
+				}
+			}
+			return c.releaseDependents(ctx, tx, cancelled)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	byID := make(map[uuid.UUID]dbsqlc.InsertDependentJobsRow, len(rows))
 	for _, r := range rows {
@@ -352,11 +379,11 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 }
 
 // insertRows inserts the batch with InsertJobs, unless a job in it depends on others.
-func (c *Client) insertRows(ctx context.Context, arg dbsqlc.InsertDependentJobsParams) ([]dbsqlc.InsertDependentJobsRow, error) {
+func (c *Client) insertRows(ctx context.Context, db templated, arg dbsqlc.InsertDependentJobsParams) ([]dbsqlc.InsertDependentJobsRow, error) {
 	if len(arg.DepJob) > 0 {
-		return c.queries.InsertDependentJobs(ctx, c.conn(), arg)
+		return c.queries.InsertDependentJobs(ctx, db, arg)
 	}
-	rows, err := c.queries.InsertJobs(ctx, c.conn(), dbsqlc.InsertJobsParams{
+	rows, err := c.queries.InsertJobs(ctx, db, dbsqlc.InsertJobsParams{
 		Now: arg.Now, ID: arg.ID, Queue: arg.Queue, Priority: arg.Priority, Data: arg.Data,
 		RunAt: arg.RunAt, Absolute: arg.Absolute, Delay: arg.Delay, MaxAttempts: arg.MaxAttempts,
 		Key: arg.Key, UniqueScope: arg.UniqueScope, UniquePeriod: arg.UniquePeriod, Trace: arg.Trace,
@@ -366,6 +393,25 @@ func (c *Client) insertRows(ctx context.Context, arg dbsqlc.InsertDependentJobsP
 		out[i] = dbsqlc.InsertDependentJobsRow{ID: r.ID, QueueExists: r.QueueExists, Inserted: r.Inserted}
 	}
 	return out, err
+}
+
+// dependsWithin reports whether a job of the batch depends on another of it.
+func dependsWithin(batch []prepared) bool {
+	if len(batch) < 2 {
+		return false
+	}
+	ids := make(map[uuid.UUID]bool, len(batch))
+	for _, m := range batch {
+		ids[m.opts.id] = true
+	}
+	for _, m := range batch {
+		for _, d := range m.opts.deps {
+			if ids[d.id] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func queueOf(batch []prepared, id uuid.UUID) string {

@@ -182,6 +182,7 @@ SELECT
     i.id::uuid AS id,
     (q.name IS NOT NULL)::boolean AS queue_exists,
     (ins.id IS NOT NULL)::boolean AS inserted,
+    coalesce(ins.state = 'cancelled', false)::boolean AS cancelled,
     coalesce(t.missing, '00000000-0000-0000-0000-000000000000')::uuid AS missing_dependency
 FROM input AS i
 LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
@@ -495,19 +496,41 @@ FROM tally AS t, clock AS c
 WHERE j.id = t.job_id AND j.state = 'pending'
 RETURNING j.id, j.state;
 
--- Jobs that have finished, or no longer exist, while a job still waits for them. A settle
--- releases its job's dependents as it commits, so these are left only by a drover that does
--- not know dependencies, during a rolling deploy, or by a settle in a REPEATABLE READ
--- transaction, which cannot see a dependent sent after it began. Each job waited for is
--- looked up by its key, so the cost is that of the waiting jobs, not of the table.
--- name: StrandedDependencies :many
-SELECT w.depends_on_id::uuid
-FROM (SELECT DISTINCT d.depends_on_id FROM /* TEMPLATE: schema */job_dependency AS d) AS w
-WHERE NOT EXISTS (
-    SELECT FROM /* TEMPLATE: schema */job AS p
-    WHERE p.id = w.depends_on_id AND p.state IN ('pending', 'scheduled', 'available', 'running')
-)
-LIMIT @max;
+-- A slice of the jobs waited for, in key order after @after, and whether each has finished
+-- or no longer exists. The supervisor walks the dependency table with it, a slice a pass, to
+-- release jobs a settle left waiting: one by a drover that does not know dependencies,
+-- during a rolling deploy, or one in a REPEATABLE READ transaction, which cannot see a
+-- dependent sent after it began. The slice is limited by edges, so a job many wait for
+-- cannot make it long, and each job in it is looked up by its key in a LATERAL ... LIMIT 1
+-- that the planner cannot turn into a join reading the whole job table.
+-- name: DependencySlice :many
+SELECT
+    w.depends_on_id::uuid AS depends_on_id,
+    w.edges::integer AS edges,
+    (p.state IS NULL OR p.state IN ('completed', 'failed', 'cancelled'))::boolean AS finished
+FROM (
+    SELECT e.depends_on_id, count(*) AS edges
+    FROM (
+        SELECT d.depends_on_id
+        FROM /* TEMPLATE: schema */job_dependency AS d
+        WHERE d.depends_on_id > @after::uuid
+        ORDER BY d.depends_on_id
+        LIMIT @max
+    ) AS e
+    GROUP BY e.depends_on_id
+) AS w
+LEFT JOIN LATERAL (
+    SELECT j.state FROM /* TEMPLATE: schema */job AS j WHERE j.id = w.depends_on_id LIMIT 1
+) AS p ON true
+ORDER BY w.depends_on_id;
+
+-- Jobs of a queue that have finished while others still wait for them, to release before
+-- the queue's jobs are deleted and their outcome with them.
+-- name: FinishedDependenciesOfQueue :many
+SELECT DISTINCT d.depends_on_id::uuid
+FROM /* TEMPLATE: schema */job_dependency AS d
+JOIN /* TEMPLATE: schema */job AS p ON p.id = d.depends_on_id
+WHERE p.queue = @queue AND p.state IN ('completed', 'failed', 'cancelled');
 
 -- name: LeaseOutcome :one
 SELECT queue, attempt, outcome
@@ -701,6 +724,8 @@ doomed AS (
         WHERE d.queue = q.name
             AND d.state IN ('completed', 'failed', 'cancelled')
             AND d.finished_at <= c.now - q.retention
+            -- Kept until the jobs waiting for it are released, which needs its outcome.
+            AND NOT EXISTS (SELECT FROM /* TEMPLATE: schema */job_dependency AS e WHERE e.depends_on_id = d.id)
         LIMIT @max
         FOR UPDATE OF d SKIP LOCKED
     ) AS f

@@ -125,7 +125,7 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 // releases the jobs that waited only for it.
 //
 // In a REPEATABLE READ or SERIALIZABLE transaction, a settle cannot see a dependent sent
-// after the transaction's snapshot; the supervisor's next pass releases it instead.
+// after the transaction's snapshot; the supervisor's release pass releases it instead.
 func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessage) error {
 	if err := checkJSON("output", output); err != nil {
 		return err
