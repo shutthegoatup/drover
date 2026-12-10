@@ -65,9 +65,41 @@ type WorkerConfig struct {
 	// Supervisor configures the Supervisor a worker on *Client runs.
 	Supervisor SupervisorConfig
 
+	// Hooks observe the worker, for metrics.
+	Hooks WorkerHooks
+
 	// Logger receives the worker's logs. Default slog.Default().
 	Logger *slog.Logger
 }
+
+// WorkerHooks observe what a worker does around its handlers; Middleware observes the
+// handlers themselves. Any hook may be nil. They are called on the worker's own
+// goroutines, so a hook that blocks holds the worker up.
+type WorkerHooks struct {
+	// Fetched is called after each fetch, with the number of jobs it leased.
+	Fetched func(queue string, jobs int, took time.Duration, err error)
+
+	// Heartbeat is called after each renewal, with the number of leases it carried.
+	Heartbeat func(leases int, took time.Duration, err error)
+
+	// Settled is called once per attempt, after its handler returned and the job was
+	// settled. Ran is how long the handler ran; err is the settle's error, not the
+	// handler's.
+	Settled func(job *RawJob, outcome Outcome, ran time.Duration, err error)
+}
+
+// Outcome is how a worker ended an attempt.
+type Outcome string
+
+const (
+	OutcomeCompleted Outcome = "completed"
+	OutcomeFailed    Outcome = "failed"
+	OutcomeReleased  Outcome = "released"
+	OutcomeCancelled Outcome = "cancelled"
+	// OutcomeLeaseLost is an attempt the worker did not settle, because it no longer held
+	// the job.
+	OutcomeLeaseLost Outcome = "lease_lost"
+)
 
 // Worker fetches jobs from its queues and runs their handlers, renewing each job's lease
 // while its handler runs. Register handlers with Handle or Work, then call Run. A Worker on
@@ -270,6 +302,9 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 		fetchCtx, cancel := context.WithTimeout(base, w.cfg.FetchTimeout)
 		jobs, err := w.t.Fetch(fetchCtx, r.queue, free)
 		cancel()
+		if hook := w.cfg.Hooks.Fetched; hook != nil {
+			hook(r.queue, len(jobs), time.Since(sent), err)
+		}
 		if err != nil {
 			w.cfg.Logger.ErrorContext(base, "drover: fetch failed", "queue", r.queue, "error", err)
 		}
@@ -394,7 +429,9 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	w.mu.Unlock()
 	w.poke()
 
+	started := time.Now()
 	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a}), r, job)
+	ran := time.Since(started)
 
 	w.mu.Lock()
 	delete(w.running, a)
@@ -403,12 +440,14 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	w.mu.Unlock()
 
 	cause := context.Cause(ctx)
+	outcome, settleErr := OutcomeLeaseLost, error(nil)
 	if errors.Is(cause, ErrLeaseLost) {
 		w.cfg.Logger.WarnContext(base, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
-		return
+	} else if outcome, settleErr = w.settle(base, job.Lease(), err, cause, output); settleErr != nil {
+		w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
 	}
-	if err := w.settle(base, job.Lease(), err, cause, output); err != nil {
-		w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", err)
+	if hook := w.cfg.Hooks.Settled; hook != nil {
+		hook(job, outcome, ran, settleErr)
 	}
 }
 
@@ -425,7 +464,7 @@ func (w *Worker) call(ctx context.Context, r *registration, job *RawJob) (err er
 	return h(ctx, job)
 }
 
-func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, output json.RawMessage) error {
+func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, output json.RawMessage) (Outcome, error) {
 	var (
 		snooze  *snoozeError
 		discard *discardError
@@ -433,19 +472,19 @@ func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, outp
 	)
 	switch {
 	case err == nil:
-		return w.t.Complete(ctx, lease, output)
+		return OutcomeCompleted, w.t.Complete(ctx, lease, output)
 	case errors.Is(cause, ErrShutdown):
-		return w.t.Release(ctx, lease, 0)
+		return OutcomeReleased, w.t.Release(ctx, lease, 0)
 	case errors.As(err, &snooze):
-		return w.t.Release(ctx, lease, snooze.delay)
+		return OutcomeReleased, w.t.Release(ctx, lease, snooze.delay)
 	case errors.As(err, &discard):
-		return w.t.Cancel(ctx, lease, ErrorJSON(discard.err))
+		return OutcomeCancelled, w.t.Cancel(ctx, lease, ErrorJSON(discard.err))
 	case errors.As(err, &retry):
-		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(retry.err), RetryAfter: retry.delay})
+		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(retry.err), RetryAfter: retry.delay})
 	case errors.Is(cause, ErrTimeLimit):
-		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cause)})
+		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cause)})
 	default:
-		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(err)})
+		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(err)})
 	}
 }
 
@@ -505,6 +544,9 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			cancel()
 			if err == nil && len(ext) != len(beats) {
 				err = fmt.Errorf("drover: extend answered %d leases, sent %d", len(ext), len(beats))
+			}
+			if hook := w.cfg.Hooks.Heartbeat; hook != nil {
+				hook(len(beats), time.Since(now), err)
 			}
 			w.mu.Lock()
 			for i, a := range live {

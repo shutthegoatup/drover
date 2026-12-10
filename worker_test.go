@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -428,6 +429,79 @@ func TestWorkerMiddleware(t *testing.T) {
 		}
 		if got := strings.Join(order, ","); got != "outer,inner,handler" {
 			t.Fatalf("order = %s", got)
+		}
+	})
+}
+
+func TestWorkerHooks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: time.Minute})
+		done, snoozed, lost := m.Add("q", "done"), m.Add("q", "snooze"), m.Add("q", "lost")
+		var (
+			mu       sync.Mutex
+			fetched  int
+			beats    int
+			outcomes = map[uuid.UUID]drover.Outcome{}
+		)
+		cfg := quietConfig()
+		cfg.Hooks = drover.WorkerHooks{
+			Fetched: func(queue string, jobs int, _ time.Duration, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if queue != "q" || err != nil {
+					t.Errorf("Fetched(%q, err %v)", queue, err)
+				}
+				fetched += jobs
+			},
+			Heartbeat: func(leases int, _ time.Duration, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					t.Errorf("Heartbeat: %v", err)
+				}
+				beats += leases
+			},
+			Settled: func(j *drover.RawJob, o drover.Outcome, _ time.Duration, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					t.Errorf("Settled(%s): %v", j.ID, err)
+				}
+				outcomes[j.ID] = o
+			},
+		}
+		w := drover.NewWorker(m, cfg)
+		drover.Work(w, "q", func(ctx context.Context, j *drover.Job[string]) error {
+			switch j.Data {
+			case "snooze":
+				return drover.Snooze(time.Hour)
+			case "lost":
+				<-ctx.Done()
+			}
+			return nil
+		}, drover.Concurrency(3))
+		stop := runWorker(t, w)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		m.LoseLease(lost)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if fetched != 3 {
+			t.Errorf("Fetched counted %d jobs, want 3", fetched)
+		}
+		if beats != 2 {
+			t.Errorf("Heartbeat counted %d leases, want 2: one renewal, then the lost one", beats)
+		}
+		want := map[uuid.UUID]drover.Outcome{
+			done: drover.OutcomeCompleted, snoozed: drover.OutcomeReleased, lost: drover.OutcomeLeaseLost,
+		}
+		if !maps.Equal(outcomes, want) {
+			t.Errorf("outcomes = %v, want %v", outcomes, want)
 		}
 	})
 }

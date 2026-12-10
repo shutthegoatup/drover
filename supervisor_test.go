@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -38,6 +39,26 @@ func TestPromote(t *testing.T) {
 		if j.ID.String() != ids[i] {
 			t.Errorf("job %d is %s, want %s", i, j.ID, ids[i])
 		}
+	}
+}
+
+func TestOnPass(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	rows := map[Pass]int{}
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p Pass, n int, _ time.Duration, err error) {
+		if err != nil {
+			t.Errorf("%s pass: %v", p, err)
+		}
+		rows[p] += n
+	}})
+	send(t, c, "q", 1, After(time.Minute))
+	clock.Advance(time.Minute)
+	runOnce(t, s)
+	want := map[Pass]int{PassPromote: 1, PassExpire: 0, PassCron: 0, PassRetain: 0}
+	if !maps.Equal(rows, want) {
+		t.Fatalf("passes reported %v, want %v", rows, want)
 	}
 }
 

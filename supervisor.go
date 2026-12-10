@@ -32,6 +32,9 @@ type SupervisorConfig struct {
 	// the supervisor tries again, as when its time zone is missing from this host. Default 1h.
 	ScheduleRetry time.Duration
 
+	// OnPass, if set, is called after each pass with the rows it changed, for metrics.
+	OnPass func(pass Pass, rows int, took time.Duration, err error)
+
 	// Logger receives the supervisor's logs. Default: the client's.
 	Logger *slog.Logger
 }
@@ -119,7 +122,11 @@ func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
 	var ran []Pass
 	var errs []error
 	for _, p := range passes {
+		started := time.Now()
 		n, err := p.run(ctx)
+		if s.cfg.OnPass != nil {
+			s.cfg.OnPass(p.name, n, time.Since(started), err)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("drover: %s pass: %w", p.name, err))
 			continue
