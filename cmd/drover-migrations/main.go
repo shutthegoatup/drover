@@ -3,8 +3,8 @@
 //
 //	go run github.com/shutthegoatup/drover/cmd/drover-migrations@latest -format goose -out db/drover
 //
-// It needs no database. Run it again after upgrading drover: it rewrites every file, adding
-// those for new versions.
+// It needs no database. Run it again after upgrading drover: it replaces the drover files
+// in the directory, those of any format, with the current ones, and leaves other files be.
 package main
 
 import (
@@ -41,6 +41,17 @@ func write(dir, schema string, format drover.MigrationFormat) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // see above
 		return err
 	}
+	// Files an earlier run wrote, in this format or another, would otherwise linger beside
+	// the new ones.
+	old, err := filepath.Glob(filepath.Join(dir, "[0-9]*_drover_*.sql"))
+	if err != nil {
+		return err
+	}
+	for _, f := range old {
+		if err := os.Remove(f); err != nil {
+			return err
+		}
+	}
 	for _, f := range files {
 		if err := os.WriteFile(filepath.Join(dir, f.Name), f.Data, 0o644); err != nil { //nolint:gosec // see above
 			return err
@@ -50,9 +61,9 @@ func write(dir, schema string, format drover.MigrationFormat) error {
 }
 
 func formats() string {
-	names := make([]string, len(drover.MigrationFormats))
-	for i, f := range drover.MigrationFormats {
-		names[i] = string(f)
+	var names []string
+	for _, f := range drover.MigrationFormats() {
+		names = append(names, string(f))
 	}
 	return strings.Join(names, ", ")
 }

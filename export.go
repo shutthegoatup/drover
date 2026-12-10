@@ -10,7 +10,7 @@ type MigrationFormat string
 
 const (
 	// MigrationFormatGoose is pressly/goose: one NNNNN_drover_name.sql file per step, with
-	// -- +goose Up and Down sections.
+	// -- +goose Up and Down sections, each sent as one statement.
 	MigrationFormatGoose MigrationFormat = "goose"
 	// MigrationFormatGolangMigrate is golang-migrate: NNNNNN_drover_name.up.sql and
 	// .down.sql for each step. Atlas reads it too, with
@@ -22,7 +22,9 @@ const (
 )
 
 // MigrationFormats lists the formats MigrationFiles writes.
-var MigrationFormats = []MigrationFormat{MigrationFormatGoose, MigrationFormatGolangMigrate, MigrationFormatTern}
+func MigrationFormats() []MigrationFormat {
+	return []MigrationFormat{MigrationFormatGoose, MigrationFormatGolangMigrate, MigrationFormatTern}
+}
 
 // MigrationFile is one file of a migration tool's directory.
 type MigrationFile struct {
@@ -33,11 +35,18 @@ type MigrationFile struct {
 // MigrationFiles lays out drover's migrations for schema, "drover" if empty, as the files of
 // format, for a host that runs its DDL with its own migration tool.
 //
-// The files number drover's versions from 1, so give them a directory and a version table
-// of their own (goose's -table, golang-migrate's x-migrations-table, tern's version table)
-// rather than mixing them with the host's. Each file still records its version in drover's
-// own table, so Migrate finds the work done and an older drover knows what the schema
-// requires. Each step must run in a transaction of its own, as each of these tools does.
+// The files number drover's versions from 1, so give them a directory of their own and a
+// version table of their own in another schema (goose's -table, golang-migrate's
+// x-migrations-table, tern's version table) rather than mixing them with the host's.
+//
+// Each file records its version in drover's own table too, so an older drover knows what
+// the schema requires, and Migrate finds the work done. The reverse does not hold: a step
+// Migrate has applied cannot then be applied by the tool. So a host that runs the files
+// should not call Migrate; it can call CheckSchema at start instead.
+//
+// Each step must run in a transaction of its own, as each of these tools does unless told
+// otherwise: do not use goose's NO TRANSACTION, tern's disable-tx, or golang-migrate's
+// x-multi-statement, which commits statement by statement.
 func MigrationFiles(schema string, format MigrationFormat) ([]MigrationFile, error) {
 	if schema == "" {
 		schema = defaultSchema
@@ -56,7 +65,8 @@ func MigrationFiles(schema string, format MigrationFormat) ([]MigrationFile, err
 		case MigrationFormatGoose:
 			out = append(out, MigrationFile{
 				Name: fmt.Sprintf("%05d_drover_%s.sql", m.Version, m.Name),
-				Data: []byte("-- +goose Up\n" + up + "\n-- +goose Down\n" + down),
+				Data: []byte("-- +goose Up\n-- +goose StatementBegin\n" + up + "-- +goose StatementEnd\n\n" +
+					"-- +goose Down\n-- +goose StatementBegin\n" + down + "-- +goose StatementEnd\n"),
 			})
 		case MigrationFormatGolangMigrate:
 			out = append(out,
@@ -69,8 +79,16 @@ func MigrationFiles(schema string, format MigrationFormat) ([]MigrationFile, err
 				Data: []byte(up + "\n---- create above / drop below ----\n\n" + down),
 			})
 		default:
-			return nil, fmt.Errorf("drover: unknown migration format %q", format)
+			return nil, fmt.Errorf("drover: unknown migration format %q; the formats are %s", format, formatList())
 		}
 	}
 	return out, nil
+}
+
+func formatList() string {
+	var names []string
+	for _, f := range MigrationFormats() {
+		names = append(names, string(f))
+	}
+	return strings.Join(names, ", ")
 }

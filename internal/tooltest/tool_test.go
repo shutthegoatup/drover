@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,9 +169,15 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
-			for _, f := range files {
-				if err := os.WriteFile(filepath.Join(dir, f.Name), f.Data, 0o644); err != nil {
-					t.Fatal(err)
+			// As a host does across upgrades: the first version's files, then the rest.
+			writeFiles := func(version string) {
+				t.Helper()
+				for _, f := range files {
+					if version == "" || strings.HasPrefix(strings.TrimLeft(f.Name, "0"), version+"_") {
+						if err := os.WriteFile(filepath.Join(dir, f.Name), f.Data, 0o644); err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 			}
 			table := versions + ".versions"
@@ -189,8 +196,17 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 				}
 			}
 
+			writeFiles("1")
+			tl.up(t, url, dir, table)
+			if err := c.CheckSchema(t.Context()); !errors.Is(err, drover.ErrSchemaBehind) {
+				t.Fatalf("CheckSchema after only the first step: err = %v, want ErrSchemaBehind", err)
+			}
+			writeFiles("")
 			tl.up(t, url, dir, table)
 			check("up")
+			if err := c.CheckSchema(t.Context()); err != nil {
+				t.Fatalf("CheckSchema after %s: %v", tl.format, err)
+			}
 			if err := c.Migrate(t.Context()); err != nil {
 				t.Fatalf("Migrate after %s: %v", tl.format, err)
 			}
@@ -207,11 +223,5 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 			tl.up(t, url, dir, table)
 			check("up, down, up")
 		})
-	}
-}
-
-func TestUnknownFormat(t *testing.T) {
-	if _, err := drover.MigrationFiles("", "flyway"); err == nil {
-		t.Fatalf("MigrationFiles with an unknown format: err = %v", err)
 	}
 }

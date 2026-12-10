@@ -108,9 +108,17 @@ go run github.com/shutthegoatup/drover/cmd/drover-migrations@latest -format goos
 
 The formats are `goose`, `golang-migrate` (which Atlas imports too) and `tern`; CI applies
 each with the tool itself and checks it makes the schema `Migrate` makes. Point the tool at
-a version table of its own for drover's directory, since the files number drover's versions
-from 1. Run the command again after upgrading drover. `drover.MigrationFiles` does the same
-from Go, and `Client.Migrations` gives each step's up and down SQL for anything else.
+a version table of its own, in a schema other than drover's, since the files number drover's
+versions from 1. Run the command again after upgrading drover; it replaces the drover files
+it wrote before. `drover.MigrationFiles` does the same from Go, and `Client.Migrations`
+gives each step's up and down SQL for anything else.
+
+Choose one way per database. The files record each version in drover's own table as well,
+so `Migrate` would find the tool's work done, but a tool cannot apply a step `Migrate` has
+already applied: a host that runs the files should call `Client.CheckSchema` at start
+instead of `Migrate`, and it returns `ErrSchemaBehind` if the files for this drover have
+not run yet. Each file takes `Migrate`'s lock, so a stray `Migrate` waits for the tool
+rather than racing it.
 
 Migrations are written so the previous release keeps working against the new schema: during a
 rolling deploy, the old version's `Migrate` leaves the newer schema alone and carries on, and
