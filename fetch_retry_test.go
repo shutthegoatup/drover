@@ -14,6 +14,8 @@ type racer struct {
 	code, message string
 	races         int
 	sent          int
+	// onRace, if set, is called as each race is sent.
+	onRace func()
 }
 
 func (r *racer) sendBatch(ctx context.Context, db DB, b *pgx.Batch) pgx.BatchResults {
@@ -21,9 +23,12 @@ func (r *racer) sendBatch(ctx context.Context, db DB, b *pgx.Batch) pgx.BatchRes
 	if r.sent > r.races {
 		return db.SendBatch(ctx, b)
 	}
-	var raced pgx.Batch
-	raced.Queue("SELECT "+r.schema+".raise($1, $2)", r.code, r.message)
-	return db.SendBatch(ctx, &raced)
+	if r.onRace != nil {
+		r.onRace()
+	}
+	var failing pgx.Batch
+	failing.Queue("SELECT "+r.schema+".raise($1, $2)", r.code, r.message)
+	return db.SendBatch(ctx, &failing)
 }
 
 type racingDB struct {
@@ -118,5 +123,74 @@ func TestFetchInTransactionDoesNotRetry(t *testing.T) {
 	_, err = c.With(racingTx{tx, r}).Fetch(ctx, "q", 1)
 	if pgCode(err) != "40001" || r.sent != 1 {
 		t.Fatalf("err = %v after %d sends, want SQLSTATE 40001 after 1", err, r.sent)
+	}
+}
+
+// A connection on which the caller began a transaction by hand is not a pgx.Tx, so Fetch
+// sends the claim again; the resend's 25P02 must not hide the race.
+func TestFetchInHandBegunTransactionReportsTheRace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	r := newRacer(t, c, "40001", "raced", 1)
+	conn, err := pool(t).Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+	if _, err := c.With(racingDB{conn, r}).Fetch(ctx, "q", 1); pgCode(err) != "40001" {
+		t.Fatalf("err = %v, want SQLSTATE 40001", err)
+	}
+}
+
+func TestFetchStopsRetryingWhenCancelled(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	r := newRacer(t, c, "40001", "raced", 5)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.onRace = cancel
+	if _, err := c.With(racingDB{pool(t), r}).Fetch(ctx, "q", 1); err == nil || r.sent != 1 {
+		t.Fatalf("err = %v after %d sends, want an error after 1", err, r.sent)
+	}
+}
+
+// YugabyteDB reports some races only when the claim's transaction commits. A deferred
+// trigger raises the same error at commit here, for the claim's first attempts.
+func TestFetchRetriesARaceAtCommit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	sent := send(t, c, "q", 1)
+	schema := c.Schema()
+	for _, stmt := range []string{
+		"CREATE SEQUENCE " + schema + ".commits",
+		`CREATE FUNCTION ` + schema + `.race_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('` + schema + `.commits') <= 2 THEN
+				RAISE EXCEPTION USING ERRCODE = 'XX000',
+					MESSAGE = 'Commit of transaction that requires restart is not allowed';
+			END IF;
+			RETURN NULL;
+		END
+		$$`,
+		"CREATE CONSTRAINT TRIGGER race_at_commit AFTER UPDATE ON " + schema + ".job " +
+			"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".race_at_commit()",
+	} {
+		if _, err := pool(t).Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jobs, err := c.Fetch(ctx, "q", 1)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != sent.ID || jobs[0].Attempt != 1 {
+		t.Fatalf("fetched %+v, err %v; want the job at its first attempt", jobs, err)
 	}
 }

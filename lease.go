@@ -22,6 +22,9 @@ import (
 // Within a REPEATABLE READ or SERIALIZABLE transaction, a fetch from a queue with
 // MaxRunning counts running jobs from the transaction's snapshot and can exceed the limit;
 // fetch from such queues outside a transaction or in a READ COMMITTED one.
+//
+// A fetch that races another transaction and fails, as it can on YugabyteDB, is sent again
+// up to Config.FetchRetries times, unless it runs in the caller's transaction.
 func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error) {
 	if limit <= 0 || limit > math.MaxInt32 {
 		return nil, fmt.Errorf("drover: fetch limit %d out of range", limit)
@@ -29,13 +32,20 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	arg := dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)}
 	gate, rows, err := c.claim(ctx, arg)
 	// Outside the caller's transaction the batch is its own, so a failed one claimed
-	// nothing and can be sent again. Inside it, the failure aborted the caller's.
+	// nothing and can be sent again. Inside it, the failure aborted the caller's: a pgx.Tx
+	// is not retried, and a connection on which the caller began one answers the resend
+	// with 25P02, leaving the race as the error to report.
 	if _, inTx := c.db.(pgx.Tx); !inTx {
 		for range c.fetchRetries {
 			if !raced(err) || ctx.Err() != nil {
 				break
 			}
-			gate, rows, err = c.claim(ctx, arg)
+			var again error
+			gate, rows, again = c.claim(ctx, arg)
+			if pgCode(again) == inFailedTransaction {
+				break
+			}
+			err = again
 		}
 	}
 	if err != nil {

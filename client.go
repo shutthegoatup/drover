@@ -43,9 +43,10 @@ type Config struct {
 	// measure than one at the cap. Default 10,000.
 	DepthCap int
 
-	// FetchRetries is how many times Fetch sends its claim again after a serialization
-	// failure (SQLSTATE 40001), which YugabyteDB reports when a fetch races another write.
-	// A fetch within the caller's transaction is never retried. Default 10. Negative: none.
+	// FetchRetries is how many times Fetch sends its claim again after it failed for racing
+	// another transaction, as YugabyteDB reports with SQLSTATE 40001 or, at commit, as an
+	// internal error. A fetch within the caller's transaction is not retried. Default 10.
+	// Negative: none.
 	FetchRetries int
 
 	// Trace returns the trace context to store with each job sent under ctx, for a worker

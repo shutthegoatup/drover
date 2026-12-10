@@ -57,6 +57,7 @@ const (
 	foreignKeyViolation  = "23503"
 	serializationFailure = "40001"
 	internalError        = "XX000"
+	inFailedTransaction  = "25P02"
 )
 
 // raced reports a transaction that failed uncommitted because it raced another, so that
