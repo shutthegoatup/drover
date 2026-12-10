@@ -92,7 +92,7 @@ func scenario(t *testing.T, b backend, ids []uuid.UUID) []string {
 	}
 	fail := func(queue string) {
 		t.Helper()
-		jobs, err := b.Fetch(ctx, queue, 1)
+		jobs, err := b.Fetch(drover.WithWorkerID(ctx, "w-"+queue), queue, 1)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("fetched %d jobs from %q, %v", len(jobs), queue, err)
 		}
@@ -151,9 +151,9 @@ func scenario(t *testing.T, b backend, ids []uuid.UUID) []string {
 		var attempts []int
 		for _, e := range j.Errors {
 			attempts = append(attempts, e.Attempt)
-			out = append(out, fmt.Sprintf("job %s attempt %d failed with %s", id, e.Attempt, e.Error))
+			out = append(out, fmt.Sprintf("job %s attempt %d by %s failed with %s", id, e.Attempt, e.Worker, e.Error))
 		}
-		out = append(out, fmt.Sprintf("job %s %s %s error %s failed attempts %v", id, j.Queue, j.State, j.Error, attempts))
+		out = append(out, fmt.Sprintf("job %s %s %s by %q error %s failed attempts %v", id, j.Queue, j.State, j.AttemptedBy, j.Error, attempts))
 	}
 	return out
 }

@@ -139,7 +139,7 @@ func answerError(resp *http.Response, body []byte) error {
 // request was sent.
 func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
 	sent := time.Now()
-	resp, err := c.api.FetchJobsWithResponse(context.WithValue(ctx, notRepeatable{}, true), queue, wire.FetchRequest{Limit: limit})
+	resp, err := c.api.FetchJobsWithResponse(context.WithValue(ctx, notRepeatable{}, true), queue, wire.FetchRequest{Limit: limit, Worker: drover.WorkerID(ctx)})
 	if err != nil {
 		return nil, err
 	}

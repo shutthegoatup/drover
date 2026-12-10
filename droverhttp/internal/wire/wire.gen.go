@@ -99,6 +99,9 @@ type AttemptError struct {
 
 	// Error Any JSON value.
 	Error AnyJSON `json:"error,omitzero"`
+
+	// Worker The worker that held the attempt, if it named itself. Servers before 0.5.0 leave it out.
+	Worker string `json:"worker,omitempty,omitzero"`
 }
 
 // CancelRequest defines model for CancelRequest.
@@ -159,6 +162,9 @@ type FailRequest struct {
 // FetchRequest defines model for FetchRequest.
 type FetchRequest struct {
 	Limit int `json:"limit"`
+
+	// Worker Names the worker on each job it claims. Servers before 0.5.0 ignore it.
+	Worker string `json:"worker,omitempty,omitzero"`
 }
 
 // FetchResponse defines model for FetchResponse.

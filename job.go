@@ -61,6 +61,9 @@ type Job[T any] struct {
 	CreatedAt time.Time
 	// AttemptedAt is when the latest attempt began.
 	AttemptedAt time.Time
+	// AttemptedBy is the worker that claimed the latest attempt (WorkerConfig.ID), if it
+	// named itself.
+	AttemptedBy string
 	// DeadlineAt is when the latest attempt's time limit runs out; zero without one.
 	DeadlineAt time.Time
 	// LeaseExpiresAt is when the running attempt loses the job without a heartbeat.
@@ -93,9 +96,11 @@ type Origin struct {
 // AttemptError is the error of one failed attempt: one its handler failed, or whose lease
 // or time limit ran out.
 type AttemptError struct {
-	Attempt int             `json:"attempt"`
-	At      time.Time       `json:"at"`
-	Error   json.RawMessage `json:"error"`
+	Attempt int       `json:"attempt"`
+	At      time.Time `json:"at"`
+	// Worker is the worker that held the attempt, if it named itself.
+	Worker string          `json:"worker"`
+	Error  json.RawMessage `json:"error"`
 }
 
 // Lease identifies an attempt: the job, and which claim of it. Every settle names one, and
@@ -118,7 +123,7 @@ func Decode[T any](j *RawJob) (*Job[T], error) {
 	return &Job[T]{
 		ID: j.ID, Queue: j.Queue, State: j.State, Data: data, Priority: j.Priority,
 		RunAt: j.RunAt, Attempt: j.Attempt, Failures: j.Failures, MaxAttempts: j.MaxAttempts,
-		Key: j.Key, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, DeadlineAt: j.DeadlineAt,
+		Key: j.Key, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, AttemptedBy: j.AttemptedBy, DeadlineAt: j.DeadlineAt,
 		LeaseExpiresAt: j.LeaseExpiresAt, FinishedAt: j.FinishedAt, Progress: j.Progress,
 		Output: j.Output, Error: j.Error, Errors: j.Errors, Trace: j.Trace, Origin: j.Origin,
 	}, nil
@@ -139,6 +144,7 @@ func rawJob(r dbsqlc.Job) *RawJob {
 		DependsOn:      r.DependsOn,
 		CreatedAt:      r.CreatedAt,
 		AttemptedAt:    deref(r.AttemptedAt),
+		AttemptedBy:    deref(r.AttemptedBy),
 		DeadlineAt:     deref(r.DeadlineAt),
 		LeaseExpiresAt: deref(r.LeaseExpiresAt),
 		FinishedAt:     deref(r.FinishedAt),

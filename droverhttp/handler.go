@@ -346,6 +346,9 @@ func (s server) FetchJobs(ctx context.Context, req wire.FetchJobsRequestObject) 
 	if req.Body.Limit > s.h.cfg.MaxFetch {
 		return nil, &problem{http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("limit must be at most %d", s.h.cfg.MaxFetch)}
 	}
+	if req.Body.Worker != "" {
+		ctx = drover.WithWorkerID(ctx, req.Body.Worker)
+	}
 	jobs, err := s.h.b.Fetch(ctx, req.Queue, req.Body.Limit)
 	if err != nil {
 		return nil, err

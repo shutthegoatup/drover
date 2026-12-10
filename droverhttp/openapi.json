@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -421,6 +421,11 @@
           "limit": {
             "type": "integer",
             "minimum": 1
+          },
+          "worker": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Names the worker on each job it claims. Servers before 0.5.0 ignore it."
           }
         }
       },
@@ -888,6 +893,10 @@
           },
           "error": {
             "$ref": "#/components/schemas/AnyJSON"
+          },
+          "worker": {
+            "type": "string",
+            "description": "The worker that held the attempt, if it named itself. Servers before 0.5.0 leave it out."
           }
         }
       }

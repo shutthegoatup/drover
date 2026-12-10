@@ -98,7 +98,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		for n := range 2 {
-			jobs, err := hc.Fetch(ctx, "flaky", 1)
+			jobs, err := hc.Fetch(drover.WithWorkerID(ctx, "remote"), "flaky", 1)
 			if err != nil || len(jobs) != 1 {
 				t.Fatalf("attempt %d: fetched %d jobs, %v", n+1, len(jobs), err)
 			}
@@ -114,7 +114,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Fatalf("fetched %+v, %v; want the dead letter", dead, err)
 		}
 		errs := dead[0].Origin.Errors
-		if len(errs) != 2 || errs[1].Attempt != 2 || strings.ReplaceAll(string(errs[1].Error), " ", "") != `{"n":2}` || errs[1].At.IsZero() {
+		if len(errs) != 2 || errs[1].Attempt != 2 || strings.ReplaceAll(string(errs[1].Error), " ", "") != `{"n":2}` || errs[1].At.IsZero() || errs[1].Worker != "remote" {
 			t.Fatalf("origin errors = %+v, want both attempts'", errs)
 		}
 	})
