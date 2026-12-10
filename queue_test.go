@@ -138,11 +138,17 @@ func TestMigrate(t *testing.T) {
 	if err := c.MigrateTo(ctx, 1); !errors.Is(err, ErrSchemaVersion) {
 		t.Fatalf("MigrateTo from a version it does not know: err = %v, want ErrSchemaVersion", err)
 	}
-	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version, breaking) VALUES (999, true)"); err != nil {
+	// A step several releases on can require a drover newer than this one without being the
+	// latest: what counts is the greatest requirement of any step.
+	known := knownVersions(t)
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version, requires) VALUES (999, $1)", known+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (1000)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Migrate(ctx); !errors.Is(err, ErrSchemaVersion) {
-		t.Fatalf("Migrate on a newer schema with a breaking step: err = %v, want ErrSchemaVersion", err)
+		t.Fatalf("Migrate on a schema that requires a newer drover: err = %v, want ErrSchemaVersion", err)
 	}
 }
 

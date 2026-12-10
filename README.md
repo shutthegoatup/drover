@@ -102,10 +102,12 @@ down SQL from `Client.Migrations` and run each in its own transaction.
 
 Migrations are written so the previous release keeps working against the new schema: during a
 rolling deploy, the old version's `Migrate` leaves the newer schema alone and carries on, and
-CI runs the last release against every change to prove it. A migration that cannot keep that
-promise is marked breaking; the old version's `Migrate` then returns `ErrSchemaVersion`, and
-the release notes say to stop older versions first. v0.2.0 and earlier refuse any newer
-schema, so v0.3.0 is breaking in that way.
+CI runs the last release against every change to prove it. The schema records the oldest
+drover each migration still works with, so a version too old for it, however many releases
+behind, gets `ErrSchemaVersion` from `Migrate` instead of failing as it runs; the release
+notes say when a migration leaves older versions behind, and to stop them first. v0.2.0 and
+earlier refuse any newer schema, so the release that brings this guarantee is such a
+migration itself.
 
 ## What to expect
 

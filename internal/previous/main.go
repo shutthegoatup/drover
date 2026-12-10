@@ -3,6 +3,7 @@
 // module of its own so that it can require that release.
 //
 //	previous version
+//	previous known <schema>   print how many schema versions the release knows
 //	previous before <schema>  migrate, then send jobs the new drover will find
 //	previous after <schema>   migrate again, then work beside the new drover
 package main
@@ -33,7 +34,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: previous version | before <schema> | after <schema>")
+		fmt.Fprintln(os.Stderr, "usage: previous version | known|before|after <schema>")
 		os.Exit(2)
 	}
 	ctx := context.Background()
@@ -47,6 +48,10 @@ func main() {
 		fail(err)
 	}
 	switch os.Args[1] {
+	case "known":
+		var steps []drover.Migration
+		steps, err = c.Migrations()
+		fmt.Println(len(steps))
 	case "before":
 		err = before(ctx, c)
 	case "after":
@@ -119,9 +124,13 @@ func droverVersion() string {
 		return "unknown"
 	}
 	for _, d := range info.Deps {
-		if d.Path == "github.com/shutthegoatup/drover" {
-			return d.Version
+		if d.Path != "github.com/shutthegoatup/drover" {
+			continue
 		}
+		if d.Replace != nil {
+			return d.Version + " replaced by " + d.Replace.Path
+		}
+		return d.Version
 	}
 	return "unknown"
 }

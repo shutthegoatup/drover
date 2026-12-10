@@ -2,8 +2,8 @@
 # Prints the version to release for a commit on main, or nothing if a release already
 # contains it or it changes only what the published module leaves out.
 # The bump is the largest that any pull request merged since the last release asks for, by
-# its Conventional Commits title: feat is a minor version, a breaking change (type!:) a minor
-# one before v1, anything else a patch. From v1 a breaking change needs a new module path,
+# its Conventional Commits title: feat is a minor version, a breaking change (type!:, or a new
+# migration that older drovers refuse) a minor one before v1, anything else a patch. From v1 a breaking change needs a new module path,
 # so it is refused rather than tagged.
 set -euo pipefail
 
@@ -48,6 +48,16 @@ while IFS= read -r -d '' commit; do
     bump=minor
   fi
 done < <(git log --first-parent --format='%s%n%b%x00' "$range")
+
+# A migration that older drovers refuse breaks a deploy that runs them beside this one.
+if [ "$bump" != breaking ] && [ "$range" != "$target" ]; then
+  while IFS= read -r file; do
+    first=$(git show "$target:$file" | sed -n 1p)
+    if [[ $first == "-- drover:requires "* ]]; then
+      bump=breaking
+    fi
+  done < <(git diff --no-renames --name-only --diff-filter=A "$range" -- 'migrations/*.up.sql')
+fi
 
 IFS=. read -r major minor patch <<<"${last#v}"
 case $bump in

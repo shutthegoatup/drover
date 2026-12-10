@@ -177,7 +177,7 @@ type Job struct {
 type Migration struct {
 	Version   int32
 	AppliedAt time.Time
-	Breaking  bool
+	Requires  int32
 }
 
 type Queue struct {

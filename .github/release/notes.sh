@@ -53,11 +53,12 @@ schema=
 if [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
   schema='This release changes the schema. `Client.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
   while IFS= read -r file; do
-    if git show "$target:$file" | head -n 1 | grep -q '^-- drover:breaking'; then
-      breaking+="- Migration \`${file#migrations/}\` is breaking: stop every older drover before migrating, since they refuse the new schema."$'\n'
+    first=$(git show "$target:$file" | sed -n 1p)
+    if [[ $first =~ ^--\ drover:requires\ ([0-9]+) ]]; then
+      breaking+="- Migration \`${file#migrations/}\` needs drovers that know schema version ${BASH_REMATCH[1]}: older ones refuse the new schema, so stop them before migrating."$'\n'
       schema='This release changes the schema in a way older releases cannot run against: stop them before `Client.Migrate` applies it.'
     fi
-  done < <(git diff --name-only --diff-filter=A "$last" "$target" -- 'migrations/*.up.sql')
+  done < <(git diff --no-renames --name-only --diff-filter=A "$last" "$target" -- 'migrations/*.up.sql')
 fi
 
 if [ -n "$breaking" ]; then
