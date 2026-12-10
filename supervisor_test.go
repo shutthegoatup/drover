@@ -387,6 +387,33 @@ func TestHealth(t *testing.T) {
 	}
 }
 
+// A round cut short by shutdown still records the passes that finished before it.
+func TestHealthRecordsPassesFinishedBeforeShutdown(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+		if p.Pass == PassExpire {
+			cancel()
+		}
+	}})
+	if err := s.RunOnce(ctx); err == nil {
+		t.Fatal("a round cancelled before its cron pass did not report it")
+	}
+	h, err := c.Health(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Pass
+	for _, p := range h {
+		got = append(got, p.Pass)
+	}
+	if want := []Pass{PassExpire, PassPromote}; !slices.Equal(got, want) {
+		t.Fatalf("recorded %v, want %v", got, want)
+	}
+}
+
 func TestSupervisorRunStopsWithContext(t *testing.T) {
 	t.Parallel()
 	c, _ := newClient(t, Config{})

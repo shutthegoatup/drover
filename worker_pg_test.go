@@ -2,6 +2,7 @@ package drover
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -21,7 +22,19 @@ func TestWorkerOnPostgres(t *testing.T) {
 	}
 
 	handled := make(chan int, jobs)
-	w := NewWorker(c, WorkerConfig{Logger: c.logger, PollInterval: 10 * time.Millisecond})
+	// The jobs can drain before the supervisor's first, cold pass ends, so the worker
+	// stops only once a pass has finished.
+	passed := make(chan struct{})
+	var once sync.Once
+	w := NewWorker(c, WorkerConfig{
+		Logger:       c.logger,
+		PollInterval: 10 * time.Millisecond,
+		Supervisor: SupervisorConfig{OnPass: func(p PassInfo) {
+			if p.Err == nil {
+				once.Do(func() { close(passed) })
+			}
+		}},
+	})
 	Work(w, "q", func(ctx context.Context, j *Job[int]) error {
 		handled <- j.Data
 		return SetOutput(ctx, j.Data*2)
@@ -32,6 +45,7 @@ func TestWorkerOnPostgres(t *testing.T) {
 	for range jobs {
 		<-handled
 	}
+	<-passed
 	stop()
 	if err := <-done; err != nil {
 		t.Fatal(err)
