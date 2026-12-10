@@ -224,6 +224,21 @@ func TestEveryFailedAttemptKeepsItsError(t *testing.T) {
 	if len(d.Errors) != 0 {
 		t.Errorf("the dead letter has errors of its own: %+v", d.Errors)
 	}
+	typed, err := Decode[int](d)
+	if err != nil || len(typed.Origin.Errors) != 3 {
+		t.Fatalf("decoded dead letter = %+v, %v", typed, err)
+	}
+	if typed, err := Decode[int](j); err != nil || len(typed.Errors) != 3 {
+		t.Fatalf("decoded job's errors = %+v, %v; want three", typed.Errors, err)
+	}
+
+	bare := send(t, c, "q", 1)
+	if err := c.Fail(ctx, fetchOne(t, c, "q").Lease(), Failure{}); err != nil {
+		t.Fatal(err)
+	}
+	if errs := getJob(t, c, bare.ID).Errors; len(errs) != 1 || errs[0].Error != nil {
+		t.Errorf("a failure without an error = %+v, want one entry with no error", errs)
+	}
 }
 
 func TestExhaustedJobGoesToDeadLetterQueue(t *testing.T) {

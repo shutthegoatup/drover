@@ -120,7 +120,7 @@ func Decode[T any](j *RawJob) (*Job[T], error) {
 		RunAt: j.RunAt, Attempt: j.Attempt, Failures: j.Failures, MaxAttempts: j.MaxAttempts,
 		Key: j.Key, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, DeadlineAt: j.DeadlineAt,
 		LeaseExpiresAt: j.LeaseExpiresAt, FinishedAt: j.FinishedAt, Progress: j.Progress,
-		Output: j.Output, Error: j.Error, Trace: j.Trace, Origin: j.Origin,
+		Output: j.Output, Error: j.Error, Errors: j.Errors, Trace: j.Trace, Origin: j.Origin,
 	}, nil
 }
 
@@ -158,9 +158,15 @@ func rawJob(r dbsqlc.Job) *RawJob {
 }
 
 // attemptErrors decodes what only FailJobs writes, so it cannot fail but on a corrupt row.
+// A failure without an error is stored as null, which reads back as none, as Job.Error does.
 func attemptErrors(raw []byte) []AttemptError {
 	var errs []AttemptError
 	_ = json.Unmarshal(raw, &errs)
+	for i := range errs {
+		if string(errs[i].Error) == "null" {
+			errs[i].Error = nil
+		}
+	}
 	return errs
 }
 
