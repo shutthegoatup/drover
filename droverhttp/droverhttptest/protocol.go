@@ -1,4 +1,5 @@
-package drovertest
+// Package droverhttptest tests servers of the lease protocol that droverhttp specifies.
+package droverhttptest
 
 import (
 	"bytes"

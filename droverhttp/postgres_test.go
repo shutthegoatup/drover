@@ -12,7 +12,7 @@ import (
 
 	"github.com/shutthegoatup/drover"
 	"github.com/shutthegoatup/drover/droverhttp"
-	"github.com/shutthegoatup/drover/drovertest"
+	"github.com/shutthegoatup/drover/droverhttp/droverhttptest"
 )
 
 func TestProtocolOnPostgres(t *testing.T) {
@@ -44,7 +44,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 	if err := c.DeclareQueue(t.Context(), "q", drover.QueueConfig{}); err != nil {
 		t.Fatal(err)
 	}
-	drovertest.TestProtocol(t, drovertest.Protocol{
+	droverhttptest.TestProtocol(t, droverhttptest.Protocol{
 		Handler:      droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}),
 		Queue:        "q",
 		MissingQueue: "missing",

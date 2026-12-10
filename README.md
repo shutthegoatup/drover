@@ -80,7 +80,7 @@ A worker over HTTP runs no supervisor: the host serving the protocol runs one.
 
 The protocol is specified in [`droverhttp/openapi.json`](droverhttp/openapi.json), which
 also documents the lease lifecycle for clients in other languages. A server that implements
-it some other way can prove it conforms with `drovertest.TestProtocol`.
+it some other way can prove it conforms with `droverhttptest.TestProtocol`.
 
 ## Observability
 

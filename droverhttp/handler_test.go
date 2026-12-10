@@ -16,6 +16,7 @@ import (
 
 	"github.com/shutthegoatup/drover"
 	"github.com/shutthegoatup/drover/droverhttp"
+	"github.com/shutthegoatup/drover/droverhttp/droverhttptest"
 	"github.com/shutthegoatup/drover/drovertest"
 )
 
@@ -23,7 +24,7 @@ func TestProtocolOnMemory(t *testing.T) {
 	// A queue name that needs escaping in a path.
 	const queue = "renders/a b?"
 	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{queue}})
-	drovertest.TestProtocol(t, drovertest.Protocol{
+	droverhttptest.TestProtocol(t, droverhttptest.Protocol{
 		Handler:      droverhttp.NewHandler(m, droverhttp.HandlerConfig{}),
 		Queue:        queue,
 		MissingQueue: "missing",
