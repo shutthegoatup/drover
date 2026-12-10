@@ -2,6 +2,7 @@ package drover
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -44,7 +45,21 @@ var (
 	ErrSchemaVersion = errors.New("drover: the schema is newer than this version of drover")
 	// ErrSchemaBehind reports, from CheckSchema, a schema missing steps this drover needs.
 	ErrSchemaBehind = errors.New("drover: the schema is older than this version of drover")
+
+	// ErrInvalid reports a call that could never succeed as made, such as a job Send or
+	// SendMany refuses: the caller's mistake, not the database's.
+	ErrInvalid = errors.New("drover: invalid argument")
 )
+
+// invalidError keeps its cause's message and adds ErrInvalid to its chain.
+type invalidError struct{ err error }
+
+func (e invalidError) Error() string   { return e.err.Error() }
+func (e invalidError) Unwrap() []error { return []error{ErrInvalid, e.err} }
+
+func invalidf(format string, args ...any) error {
+	return invalidError{fmt.Errorf(format, args...)}
+}
 
 func pgCode(err error) string {
 	var pgErr *pgconn.PgError

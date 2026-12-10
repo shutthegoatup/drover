@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+	"uuid"
 
 	"github.com/shutthegoatup/drover"
 	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
@@ -82,14 +83,16 @@ const (
 	CodeNotFound      Code = Code(wire.NotFound)
 	CodeTooLarge      Code = Code(wire.TooLarge)
 	CodeForbidden     Code = Code(wire.Forbidden)
+	CodeUnsupported   Code = Code(wire.Unsupported)
 	CodeQueueNotFound Code = Code(wire.QueueNotFound)
+	CodeJobNotFound   Code = Code(wire.JobNotFound)
 	CodeLeaseLost     Code = Code(wire.LeaseLost)
 	CodeOverloaded    Code = Code(wire.Overloaded)
 	CodeInternal      Code = Code(wire.Internal)
 )
 
-// Error is a problem the server answered. errors.Is reports drover.ErrQueueNotFound and
-// drover.ErrLeaseLost for their codes.
+// Error is a problem the server answered. errors.Is reports drover.ErrInvalid,
+// drover.ErrQueueNotFound, drover.ErrJobNotFound and drover.ErrLeaseLost for their codes.
 type Error struct {
 	Status int
 	Code   Code
@@ -106,8 +109,12 @@ func (e *Error) Error() string {
 // Is matches the drover sentinel for the problem's code.
 func (e *Error) Is(target error) bool {
 	switch e.Code {
+	case CodeBadRequest:
+		return target == drover.ErrInvalid
 	case CodeQueueNotFound:
 		return target == drover.ErrQueueNotFound
+	case CodeJobNotFound:
+		return target == drover.ErrJobNotFound
 	case CodeLeaseLost:
 		return target == drover.ErrLeaseLost
 	}
@@ -240,8 +247,100 @@ func (c *Client) Depth(ctx context.Context, queue string) (drover.Depth, error) 
 	return drover.Depth{Available: resp.JSON200.Available, Running: resp.JSON200.Running}, nil
 }
 
+// Message is one job for Client.Send, with the options drover's SendOptions of the same
+// names set.
+type Message struct {
+	Queue string
+	// ID is the job's id. By default the client picks a new UUIDv7, before the first try,
+	// so that a retried send cannot add the job twice.
+	ID uuid.UUID
+	// Data is encoded as JSON, unless it is a json.RawMessage.
+	Data any
+	// RunAt makes the job ready at that time; Delay makes it ready that long after the server
+	// takes the send. Set one at most.
+	RunAt       time.Time
+	Delay       time.Duration
+	Priority    int
+	MaxAttempts int
+	// Unique, if its Key is set, makes the job a duplicate of another holding the key.
+	Unique Unique
+	// Debounce, if set, is the key of drover.Debounce. Only in a send of one message.
+	Debounce      string
+	DependsOn     []uuid.UUID
+	AfterFinished []uuid.UUID
+}
+
+// Unique makes a job a duplicate of another holding Key, in the Scope of drover.UniqueFor
+// (with Period), drover.UniqueWhileQueued or drover.UniqueWhileUnfinished.
+type Unique struct {
+	Key    string
+	Scope  Scope
+	Period time.Duration
+}
+
+// Scope says which other jobs holding a key make a job a duplicate.
+type Scope string
+
+const (
+	ScopePeriod     Scope = Scope(wire.Period)
+	ScopeQueued     Scope = Scope(wire.Queued)
+	ScopeUnfinished Scope = Scope(wire.Unfinished)
+)
+
+// Send sends the jobs as drover.Client.SendMany does: all of them, or none. A duplicate
+// of a job that already had the id sent reports that id, where drover reports none; but a
+// job found under its id by a retry of this call, made by an earlier try whose answer was
+// lost, is reported sent.
+func (c *Client) Send(ctx context.Context, msgs ...Message) ([]drover.Sent, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	req := wire.SendRequest{Jobs: make([]wire.SendJob, len(msgs))}
+	for i, m := range msgs {
+		data, ok := m.Data.(json.RawMessage)
+		if !ok {
+			var err error
+			if data, err = json.Marshal(m.Data); err != nil {
+				return nil, fmt.Errorf("droverhttp: encoding data for %q: %w", m.Queue, err)
+			}
+		}
+		id := m.ID
+		if id == (uuid.UUID{}) {
+			id = uuid.NewV7()
+		}
+		req.Jobs[i] = wire.SendJob{
+			Queue: m.Queue, ID: id, Data: data, RunAt: m.RunAt, DelayMS: millis(m.Delay),
+			Priority: m.Priority, MaxAttempts: m.MaxAttempts, Debounce: m.Debounce,
+			Unique:    wire.Unique{Key: m.Unique.Key, Scope: wire.UniqueScope(m.Unique.Scope), PeriodMS: millis(m.Unique.Period)},
+			DependsOn: m.DependsOn, AfterFinished: m.AfterFinished,
+		}
+	}
+	var tries int
+	resp, err := c.api.SendJobsWithResponse(context.WithValue(ctx, triesKey{}, &tries), req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.JSON200 == nil {
+		return nil, answerError(resp.HTTPResponse, resp.Body)
+	}
+	if len(resp.JSON200.Jobs) != len(msgs) {
+		return nil, fmt.Errorf("droverhttp: send answered %d jobs, sent %d", len(resp.JSON200.Jobs), len(msgs))
+	}
+	sent := make([]drover.Sent, len(msgs))
+	for i, r := range resp.JSON200.Jobs {
+		sent[i] = drover.Sent{ID: r.ID, Duplicate: r.Duplicate}
+		if tries > 1 && r.Duplicate && r.ID == req.Jobs[i].ID {
+			sent[i].Duplicate = false
+		}
+	}
+	return sent, nil
+}
+
 // notRepeatable marks the context of a request that must not be sent twice.
 type notRepeatable struct{}
+
+// triesKey keys a *int in a request's context that counts the times it was sent.
+type triesKey struct{}
 
 // retrier sends requests, retrying them after a network error, a 5xx or a 429.
 type retrier struct {
@@ -253,7 +352,11 @@ type retrier struct {
 func (r retrier) Do(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	once := ctx.Value(notRepeatable{}) != nil
+	tries, _ := ctx.Value(triesKey{}).(*int)
 	for try := 0; ; try++ {
+		if tries != nil {
+			*tries++
+		}
 		if try > 0 && req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {

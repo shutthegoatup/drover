@@ -266,21 +266,23 @@ func TestSendRejects(t *testing.T) {
 		data  any
 		opts  []SendOption
 	}{
-		{"unknown queue", "missing", 1, nil},
+		{"empty queue", "", 1, nil},
 		{"empty key", "q", 1, []SendOption{UniqueWhileQueued("")}},
 		{"no period", "q", 1, []SendOption{UniqueFor("k", 0)}},
 		{"invalid JSON", "q", json.RawMessage(`{`), nil},
 		{"negative attempts", "q", 1, []SendOption{MaxAttempts(-1)}},
+		{"unencodable data", "q", func() {}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := c.Send(t.Context(), tt.queue, tt.data, tt.opts...); err == nil {
-				t.Error("sent")
+			if _, err := c.Send(t.Context(), tt.queue, tt.data, tt.opts...); !errors.Is(err, ErrInvalid) {
+				t.Errorf("err = %v, want ErrInvalid", err)
 			}
 		})
 	}
-	if _, err := c.Send(t.Context(), "missing", 1); !errors.Is(err, ErrQueueNotFound) {
-		t.Errorf("unknown queue: err = %v, want ErrQueueNotFound", err)
+	_, err := c.Send(t.Context(), "missing", 1)
+	if !errors.Is(err, ErrQueueNotFound) || errors.Is(err, ErrInvalid) {
+		t.Errorf("unknown queue: err = %v, want ErrQueueNotFound alone", err)
 	}
 }
 

@@ -30,6 +30,9 @@ type Protocol struct {
 	MissingQueue string
 	// Add sends a ready job with the payload to the queue and returns its id.
 	Add func(t *testing.T, queue string, data any) uuid.UUID
+	// Sends reports that the server accepts sendJobs; one that does not must answer it 404
+	// with code unsupported.
+	Sends bool
 }
 
 // TestProtocol checks that p behaves as droverhttp.Spec describes, and that every response
@@ -130,6 +133,48 @@ func TestProtocol(t *testing.T, p Protocol) {
 			{"extendLeases", "/leases/extend", `{"leases":[{"queue":"q","id":"` + uuid.NewV7().String() + `","attempt":0}]}`},
 		} {
 			c.call(t, r.op, "POST", r.path, r.body).problem(t, 400, "bad_request")
+		}
+	})
+
+	sendOne := func(id uuid.UUID, fields string) string {
+		return fmt.Sprintf(`{"jobs":[{"queue":%q,"id":%q%s}]}`, p.Queue, id, fields)
+	}
+	if !p.Sends {
+		t.Run("send unsupported", func(t *testing.T) {
+			c.call(t, "sendJobs", "POST", "/jobs", sendOne(uuid.NewV7(), "")).problem(t, 404, "unsupported")
+		})
+		return
+	}
+
+	t.Run("send, and send again", func(t *testing.T) {
+		id := uuid.NewV7()
+		body := sendOne(id, `,"data":{"n":2},"priority":5`)
+		for i, dup := range []bool{false, true} {
+			resp := c.call(t, "sendJobs", "POST", "/jobs", body)
+			resp.status(t, 200)
+			sent := resp.array(t, "jobs")
+			if len(sent) != 1 || object(t, sent[0])["id"] != id.String() || object(t, sent[0])["duplicate"] != dup {
+				t.Fatalf("send %d answered %v, want job %s with duplicate %v", i+1, sent, id, dup)
+			}
+		}
+	})
+
+	t.Run("send that fails", func(t *testing.T) {
+		x, y := uuid.NewV7(), uuid.NewV7()
+		missing := fmt.Sprintf(`{"jobs":[{"queue":%q,"id":%q}]}`, p.MissingQueue, x)
+		c.call(t, "sendJobs", "POST", "/jobs", missing).problem(t, 404, "queue_not_found")
+		c.call(t, "sendJobs", "POST", "/jobs", sendOne(x, fmt.Sprintf(`,"depends_on":[%q]`, y))).problem(t, 404, "job_not_found")
+		cycle := fmt.Sprintf(`{"jobs":[{"queue":%[1]q,"id":%[2]q,"depends_on":[%[3]q]},{"queue":%[1]q,"id":%[3]q,"depends_on":[%[2]q]}]}`, p.Queue, x, y)
+		for _, body := range []string{
+			`{"jobs":[]}`,
+			fmt.Sprintf(`{"jobs":[{"queue":%q}]}`, p.Queue),
+			sendOne(x, `,"run_at":"2030-01-01T00:00:00Z","delay_ms":1000`),
+			sendOne(x, `,"unique":{"key":"k","scope":"queued"},"debounce":"k"`),
+			sendOne(x, `,"unique":{"key":"k","scope":"period"}`),
+			sendOne(x, `,"max_attempts":0`),
+			cycle,
+		} {
+			c.call(t, "sendJobs", "POST", "/jobs", body).problem(t, 400, "bad_request")
 		}
 	})
 }

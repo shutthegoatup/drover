@@ -26,6 +26,7 @@ func FuzzHandler(f *testing.F) {
 		{"POST", job + "/cancel", `{"attempt":1}`},
 		{"POST", "/queues/q/jobs/not-a-uuid/complete", `{"attempt":1}`},
 		{"GET", "/queues/q/depth", ""},
+		{"POST", "/jobs", `{"jobs":[{"queue":"q","id":"01890a5d-ac96-774b-bcce-b302099a8057","unique":{"key":"k","scope":"period"}}]}`},
 		{"GET", "/queues/a%2Fb/depth", ""},
 		{"DELETE", "/", "{"},
 	} {

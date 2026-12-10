@@ -279,13 +279,15 @@ func TestSendManyDependencies(t *testing.T) {
 			{Queue: "q", Data: 2, Options: []SendOption{DependsOn(x)}},
 		},
 		"keyed child": {{Queue: "q", Data: 1, Options: []SendOption{DependsOn(a), UniqueWhileQueued("k")}}},
+		"id twice":    {{Queue: "q", Data: 1, Options: []SendOption{ID(x)}}, {Queue: "q", Data: 2, Options: []SendOption{ID(x)}}},
+		"debounce":    {{Queue: "q", Data: 1, Options: []SendOption{Debounce("k")}}},
 	} {
-		if _, err := c.SendMany(ctx, msgs...); err == nil {
-			t.Errorf("%s: SendMany succeeded", name)
+		if _, err := c.SendMany(ctx, msgs...); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: err = %v, want ErrInvalid", name, err)
 		}
 	}
-	if _, err := c.Send(ctx, "q", 1, DependsOn(a), Debounce("k")); err == nil {
-		t.Error("Debounce with DependsOn succeeded")
+	if _, err := c.Send(ctx, "q", 1, DependsOn(a), Debounce("k")); !errors.Is(err, ErrInvalid) {
+		t.Errorf("Debounce with DependsOn: err = %v, want ErrInvalid", err)
 	}
 }
 
