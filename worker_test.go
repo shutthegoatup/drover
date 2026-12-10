@@ -115,6 +115,60 @@ func TestJobLoggerTagsEachLine(t *testing.T) {
 	}
 }
 
+// refusesLogs is a server whose jobs keep history but which refuses any heartbeat that
+// carries log, as a proxy with a small body limit might.
+type refusesLogs struct {
+	*drovertest.Memory
+	refused atomic.Int32
+}
+
+func (r *refusesLogs) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
+	jobs, err := r.Memory.Fetch(ctx, queue, limit)
+	for _, j := range jobs {
+		j.History = true
+	}
+	return jobs, err
+}
+
+func (r *refusesLogs) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drover.Extension, error) {
+	for _, hb := range beats {
+		if hb.Log != "" {
+			r.refused.Add(1)
+			return nil, errors.New("413 too large")
+		}
+	}
+	return r.Memory.Extend(ctx, beats...)
+}
+
+func TestRefusedLogCostsNoLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &refusesLogs{Memory: drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})}
+		logged, plain := m.Add("logged", 1), m.Add("plain", 2)
+		w := drover.NewWorker(m, quietConfig())
+		for _, q := range []string{"logged", "plain"} {
+			w.Handle(q, func(ctx context.Context, j *drover.RawJob) error {
+				drover.Logger(ctx).InfoContext(ctx, "working")
+				time.Sleep(2 * time.Minute)
+				return nil
+			})
+		}
+		stop := runWorker(t, w)
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if m.refused.Load() == 0 {
+			t.Fatal("no heartbeat carried the log")
+		}
+		for _, id := range []uuid.UUID{logged, plain} {
+			if j := m.Job(id); j.State != drover.StateCompleted {
+				t.Errorf("job %s is %s, want completed", id, j.State)
+			}
+		}
+	})
+}
+
 func TestWorkerHeartbeats(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})

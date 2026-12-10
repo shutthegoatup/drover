@@ -575,6 +575,9 @@ func (w *Worker) poke() {
 func (w *Worker) heartbeat(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	// After a heartbeat with log fails, the next goes without, so that a log the server
+	// will not take, too big for a proxy say, cannot cost the worker its leases.
+	logFailed := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -609,13 +612,15 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			expiry = earliest(expiry, a.expiresAt)
 		}
 		chunks := make([]*logChunk, len(live))
-		if due {
+		carried := false
+		if due && !logFailed {
 			budget := logPerBeat
 			for i, a := range live {
 				if c := a.log.chunk(budget); c != nil {
 					chunks[i] = c
 					beats[i].Log, beats[i].LogSeq = c.text, c.seq
 					budget -= len(c.text)
+					carried = true
 				}
 			}
 		}
@@ -630,6 +635,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			if err == nil && len(ext) != len(beats) {
 				err = fmt.Errorf("drover: extend answered %d leases, sent %d", len(ext), len(beats))
 			}
+			logFailed = err != nil && carried
 			if hook := w.cfg.Hooks.Heartbeat; hook != nil && (err == nil || ctx.Err() == nil) {
 				hook(HeartbeatInfo{Leases: len(beats), Took: time.Since(now), Err: err})
 			}

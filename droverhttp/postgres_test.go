@@ -127,7 +127,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}))
+		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger(), MaxBodyBytes: 64 << 10}))
 		defer srv.Close()
 		hc, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
 		if err != nil {
@@ -137,13 +137,15 @@ func TestProtocolOnPostgres(t *testing.T) {
 		if err != nil || len(jobs) != 1 || !jobs[0].History {
 			t.Fatalf("fetched %+v, %v; want a job that keeps history", jobs, err)
 		}
-		// The first chunk is resent, as after a lost reply.
-		for i, chunk := range []string{"one\n", "one\n", "two\n"} {
-			if _, err := hc.Extend(ctx, drover.Heartbeat{Lease: jobs[0].Lease(), Log: chunk, LogSeq: i / 2}); err != nil {
+		// The first chunk is resent, as after a lost reply. The last would not fit the body
+		// limit if each < were escaped as JSON for HTML.
+		tags := strings.Repeat("<", 40<<10)
+		for i, chunk := range []string{"one\n", "one\n", "t\x00o\n", tags} {
+			if _, err := hc.Extend(ctx, drover.Heartbeat{Lease: jobs[0].Lease(), Log: chunk, LogSeq: max(i-1, 0)}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if got, err := c.AttemptLog(ctx, sent.ID, 1); err != nil || got != "one\ntwo\n" {
+		if got, err := c.AttemptLog(ctx, sent.ID, 1); err != nil || got != "one\nt\uFFFDo\n"+tags {
 			t.Fatalf("log %q, %v; want each chunk once", got, err)
 		}
 	})

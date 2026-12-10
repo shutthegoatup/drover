@@ -45,6 +45,18 @@ func TestAttemptLogIsCapped(t *testing.T) {
 	}
 }
 
+// Cleaned as it is written, a chunk taken from the log is never cut afterwards.
+func TestAttemptLogIsCleanedAsWritten(t *testing.T) {
+	w := &Worker{cfg: WorkerConfig{MaxLog: 1 << 20}}
+	a := &attempt{}
+	if _, err := (logWriter{w, a}).Write([]byte("a\x00\xff")); err != nil {
+		t.Fatal(err)
+	}
+	if c := a.log.chunk(4); c == nil || c.text != "a�" {
+		t.Fatalf("chunk %+v, want whole cleaned runes", c)
+	}
+}
+
 func TestExtendKeepsEachLogChunkOnce(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

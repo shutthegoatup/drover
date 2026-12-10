@@ -9,8 +9,9 @@ import (
 )
 
 // logPerBeat bounds the log one heartbeat request carries, whatever the number of leases,
-// so that it stays well inside a server's body limit. The rest waits for the next.
-const logPerBeat = 1 << 20
+// so that it stays well inside a server's body limit even escaped as JSON. The rest waits
+// for the next.
+const logPerBeat = 256 << 10
 
 // flushTimeout bounds sending the rest of an attempt's log before it is settled.
 const flushTimeout = 5 * time.Second
@@ -40,7 +41,7 @@ func (l *attemptLog) chunk(budget int) *logChunk {
 		if n == 0 {
 			return nil
 		}
-		l.pending = &logChunk{l.next, cleanLog(string(l.unsent[:n]))}
+		l.pending = &logChunk{l.next, string(l.unsent[:n])}
 		l.next++
 		l.unsent = l.unsent[n:]
 	}
@@ -69,14 +70,15 @@ func (lw logWriter) Write(p []byte) (int, error) {
 	if l.cut {
 		return len(p), nil
 	}
-	if room := lw.w.cfg.MaxLog - l.size; len(p) > room {
-		l.unsent = append(l.unsent, p[:room]...)
+	s := storable(string(p))
+	if room := lw.w.cfg.MaxLog - l.size; len(s) > room {
+		l.unsent = append(l.unsent, cutRunes(s, room)...)
 		l.unsent = append(l.unsent, "[drover: log cut at WorkerConfig.MaxLog]\n"...)
 		l.size, l.cut = lw.w.cfg.MaxLog, true
 		return len(p), nil
 	}
-	l.unsent = append(l.unsent, p...)
-	l.size += len(p)
+	l.unsent = append(l.unsent, s...)
+	l.size += len(s)
 	return len(p), nil
 }
 

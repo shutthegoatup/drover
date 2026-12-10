@@ -111,17 +111,25 @@ type Heartbeat struct {
 // MaxLogChunk is the most of a Heartbeat's Log that is kept.
 const MaxLogChunk = 1 << 20
 
-// cleanLog makes s storable as Postgres text, which refuses NUL and invalid UTF-8.
+// cleanLog makes s storable as Postgres text, which refuses NUL and invalid UTF-8, and
+// cuts it at MaxLogChunk.
 func cleanLog(s string) string {
-	s = strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", "\uFFFD"), "\uFFFD")
-	if len(s) > MaxLogChunk {
-		cut := MaxLogChunk
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut]
+	return cutRunes(storable(s), MaxLogChunk)
+}
+
+func storable(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", "\uFFFD"), "\uFFFD")
+}
+
+// cutRunes returns at most n bytes of s, cut between runes.
+func cutRunes(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // Extension is the outcome of a heartbeat.
