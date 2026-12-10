@@ -122,6 +122,22 @@ func ExampleClient_Migrations() {
 	}
 }
 
+// Write drover's migrations for golang-migrate, into a directory of their own.
+func ExampleMigrationFiles() {
+	files, err := drover.MigrationFiles("drover", drover.MigrationFormatGolangMigrate)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, f := range files[:4] {
+		fmt.Println(f.Name)
+	}
+	// Output:
+	// 000001_drover_init.up.sql
+	// 000001_drover_init.down.sql
+	// 000002_drover_requires.up.sql
+	// 000002_drover_requires.down.sql
+}
+
 // A worker runs a handler for each job of its queues. Here it reaches its jobs through a
 // drovertest.Memory; in production, pass a *drover.Client or a *droverhttp.Client.
 func ExampleWorker() {

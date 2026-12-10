@@ -41,6 +41,8 @@ var (
 	// with: Migrate returns it when a step it does not know is breaking, MigrateTo whenever
 	// the schema is at a version it does not know.
 	ErrSchemaVersion = errors.New("drover: the schema is newer than this version of drover")
+	// ErrSchemaBehind reports, from CheckSchema, a schema missing steps this drover needs.
+	ErrSchemaBehind = errors.New("drover: the schema is older than this version of drover")
 )
 
 func pgCode(err error) string {
@@ -54,4 +56,6 @@ func pgCode(err error) string {
 const (
 	uniqueViolation     = "23505"
 	foreignKeyViolation = "23503"
+	undefinedTable      = "42P01"
+	invalidSchemaName   = "3F000"
 )

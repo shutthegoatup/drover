@@ -31,6 +31,10 @@ go test -race -shuffle=on ./...
   version, not a release, so a change that stops reading something must ship with a
   migration of its own, even an empty one, for N to tell the releases apart. CI runs only
   the last release, so it cannot catch an N set too low: check it by hand.
+- Hosts that run drover's migrations with their own tool apply each exported file once, so
+  `testdata/migrationfiles` pins them byte for byte. A new migration's files are added with
+  `DROVER_UPDATE_GOLDEN=1 go test -run TestMigrationFilesStayTheSame .`; a test failing
+  because an existing one changed means the change must not ship as it is.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
   `droverhttptest.TestProtocol` must cover it.
 - Title the pull request as a [Conventional Commits](https://www.conventionalcommits.org/)
