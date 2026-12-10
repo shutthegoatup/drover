@@ -2,7 +2,6 @@ package droverhttp_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 	"uuid"
+
+	"github.com/getkin/kin-openapi/openapi3"
 
 	"github.com/shutthegoatup/drover"
 	"github.com/shutthegoatup/drover/droverhttp"
@@ -30,16 +31,26 @@ func TestProtocolOnMemory(t *testing.T) {
 	})
 }
 
-func TestSpecIsValidJSON(t *testing.T) {
-	var spec struct {
-		OpenAPI string         `json:"openapi"`
-		Paths   map[string]any `json:"paths"`
-	}
-	if err := json.Unmarshal(droverhttp.Spec, &spec); err != nil {
+func TestSpecIsValid(t *testing.T) {
+	doc, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.OpenAPI != "3.1.0" || len(spec.Paths) != 7 {
-		t.Fatalf("spec: openapi %q with %d paths", spec.OpenAPI, len(spec.Paths))
+	if err := doc.Validate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBodyTooLarge(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	h := droverhttp.NewHandler(m, droverhttp.HandlerConfig{MaxBodyBytes: 64})
+	rec := httptest.NewRecorder()
+	body := `{"limit":1,"pad":"` + strings.Repeat("x", 100) + `"}`
+	req := httptest.NewRequest("POST", "/queues/q/fetch", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status %d, want 413: %s", rec.Code, rec.Body)
 	}
 }
 

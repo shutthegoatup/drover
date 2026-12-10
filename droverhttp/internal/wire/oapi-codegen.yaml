@@ -2,6 +2,9 @@ package: wire
 output: wire.gen.go
 generate:
   models: true
+  std-http-server: true
+  strict-server: true
+  client: true
 output-options:
   name-normalizer: ToCamelCaseWithInitialisms
   additional-initialisms: [MS]

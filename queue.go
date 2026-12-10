@@ -111,10 +111,12 @@ type QueueInfo struct {
 }
 
 // DeclareQueue creates the queue, or updates its settings if it exists. Settings are read
-// when they apply, so a change reaches the queue's jobs already waiting.
+// when they apply, so a change reaches the queue's jobs already waiting. A name may be any
+// text but empty, "." or "..", which could not travel as a URL path segment.
 func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig) error {
-	if name == "" {
-		return errors.New("drover: empty queue name")
+	switch name {
+	case "", ".", "..":
+		return fmt.Errorf("drover: invalid queue name %q", name)
 	}
 	if cfg.DeadLetter == name {
 		return fmt.Errorf("drover: queue %q cannot be its own dead-letter queue", name)

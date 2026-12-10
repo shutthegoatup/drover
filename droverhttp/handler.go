@@ -1,17 +1,20 @@
 package droverhttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
-	"maps"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
-	"uuid"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 
 	"github.com/shutthegoatup/drover"
 	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
@@ -35,6 +38,16 @@ const (
 	OpCancel   Op = "cancel"
 	OpDepth    Op = "depth"
 )
+
+var ops = map[string]Op{
+	"FetchJobs":    OpFetch,
+	"ExtendLeases": OpExtend,
+	"CompleteJob":  OpComplete,
+	"FailJob":      OpFail,
+	"ReleaseJob":   OpRelease,
+	"CancelJob":    OpCancel,
+	"QueueDepth":   OpDepth,
+}
 
 // HandlerConfig configures a Handler. The zero value is ready to use, and authorizes every
 // request: authenticate in middleware or Authorize.
@@ -74,7 +87,7 @@ func NewHandler(b Backend, cfg HandlerConfig) http.Handler {
 		cfg.MaxFetch = 1000
 	}
 	if cfg.MaxLeases <= 0 {
-		cfg.MaxLeases = 10_000
+		cfg.MaxLeases = 10000
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 16 << 20
@@ -86,26 +99,15 @@ func NewHandler(b Backend, cfg HandlerConfig) http.Handler {
 	if cfg.MaxInFlight > 0 {
 		h.inFlight = make(chan struct{}, cfg.MaxInFlight)
 	}
-	ops := map[string]http.HandlerFunc{
-		"fetchJobs":    h.fetch,
-		"extendLeases": h.extend,
-		"completeJob":  h.complete,
-		"failJob":      h.fail,
-		"releaseJob":   h.release,
-		"cancelJob":    h.cancel,
-		"queueDepth":   h.depth,
-	}
-	for _, rt := range specRoutes() {
-		op, ok := ops[rt.operation]
-		if !ok {
-			panic("droverhttp: no handler for operation " + rt.operation)
-		}
-		h.mux.HandleFunc(rt.pattern, op)
-		delete(ops, rt.operation)
-	}
-	if len(ops) > 0 {
-		panic(fmt.Sprintf("droverhttp: handlers for operations not in the spec: %v", slices.Sorted(maps.Keys(ops))))
-	}
+	strict := wire.NewStrictHandlerWithOptions(server{h}, []wire.StrictMiddlewareFunc{h.authorize},
+		wire.StrictHTTPServerOptions{
+			RequestErrorHandlerFunc:  badRequest,
+			ResponseErrorHandlerFunc: h.writeError,
+		})
+	wire.HandlerWithOptions(strict, wire.StdHTTPServerOptions{
+		BaseRouter:       validatingMux{h.mux},
+		ErrorHandlerFunc: badRequest,
+	})
 	h.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusNotFound, wire.NotFound, r.Method+" "+r.URL.Path+" is not part of the protocol")
 	})
@@ -127,172 +129,47 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
-// errHandled reports that the response was already written.
-var errHandled = errors.New("handled")
-
-func (h *handler) authorize(w http.ResponseWriter, r *http.Request, queue string, op Op) error {
-	if h.cfg.Authorize == nil {
-		return nil
-	}
-	if err := h.cfg.Authorize(r, queue, op); err != nil {
-		writeProblem(w, http.StatusForbidden, wire.Forbidden, err.Error())
-		return errHandled
-	}
-	return nil
+// problem is an error answered as an RFC 9457 problem.
+type problem struct {
+	status int
+	code   wire.ProblemCode
+	detail string
 }
 
-func decode(w http.ResponseWriter, r *http.Request, v any) error {
-	err := json.NewDecoder(r.Body).Decode(v)
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		writeProblem(w, http.StatusRequestEntityTooLarge, wire.TooLarge, err.Error())
-		return errHandled
-	case err != nil:
-		writeProblem(w, http.StatusBadRequest, wire.BadRequest, "invalid body: "+err.Error())
-		return errHandled
-	}
-	return nil
-}
+func (p *problem) Error() string { return p.detail }
 
-func (h *handler) fetch(w http.ResponseWriter, r *http.Request) {
-	queue := r.PathValue("queue")
-	if h.authorize(w, r, queue, OpFetch) != nil {
-		return
-	}
-	var req wire.FetchRequest
-	if decode(w, r, &req) != nil {
-		return
-	}
-	if req.Limit < 1 || req.Limit > h.cfg.MaxFetch {
-		writeProblem(w, http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("limit must be 1 to %d", h.cfg.MaxFetch))
-		return
-	}
-	jobs, err := h.b.Fetch(r.Context(), queue, req.Limit)
-	if err != nil {
-		h.writeError(w, r, err)
-		return
-	}
-	resp := wire.FetchResponse{Jobs: make([]wire.Job, len(jobs))}
-	for i, j := range jobs {
-		resp.Jobs[i] = toWire(j)
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (h *handler) extend(w http.ResponseWriter, r *http.Request) {
-	var req wire.ExtendRequest
-	if decode(w, r, &req) != nil {
-		return
-	}
-	if len(req.Leases) > h.cfg.MaxLeases {
-		writeProblem(w, http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("at most %d leases", h.cfg.MaxLeases))
-		return
-	}
-	beats := make([]drover.Heartbeat, len(req.Leases))
-	authorized := map[string]bool{}
-	for i, l := range req.Leases {
-		if l.Attempt < 1 {
-			writeProblem(w, http.StatusBadRequest, wire.BadRequest, "attempt must be at least 1")
-			return
+func (h *handler) authorize(next wire.StrictHandlerFunc, operationID string) wire.StrictHandlerFunc {
+	op := ops[operationID]
+	return func(ctx context.Context, w http.ResponseWriter, r *http.Request, req any) (any, error) {
+		if h.cfg.Authorize == nil {
+			return next(ctx, w, r, req)
 		}
-		if !authorized[l.Queue] {
-			if h.authorize(w, r, l.Queue, OpExtend) != nil {
-				return
+		queues := []string{r.PathValue("queue")}
+		if ext, ok := req.(wire.ExtendLeasesRequestObject); ok {
+			queues = queues[:0]
+			for _, l := range ext.Body.Leases {
+				queues = append(queues, l.Queue)
 			}
-			authorized[l.Queue] = true
 		}
-		beats[i] = drover.Heartbeat{
-			Lease:    drover.Lease{Queue: l.Queue, ID: l.ID, Attempt: l.Attempt},
-			Progress: l.Progress,
+		seen := map[string]bool{}
+		for _, q := range queues {
+			if seen[q] {
+				continue
+			}
+			seen[q] = true
+			if err := h.cfg.Authorize(r, q, op); err != nil {
+				return nil, &problem{http.StatusForbidden, wire.Forbidden, err.Error()}
+			}
 		}
+		return next(ctx, w, r, req)
 	}
-	ext, err := h.b.Extend(r.Context(), beats...)
-	if err != nil {
-		h.writeError(w, r, err)
-		return
-	}
-	resp := wire.ExtendResponse{Leases: make([]wire.Extension, len(ext))}
-	for i, e := range ext {
-		resp.Leases[i] = wire.Extension{
-			Queue: e.Lease.Queue, ID: e.Lease.ID, Attempt: e.Lease.Attempt, Held: e.Held,
-			LeaseMS: millis(e.LeaseLeft),
-		}
-		if e.DeadlineLeft > 0 {
-			resp.Leases[i].DeadlineMS = max(millis(e.DeadlineLeft), 1)
-		}
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// settle decodes a settle's body and calls do with the lease it names.
-func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body any, attempt *int, do func(drover.Lease) error) {
-	queue := r.PathValue("queue")
-	if h.authorize(w, r, queue, op) != nil {
-		return
-	}
-	id, err := uuid.Parse(r.PathValue("id"))
-	if err != nil {
-		writeProblem(w, http.StatusBadRequest, wire.BadRequest, "invalid job id")
-		return
-	}
-	if decode(w, r, body) != nil {
-		return
-	}
-	if *attempt < 1 {
-		writeProblem(w, http.StatusBadRequest, wire.BadRequest, "attempt must be at least 1")
-		return
-	}
-	if err := do(drover.Lease{Queue: queue, ID: id, Attempt: *attempt}); err != nil {
-		h.writeError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *handler) complete(w http.ResponseWriter, r *http.Request) {
-	var req wire.CompleteRequest
-	h.settle(w, r, OpComplete, &req, &req.Attempt, func(l drover.Lease) error {
-		return h.b.Complete(r.Context(), l, req.Output)
-	})
-}
-
-func (h *handler) fail(w http.ResponseWriter, r *http.Request) {
-	var req wire.FailRequest
-	h.settle(w, r, OpFail, &req, &req.Attempt, func(l drover.Lease) error {
-		return h.b.Fail(r.Context(), l, drover.Failure{Error: req.Error, RetryAfter: duration(req.RetryAfterMS)})
-	})
-}
-
-func (h *handler) release(w http.ResponseWriter, r *http.Request) {
-	var req wire.ReleaseRequest
-	h.settle(w, r, OpRelease, &req, &req.Attempt, func(l drover.Lease) error {
-		return h.b.Release(r.Context(), l, duration(req.DelayMS))
-	})
-}
-
-func (h *handler) cancel(w http.ResponseWriter, r *http.Request) {
-	var req wire.CancelRequest
-	h.settle(w, r, OpCancel, &req, &req.Attempt, func(l drover.Lease) error {
-		return h.b.Cancel(r.Context(), l, req.Reason)
-	})
-}
-
-func (h *handler) depth(w http.ResponseWriter, r *http.Request) {
-	queue := r.PathValue("queue")
-	if h.authorize(w, r, queue, OpDepth) != nil {
-		return
-	}
-	d, err := h.b.Depth(r.Context(), queue)
-	if err != nil {
-		h.writeError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, wire.Depth{Available: d.Available, Running: d.Running})
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var p *problem
 	switch {
+	case errors.As(err, &p):
+		writeProblem(w, p.status, p.code, p.detail)
 	case errors.Is(err, drover.ErrQueueNotFound):
 		writeProblem(w, http.StatusNotFound, wire.QueueNotFound, err.Error())
 	case errors.Is(err, drover.ErrLeaseLost):
@@ -303,10 +180,8 @@ func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+func badRequest(w http.ResponseWriter, _ *http.Request, err error) {
+	writeProblem(w, http.StatusBadRequest, wire.BadRequest, err.Error())
 }
 
 func writeProblem(w http.ResponseWriter, status int, code wire.ProblemCode, detail string) {
@@ -315,23 +190,174 @@ func writeProblem(w http.ResponseWriter, status int, code wire.ProblemCode, deta
 	json.NewEncoder(w).Encode(wire.Problem{Title: http.StatusText(status), Status: status, Detail: detail, Code: code})
 }
 
-type route struct{ pattern, operation string }
+// validatingMux registers each generated route behind a check of the request against the
+// spec's operation.
+type validatingMux struct{ *http.ServeMux }
 
-// specRoutes are the spec's operations as ServeMux patterns, whose path syntax OpenAPI shares.
-var specRoutes = sync.OnceValue(func() []route {
-	var spec struct {
-		Paths map[string]map[string]struct {
-			OperationID string `json:"operationId"`
-		} `json:"paths"`
+func (m validatingMux) HandleFunc(pattern string, next func(http.ResponseWriter, *http.Request)) {
+	rt, ok := specRoutes()[pattern]
+	if !ok {
+		panic("droverhttp: no operation in the spec for " + pattern)
 	}
-	if err := json.Unmarshal(Spec, &spec); err != nil {
-		panic("droverhttp: parsing Spec: " + err.Error())
+	m.ServeMux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		if err := validate(r, rt); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeProblem(w, http.StatusRequestEntityTooLarge, wire.TooLarge, err.Error())
+			} else {
+				badRequest(w, r, err)
+			}
+			return
+		}
+		next(w, r)
+	})
+}
+
+type specRoute struct {
+	route      *routers.Route
+	pathParams []string
+}
+
+var validationOptions = &openapi3filter.Options{
+	AuthenticationFunc:      openapi3filter.NoopAuthenticationFunc,
+	SchemaValidationOptions: []openapi3.SchemaValidationOption{openapi3.WithJSONSchema2020Cache(&openapi3.JSONSchema2020Cache{})},
+}
+
+// specRoutes are the spec's operations by ServeMux pattern, whose path syntax OpenAPI shares.
+var specRoutes = sync.OnceValue(func() map[string]specRoute {
+	doc, err := openapi3.NewLoader().LoadFromData(Spec)
+	if err != nil {
+		panic("droverhttp: loading Spec: " + err.Error())
 	}
-	var routes []route
-	for path, item := range spec.Paths {
-		for method, op := range item {
-			routes = append(routes, route{strings.ToUpper(method) + " " + path, op.OperationID})
+	routes := map[string]specRoute{}
+	for path, item := range doc.Paths.Map() {
+		for method, op := range item.Operations() {
+			rt := specRoute{route: &routers.Route{Spec: doc, Path: path, PathItem: item, Method: method, Operation: op}}
+			for _, p := range append(item.Parameters, op.Parameters...) {
+				if p.Value.In == openapi3.ParameterInPath {
+					rt.pathParams = append(rt.pathParams, p.Value.Name)
+				}
+			}
+			routes[method+" "+path] = rt
 		}
 	}
 	return routes
 })
+
+func validate(r *http.Request, rt specRoute) error {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if len(body) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return fmt.Errorf("invalid body: %w", err)
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return errors.New("invalid body: more than one JSON value")
+		}
+	}
+	params := make(map[string]string, len(rt.pathParams))
+	for _, name := range rt.pathParams {
+		params[name] = r.PathValue(name)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	err = openapi3filter.ValidateRequest(r.Context(), &openapi3filter.RequestValidationInput{
+		Request: r, PathParams: params, Route: rt.route, Options: validationOptions,
+	})
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var se *openapi3.SchemaError
+	if errors.As(err, &se) {
+		return fmt.Errorf("/%s: %s", strings.Join(se.JSONPointer(), "/"), se.Reason)
+	}
+	return err
+}
+
+// server implements the generated strict server over the backend.
+type server struct{ h *handler }
+
+func (s server) FetchJobs(ctx context.Context, req wire.FetchJobsRequestObject) (wire.FetchJobsResponseObject, error) {
+	if req.Body.Limit > s.h.cfg.MaxFetch {
+		return nil, &problem{http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("limit must be at most %d", s.h.cfg.MaxFetch)}
+	}
+	jobs, err := s.h.b.Fetch(ctx, req.Queue, req.Body.Limit)
+	if err != nil {
+		return nil, err
+	}
+	resp := wire.FetchJobs200JSONResponse{Jobs: make([]wire.Job, len(jobs))}
+	for i, j := range jobs {
+		resp.Jobs[i] = toWire(j)
+	}
+	return resp, nil
+}
+
+func (s server) ExtendLeases(ctx context.Context, req wire.ExtendLeasesRequestObject) (wire.ExtendLeasesResponseObject, error) {
+	if len(req.Body.Leases) > s.h.cfg.MaxLeases {
+		return nil, &problem{http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("at most %d leases", s.h.cfg.MaxLeases)}
+	}
+	beats := make([]drover.Heartbeat, len(req.Body.Leases))
+	for i, l := range req.Body.Leases {
+		beats[i] = drover.Heartbeat{
+			Lease:    drover.Lease{Queue: l.Queue, ID: l.ID, Attempt: l.Attempt},
+			Progress: l.Progress,
+		}
+	}
+	ext, err := s.h.b.Extend(ctx, beats...)
+	if err != nil {
+		return nil, err
+	}
+	resp := wire.ExtendLeases200JSONResponse{Leases: make([]wire.Extension, len(ext))}
+	for i, e := range ext {
+		resp.Leases[i] = wire.Extension{
+			Queue: e.Lease.Queue, ID: e.Lease.ID, Attempt: e.Lease.Attempt, Held: e.Held,
+			LeaseMS: millis(e.LeaseLeft),
+		}
+		if e.DeadlineLeft > 0 {
+			resp.Leases[i].DeadlineMS = max(millis(e.DeadlineLeft), 1)
+		}
+	}
+	return resp, nil
+}
+
+func (s server) CompleteJob(ctx context.Context, req wire.CompleteJobRequestObject) (wire.CompleteJobResponseObject, error) {
+	l := drover.Lease{Queue: req.Queue, ID: req.ID, Attempt: req.Body.Attempt}
+	if err := s.h.b.Complete(ctx, l, req.Body.Output); err != nil {
+		return nil, err
+	}
+	return wire.CompleteJob204Response{}, nil
+}
+
+func (s server) FailJob(ctx context.Context, req wire.FailJobRequestObject) (wire.FailJobResponseObject, error) {
+	l := drover.Lease{Queue: req.Queue, ID: req.ID, Attempt: req.Body.Attempt}
+	f := drover.Failure{Error: req.Body.Error, RetryAfter: duration(req.Body.RetryAfterMS)}
+	if err := s.h.b.Fail(ctx, l, f); err != nil {
+		return nil, err
+	}
+	return wire.FailJob204Response{}, nil
+}
+
+func (s server) ReleaseJob(ctx context.Context, req wire.ReleaseJobRequestObject) (wire.ReleaseJobResponseObject, error) {
+	l := drover.Lease{Queue: req.Queue, ID: req.ID, Attempt: req.Body.Attempt}
+	if err := s.h.b.Release(ctx, l, duration(req.Body.DelayMS)); err != nil {
+		return nil, err
+	}
+	return wire.ReleaseJob204Response{}, nil
+}
+
+func (s server) CancelJob(ctx context.Context, req wire.CancelJobRequestObject) (wire.CancelJobResponseObject, error) {
+	l := drover.Lease{Queue: req.Queue, ID: req.ID, Attempt: req.Body.Attempt}
+	if err := s.h.b.Cancel(ctx, l, req.Body.Reason); err != nil {
+		return nil, err
+	}
+	return wire.CancelJob204Response{}, nil
+}
+
+func (s server) QueueDepth(ctx context.Context, req wire.QueueDepthRequestObject) (wire.QueueDepthResponseObject, error) {
+	d, err := s.h.b.Depth(ctx, req.Queue)
+	if err != nil {
+		return nil, err
+	}
+	return wire.QueueDepth200JSONResponse{Available: d.Available, Running: d.Running}, nil
+}

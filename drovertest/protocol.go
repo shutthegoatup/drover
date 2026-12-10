@@ -12,6 +12,10 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
+
 	"github.com/shutthegoatup/drover/droverhttp"
 )
 
@@ -31,7 +35,7 @@ type Protocol struct {
 // matches the spec's schema. Its subtests share p's queue, so they run in sequence.
 func TestProtocol(t *testing.T, p Protocol) {
 	t.Helper()
-	spec, err := loadSpec()
+	spec, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +121,8 @@ func TestProtocol(t *testing.T, p Protocol) {
 		for _, r := range []struct{ op, path, body string }{
 			{"fetchJobs", queue + "/fetch", `{"limit":0}`},
 			{"fetchJobs", queue + "/fetch", `{`},
+			{"fetchJobs", queue + "/fetch", `{"limit":1} {"limit":1}`},
+			{"fetchJobs", queue + "/fetch", ``},
 			{"completeJob", queue + "/jobs/not-a-uuid/complete", `{"attempt":1}`},
 			{"completeJob", job + "/complete", `{"attempt":0}`},
 			{"failJob", job + "/fail", `{"attempt":1,"error":`},
@@ -129,7 +135,7 @@ func TestProtocol(t *testing.T, p Protocol) {
 
 type protocolClient struct {
 	h    http.Handler
-	spec map[string]any
+	spec *openapi3.T
 }
 
 type protocolResponse struct {
@@ -151,7 +157,7 @@ func (c *protocolClient) call(t *testing.T, op, method, path, body string) proto
 	rec := httptest.NewRecorder()
 	c.h.ServeHTTP(rec, req)
 	resp := protocolResponse{code: rec.Code, raw: rec.Body.String()}
-	if err := c.checkResponse(op, rec); err != nil {
+	if err := c.checkResponse(op, req, rec); err != nil {
 		t.Errorf("%s %s: response does not match the spec: %v\n%s", method, path, err, resp.raw)
 	}
 	if rec.Body.Len() > 0 {
@@ -196,139 +202,29 @@ func (r protocolResponse) problem(t *testing.T, status int, code string) {
 	}
 }
 
-// checkResponse checks a response's status and body against the operation in the spec.
-func (c *protocolClient) checkResponse(opID string, rec *httptest.ResponseRecorder) error {
-	op := findOperation(c.spec, opID)
-	if op == nil {
+// checkResponse checks a response against the operation in the spec.
+func (c *protocolClient) checkResponse(opID string, req *http.Request, rec *httptest.ResponseRecorder) error {
+	var route *routers.Route
+	for path, item := range c.spec.Paths.Map() {
+		for method, op := range item.Operations() {
+			if op.OperationID == opID {
+				route = &routers.Route{Spec: c.spec, Path: path, PathItem: item, Method: method, Operation: op}
+			}
+		}
+	}
+	if route == nil {
 		return fmt.Errorf("operation %s is not in the spec", opID)
 	}
-	responses := op["responses"].(map[string]any)
-	declared, ok := responses[fmt.Sprint(rec.Code)].(map[string]any)
-	if !ok {
-		return fmt.Errorf("status %d is not declared", rec.Code)
-	}
-	declared = resolve(c.spec, declared)
-	content, _ := declared["content"].(map[string]any)
-	if content == nil {
-		if rec.Body.Len() > 0 {
-			return fmt.Errorf("status %d declares no body", rec.Code)
-		}
-		return nil
-	}
-	mediaType, _, _ := strings.Cut(rec.Header().Get("Content-Type"), ";")
-	media, ok := content[mediaType].(map[string]any)
-	if !ok {
-		return fmt.Errorf("content type %q is not declared for %d", mediaType, rec.Code)
-	}
-	var body any
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		return err
-	}
-	return validate(c.spec, media["schema"].(map[string]any), body, "body")
-}
-
-func loadSpec() (map[string]any, error) {
-	var spec map[string]any
-	if err := json.Unmarshal(droverhttp.Spec, &spec); err != nil {
-		return nil, fmt.Errorf("droverhttp.Spec: %w", err)
-	}
-	return spec, nil
-}
-
-func findOperation(spec map[string]any, id string) map[string]any {
-	for _, item := range spec["paths"].(map[string]any) {
-		for _, op := range item.(map[string]any) {
-			if op, ok := op.(map[string]any); ok && op["operationId"] == id {
-				return op
-			}
-		}
-	}
-	return nil
-}
-
-// resolve follows a local $ref.
-func resolve(spec, node map[string]any) map[string]any {
-	ref, ok := node["$ref"].(string)
-	if !ok {
-		return node
-	}
-	cur := any(spec)
-	for _, part := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
-		cur = cur.(map[string]any)[part]
-	}
-	return resolve(spec, cur.(map[string]any))
-}
-
-// validate checks v against the subset of JSON Schema the spec uses.
-func validate(spec, schema map[string]any, v any, at string) error {
-	schema = resolve(spec, schema)
-	if enum, ok := schema["enum"].([]any); ok {
-		found := false
-		for _, e := range enum {
-			found = found || e == v
-		}
-		if !found {
-			return fmt.Errorf("%s: %v is not one of %v", at, v, enum)
-		}
-	}
-	switch schema["type"] {
-	case nil:
-		return nil
-	case "object":
-		obj, ok := v.(map[string]any)
-		if !ok {
-			return fmt.Errorf("%s: %T is not an object", at, v)
-		}
-		props, _ := schema["properties"].(map[string]any)
-		for _, name := range schema["required"].([]any) {
-			if _, ok := obj[name.(string)]; !ok {
-				return fmt.Errorf("%s: missing %s", at, name)
-			}
-		}
-		// Members the schema does not name are allowed, as JSON Schema allows them.
-		for name, val := range obj {
-			prop, ok := props[name].(map[string]any)
-			if !ok {
-				continue
-			}
-			if err := validate(spec, prop, val, at+"."+name); err != nil {
-				return err
-			}
-		}
-	case "array":
-		arr, ok := v.([]any)
-		if !ok {
-			return fmt.Errorf("%s: %T is not an array", at, v)
-		}
-		for i, item := range arr {
-			if err := validate(spec, schema["items"].(map[string]any), item, fmt.Sprintf("%s[%d]", at, i)); err != nil {
-				return err
-			}
-		}
-	case "string":
-		s, ok := v.(string)
-		if !ok {
-			return fmt.Errorf("%s: %T is not a string", at, v)
-		}
-		if schema["format"] == "uuid" {
-			if _, err := uuid.Parse(s); err != nil {
-				return fmt.Errorf("%s: %q is not a uuid", at, s)
-			}
-		}
-	case "integer":
-		n, ok := v.(float64)
-		if !ok || n != float64(int64(n)) {
-			return fmt.Errorf("%s: %v is not an integer", at, v)
-		}
-		if minimum, ok := schema["minimum"].(float64); ok && n < minimum {
-			return fmt.Errorf("%s: %v is below %v", at, n, minimum)
-		}
-	case "boolean":
-		if _, ok := v.(bool); !ok {
-			return fmt.Errorf("%s: %T is not a boolean", at, v)
-		}
-	default:
-		return fmt.Errorf("%s: unsupported schema type %v", at, schema["type"])
-	}
-	return nil
+	return openapi3filter.ValidateResponse(req.Context(), &openapi3filter.ResponseValidationInput{
+		RequestValidationInput: &openapi3filter.RequestValidationInput{Request: req, Route: route},
+		Status:                 rec.Code,
+		Header:                 rec.Header(),
+		Body:                   io.NopCloser(bytes.NewReader(rec.Body.Bytes())),
+		Options: &openapi3filter.Options{
+			IncludeResponseStatus: true,
+			SchemaValidationOptions: []openapi3.SchemaValidationOption{
+				openapi3.WithJSONSchema2020Cache(&openapi3.JSONSchema2020Cache{}),
+			},
+		},
+	})
 }

@@ -100,6 +100,8 @@ func TestDeclareQueueRejects(t *testing.T) {
 		is    error
 	}{
 		{"empty name", "", QueueConfig{}, nil},
+		{"dot name", ".", QueueConfig{}, nil},
+		{"dot-dot name", "..", QueueConfig{}, nil},
 		{"own dead letter", "q", QueueConfig{DeadLetter: "q"}, nil},
 		{"missing dead letter", "q", QueueConfig{DeadLetter: "nope"}, ErrQueueNotFound},
 		{"negative attempts", "q", QueueConfig{MaxAttempts: -1}, nil},

@@ -355,7 +355,15 @@
         "minimum": 0
       },
       "AnyJSON": {
-        "description": "Any JSON value."
+        "description": "Any JSON value.",
+        "type": [
+          "object",
+          "array",
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ]
       },
       "FetchRequest": {
         "type": "object",
