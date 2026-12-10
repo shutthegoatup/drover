@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -184,11 +185,22 @@ func TestEveryFailedAttemptKeepsItsError(t *testing.T) {
 	declare(t, c, "q", QueueConfig{MaxAttempts: 3, RetryDelay: -1, DeadLetter: "dead"})
 	sent := send(t, c, "q", 1)
 
+	by := func(worker string) *RawJob {
+		t.Helper()
+		jobs, err := c.Fetch(WithWorkerID(ctx, worker), "q", 1)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("fetched %d jobs, %v", len(jobs), err)
+		}
+		if jobs[0].AttemptedBy != worker {
+			t.Fatalf("attempted by %q, want %q", jobs[0].AttemptedBy, worker)
+		}
+		return jobs[0]
+	}
 	failAt := []time.Time{clock.Now()}
-	if err := c.Fail(ctx, fetchOne(t, c, "q").Lease(), Failure{Error: json.RawMessage(`{"n": 1}`)}); err != nil {
+	if err := c.Fail(ctx, by("w1").Lease(), Failure{Error: json.RawMessage(`{"n": 1}`)}); err != nil {
 		t.Fatal(err)
 	}
-	fetchOne(t, c, "q")
+	by("w2")
 	clock.Advance(2 * time.Minute)
 	failAt = append(failAt, clock.Now())
 	if err := NewSupervisor(c, SupervisorConfig{}).RunOnce(ctx); err != nil {
@@ -196,7 +208,7 @@ func TestEveryFailedAttemptKeepsItsError(t *testing.T) {
 	}
 	clock.Advance(time.Second)
 	failAt = append(failAt, clock.Now())
-	if err := c.Fail(ctx, fetchOne(t, c, "q").Lease(), Failure{Error: json.RawMessage(`{"n": 3}`)}); err != nil {
+	if err := c.Fail(ctx, by("w3").Lease(), Failure{Error: json.RawMessage(`{"n": 3}`)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -205,8 +217,8 @@ func TestEveryFailedAttemptKeepsItsError(t *testing.T) {
 		t.Fatalf("job = %s with errors %+v, want failed with three", j.State, j.Errors)
 	}
 	for i, e := range j.Errors {
-		if e.Attempt != i+1 || !e.At.Equal(failAt[i]) {
-			t.Errorf("error %d = attempt %d at %v, want attempt %d at %v", i, e.Attempt, e.At, i+1, failAt[i])
+		if want := fmt.Sprintf("w%d", i+1); e.Attempt != i+1 || !e.At.Equal(failAt[i]) || e.Worker != want {
+			t.Errorf("error %d = attempt %d at %v by %q, want attempt %d at %v by %q", i, e.Attempt, e.At, e.Worker, i+1, failAt[i], want)
 		}
 	}
 	if string(j.Errors[0].Error) != `{"n": 1}` || string(j.Errors[2].Error) != `{"n": 3}` || string(j.Error) != `{"n": 3}` {
@@ -217,7 +229,7 @@ func TestEveryFailedAttemptKeepsItsError(t *testing.T) {
 	}
 	d := fetchOne(t, c, "dead")
 	if d.Origin == nil || !slices.EqualFunc(d.Origin.Errors, j.Errors, func(a, b AttemptError) bool {
-		return a.Attempt == b.Attempt && a.At.Equal(b.At) && string(a.Error) == string(b.Error)
+		return a.Attempt == b.Attempt && a.At.Equal(b.At) && a.Worker == b.Worker && string(a.Error) == string(b.Error)
 	}) {
 		t.Fatalf("dead letter's origin = %+v, want the origin's every error", d.Origin)
 	}

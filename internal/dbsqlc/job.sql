@@ -325,6 +325,7 @@ SET
     state = 'running',
     attempt = j.attempt + 1,
     attempted_at = c.now,
+    attempted_by = sqlc.narg('worker')::text,
     deadline_at = c.now + s.time_limit,
     lease_expires_at = least(c.now + s.lease, c.now + s.time_limit),
     outcome = NULL,
@@ -421,7 +422,7 @@ failed AS (
         failures = j.failures + 1,
         error = t.error,
         errors = coalesce(j.errors, '[]') || jsonb_build_array(
-            jsonb_build_object('attempt', j.attempt, 'at', c.now, 'error', t.error)
+            jsonb_build_object('attempt', j.attempt, 'at', c.now, 'worker', j.attempted_by, 'error', t.error)
         ),
         lease_expires_at = NULL,
         outcome = CASE WHEN @expired_only::boolean THEN 'expired' ELSE 'failed' END::/* TEMPLATE: schema */attempt_outcome,

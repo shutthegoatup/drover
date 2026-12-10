@@ -6,7 +6,7 @@ import "github.com/jackc/pgx/v5"
 // transaction and one round trip. Read their results with ReadClaim.
 func QueueClaim(b *pgx.Batch, rewrite func(string) string, arg ClaimJobsParams) {
 	b.Queue(rewrite(gateQueue), arg.Queue)
-	b.Queue(rewrite(claimJobs), arg.Now, arg.Queue, arg.Max)
+	b.Queue(rewrite(claimJobs), arg.Worker, arg.Now, arg.Queue, arg.Max)
 }
 
 // ReadClaim reads the results of the statements QueueClaim added.

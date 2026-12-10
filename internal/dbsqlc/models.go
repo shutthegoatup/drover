@@ -177,6 +177,7 @@ type Job struct {
 	Waiting        int32
 	Errors         []byte
 	OriginErrors   []byte
+	AttemptedBy    *string
 }
 
 type JobDependency struct {

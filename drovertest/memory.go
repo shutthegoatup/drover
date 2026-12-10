@@ -153,7 +153,7 @@ func (m *Memory) Fetches() int {
 }
 
 // Fetch implements drover.Transport, in the order jobs were added.
-func (m *Memory) Fetch(_ context.Context, queue string, limit int) ([]*drover.RawJob, error) {
+func (m *Memory) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.fetches++
@@ -173,6 +173,7 @@ func (m *Memory) Fetch(_ context.Context, queue string, limit int) ([]*drover.Ra
 		j.State = drover.StateRunning
 		j.Attempt++
 		j.AttemptedAt = now
+		j.AttemptedBy = drover.WorkerID(ctx)
 		j.LeaseExpiresAt = now.Add(m.lease)
 		j.DeadlineAt = time.Time{}
 		if m.timeLimit > 0 {
@@ -261,7 +262,7 @@ func (m *Memory) Complete(_ context.Context, l drover.Lease, output json.RawMess
 func (m *Memory) Fail(_ context.Context, l drover.Lease, f drover.Failure) error {
 	return m.settle(l, "fail", func(j *drover.RawJob) {
 		j.State, j.Error, j.Failures, j.FinishedAt = drover.StateFailed, f.Error, j.Failures+1, time.Now()
-		j.Errors = append(j.Errors, drover.AttemptError{Attempt: j.Attempt, At: j.FinishedAt, Error: f.Error})
+		j.Errors = append(j.Errors, drover.AttemptError{Attempt: j.Attempt, At: j.FinishedAt, Worker: j.AttemptedBy, Error: f.Error})
 		j.RunAt = time.Now().Add(f.RetryAfter)
 	})
 }

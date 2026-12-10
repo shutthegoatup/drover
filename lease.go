@@ -30,6 +30,9 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 		return nil, fmt.Errorf("drover: fetch limit %d out of range", limit)
 	}
 	arg := dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)}
+	if id := WorkerID(ctx); id != "" {
+		arg.Worker = &id
+	}
 	gate, rows, err := c.claim(ctx, arg)
 	// Outside the caller's transaction the batch is its own, so a failed one claimed
 	// nothing and can be sent again. Inside it, the failure aborted the caller's: a pgx.Tx

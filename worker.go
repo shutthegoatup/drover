@@ -35,6 +35,10 @@ type Middleware func(Handler) Handler
 
 // WorkerConfig configures a Worker. The zero value is ready to use.
 type WorkerConfig struct {
+	// ID names the worker on each job it claims, as Job.AttemptedBy and AttemptError.Worker.
+	// Default the host's name and the process id.
+	ID string
+
 	// PollInterval is the wait after a fetch that found nothing, doubling with each empty
 	// fetch up to PollIntervalMax, with jitter. Default 1s.
 	PollInterval time.Duration
@@ -180,6 +184,9 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.ID == "" {
+		cfg.ID = defaultWorkerID()
 	}
 	return &Worker{
 		t:       t,
@@ -330,7 +337,7 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 		// The fetch is not cancelled by stop: jobs claimed by a fetch whose answer went
 		// unread would sit leased until their leases ran out.
 		sent := time.Now()
-		fetchCtx, cancel := context.WithTimeout(base, w.cfg.FetchTimeout)
+		fetchCtx, cancel := context.WithTimeout(WithWorkerID(base, w.cfg.ID), w.cfg.FetchTimeout)
 		jobs, err := w.t.Fetch(fetchCtx, r.queue, free)
 		cancel()
 		if hook := w.cfg.Hooks.Fetched; hook != nil {

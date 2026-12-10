@@ -46,7 +46,7 @@ func toWire(j *drover.RawJob) wire.Job {
 func errorsToWire(errs []drover.AttemptError) []wire.AttemptError {
 	var out []wire.AttemptError
 	for _, e := range errs {
-		out = append(out, wire.AttemptError{Attempt: e.Attempt, At: e.At, Error: e.Error})
+		out = append(out, wire.AttemptError{Attempt: e.Attempt, At: e.At, Worker: e.Worker, Error: e.Error})
 	}
 	return out
 }
@@ -54,7 +54,7 @@ func errorsToWire(errs []drover.AttemptError) []wire.AttemptError {
 func errorsFromWire(errs []wire.AttemptError) []drover.AttemptError {
 	var out []drover.AttemptError
 	for _, e := range errs {
-		out = append(out, drover.AttemptError{Attempt: e.Attempt, At: e.At, Error: e.Error})
+		out = append(out, drover.AttemptError{Attempt: e.Attempt, At: e.At, Worker: e.Worker, Error: e.Error})
 	}
 	return out
 }
