@@ -40,6 +40,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
       - name: API changes since the latest release
         shell: bash
         env:

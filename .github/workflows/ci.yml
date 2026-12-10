@@ -44,6 +44,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go mod tidy -diff
@@ -79,6 +81,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
@@ -91,6 +95,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
       - run: go run golang.org/x/vuln/cmd/govulncheck@"$GOVULNCHECK_VERSION" ./...
 
   # Every merge to main that passes is released, versioned by .github/release/next-version.sh.
@@ -114,6 +120,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
       - name: publish the release
         id: release
         shell: bash
