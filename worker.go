@@ -14,7 +14,7 @@ import (
 )
 
 // Transport is how a Worker reaches its jobs: *Client over Postgres, or a client of the
-// HTTP lease protocol.
+// HTTP lease protocol. Until v1 it may gain methods in a minor version.
 type Transport interface {
 	Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error)
 	Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, error)
