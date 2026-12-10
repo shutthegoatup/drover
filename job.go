@@ -236,6 +236,27 @@ func (c *Client) RetryJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
 	return rawJob(r), nil
 }
 
+// SetPriority changes the priority of a job that has not finished, and returns it: a
+// ready job takes its new place among the queue's ready jobs at once, and a running one
+// keeps it for any retry. Higher runs first, as with Priority.
+func (c *Client) SetPriority(ctx context.Context, id uuid.UUID, priority int) (*RawJob, error) {
+	if priority < math.MinInt32 || priority > math.MaxInt32 {
+		return nil, invalidf("drover: priority %d out of range", priority)
+	}
+	r, err := c.queries.SetJobPriority(ctx, c.conn(), dbsqlc.SetJobPriorityParams{ID: id, Priority: int32(priority)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		j, err := c.GetJob(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: job %s has finished: it is %s", ErrJobState, id, j.State)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rawJob(r), nil
+}
+
 // Depth counts a queue's ready and running jobs, each up to Config.DepthCap.
 type Depth struct {
 	Available int

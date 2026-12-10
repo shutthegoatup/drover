@@ -265,3 +265,35 @@ func TestRetryJobKeepsQueueBudget(t *testing.T) {
 		t.Fatalf("retrying an available job: err = %v, want ErrJobState", err)
 	}
 }
+
+func TestSetPriority(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	first := send(t, c, "q", 1)
+	second := send(t, c, "q", 2)
+	j, err := c.SetPriority(ctx, second.ID, 10)
+	if err != nil || j.Priority != 10 {
+		t.Fatalf("SetPriority = %+v, %v", j, err)
+	}
+	running := fetchOne(t, c, "q")
+	if running.ID != second.ID {
+		t.Fatalf("fetched %s, want the bumped job %s first", running.ID, second.ID)
+	}
+	if j, err := c.SetPriority(ctx, running.ID, -1); err != nil || j.Priority != -1 {
+		t.Fatalf("SetPriority of a running job = %+v, %v", j, err)
+	}
+	if err := c.Complete(ctx, running.Lease(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetPriority(ctx, running.ID, 1); !errors.Is(err, ErrJobState) {
+		t.Errorf("SetPriority of a finished job: err = %v, want ErrJobState", err)
+	}
+	if _, err := c.SetPriority(ctx, uuid.NewV7(), 1); !errors.Is(err, ErrJobNotFound) {
+		t.Errorf("SetPriority of an unknown job: err = %v, want ErrJobNotFound", err)
+	}
+	if _, err := c.SetPriority(ctx, first.ID, 1<<40); !errors.Is(err, ErrInvalid) {
+		t.Errorf("SetPriority out of range: err = %v, want ErrInvalid", err)
+	}
+}

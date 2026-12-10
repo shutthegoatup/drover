@@ -630,6 +630,12 @@ FROM /* TEMPLATE: schema */queue AS q, clock AS c
 WHERE j.id = @id AND j.state IN ('failed', 'cancelled') AND q.name = j.queue
 RETURNING j.*;
 
+-- name: SetJobPriority :one
+UPDATE /* TEMPLATE: schema */job AS j
+SET priority = @priority::integer
+WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
+RETURNING j.*;
+
 -- name: GetJob :one
 SELECT *
 FROM /* TEMPLATE: schema */job
