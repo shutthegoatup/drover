@@ -15,8 +15,8 @@ so.
   retention.
 - Every operation's cost is bounded by what it touches, not by the size of the table.
 
-Status: v0.x. The API may change between minor versions until v1; the
-[changelog](CHANGELOG.md) says when it does.
+Status: v0.x. The API may change between minor versions until v1; a release that breaks it
+says so at the top of its [release notes](https://github.com/shutthegoatup/drover/releases).
 
 ## Install
 
@@ -98,7 +98,7 @@ it some other way can prove it conforms with `droverhttptest.TestProtocol`.
 `Client.Migrate` creates or upgrades the schema, and is safe to call from every process at
 start. To apply the DDL with your own tooling instead, take it from `Client.Migrations`.
 
-A release that changes the schema says so in the changelog. Migrate before the new version
+A release that changes the schema says so in its release notes. Migrate before the new version
 starts; until v1, an older version is not promised to work against a newer schema.
 
 ## What to expect

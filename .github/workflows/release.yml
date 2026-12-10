@@ -1,5 +1,6 @@
 name: Release
 
+# Publishes a tag pushed by hand, such as a prerelease. Merges to main are released by CI.
 on:
   push:
     tags: ["v*"]
