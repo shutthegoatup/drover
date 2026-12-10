@@ -56,6 +56,13 @@ LIMIT @max;
 DELETE FROM /* TEMPLATE: schema */queue
 WHERE name = @name;
 
--- name: DeleteQueueJobs :execrows
-DELETE FROM /* TEMPLATE: schema */job
-WHERE queue = @queue;
+-- Returns the unfinished jobs it deleted, whose dependents are then released.
+-- name: DeleteQueueJobs :many
+WITH deleted AS (
+    DELETE FROM /* TEMPLATE: schema */job
+    WHERE queue = @queue
+    RETURNING id, state
+)
+SELECT d.id
+FROM deleted AS d
+WHERE d.state NOT IN ('completed', 'failed', 'cancelled');

@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/shutthegoatup/drover v0.2.0
+	github.com/shutthegoatup/drover v0.3.0
 )
 
 require (

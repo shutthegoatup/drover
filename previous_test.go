@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // refusesNewerSchemas lists the releases whose Migrate refuses any schema newer than they
@@ -52,7 +53,10 @@ func TestPreviousRelease(t *testing.T) {
 	if err := c.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate over %s's schema: %v", version, err)
 	}
-	send(t, c, "previous", "sent by this drover")
+	parent := send(t, c, "previous", "sent by this drover").ID
+	// A job waiting among those the old drover works, released an hour later than it is so
+	// that it does not count as available when it is.
+	child := send(t, c, "previous", "waits", AfterFinished(parent), After(time.Hour)).ID
 
 	out, _ := run("known", c.Schema())
 	known, err := strconv.Atoi(strings.TrimSpace(out))
@@ -90,5 +94,12 @@ func TestPreviousRelease(t *testing.T) {
 		if d.Available != 0 || d.Running != 0 {
 			t.Fatalf("after %s worked the queue: %+v, want it empty", version, d)
 		}
+		// An old drover does not release the jobs waiting for one it settles; this one's
+		// supervisor does.
+		wantState(t, c, parent, StateCompleted)
+		if err := NewSupervisor(c, SupervisorConfig{}).RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantState(t, c, child, StateScheduled)
 	}
 }
