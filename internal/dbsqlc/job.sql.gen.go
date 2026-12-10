@@ -232,6 +232,60 @@ func (q *Queries) CompleteJob(ctx context.Context, db DBTX, arg CompleteJobParam
 	return result.RowsAffected(), nil
 }
 
+const completeJobByID = `-- name: CompleteJobByID :one
+WITH clock AS (
+    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'completed',
+    finished_at = c.now,
+    lease_expires_at = NULL,
+    output = $1::jsonb
+FROM clock AS c
+WHERE j.id = $2 AND j.state IN ('scheduled', 'available', 'running')
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace
+`
+
+type CompleteJobByIDParams struct {
+	Output []byte
+	ID     uuid.UUID
+	Now    *time.Time
+}
+
+func (q *Queries) CompleteJobByID(ctx context.Context, db DBTX, arg CompleteJobByIDParams) (Job, error) {
+	row := db.QueryRow(ctx, completeJobByID, arg.Output, arg.ID, arg.Now)
+	var i Job
+	err := row.Scan(
+		&i.ID,
+		&i.RunAt,
+		&i.CreatedAt,
+		&i.AttemptedAt,
+		&i.DeadlineAt,
+		&i.LeaseExpiresAt,
+		&i.FinishedAt,
+		&i.UniqueSlot,
+		&i.OriginID,
+		&i.Priority,
+		&i.Attempt,
+		&i.Failures,
+		&i.MaxAttempts,
+		&i.State,
+		&i.Outcome,
+		&i.UniqueScope,
+		&i.Queue,
+		&i.Key,
+		&i.OriginQueue,
+		&i.Data,
+		&i.Progress,
+		&i.Output,
+		&i.Error,
+		&i.OriginError,
+		&i.Trace,
+	)
+	return i, err
+}
+
 const debounceJob = `-- name: DebounceJob :one
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now

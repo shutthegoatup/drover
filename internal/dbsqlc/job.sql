@@ -338,6 +338,20 @@ FROM clock AS c
 WHERE j.id = @id AND j.state IN ('scheduled', 'available', 'running')
 RETURNING j.*;
 
+-- name: CompleteJobByID :one
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'completed',
+    finished_at = c.now,
+    lease_expires_at = NULL,
+    output = sqlc.narg('output')::jsonb
+FROM clock AS c
+WHERE j.id = @id AND j.state IN ('scheduled', 'available', 'running')
+RETURNING j.*;
+
 -- name: RetryJob :one
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
