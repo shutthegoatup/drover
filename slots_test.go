@@ -70,7 +70,7 @@ func TestSlotsShareByWeight(t *testing.T) {
 		done := make(chan struct{})
 		for _, r := range []*registration{heavy, light} {
 			go func() {
-				n := s.acquire(t.Context(), r, 10)
+				n := s.acquire(t.Context(), r, 10, true)
 				s.mu.Lock()
 				got[r] = n
 				s.mu.Unlock()
@@ -96,7 +96,7 @@ func TestSlotsShareByWeight(t *testing.T) {
 		ch := make(chan *registration, 2)
 		for _, r := range []*registration{heavy, light} {
 			go func() {
-				if s.acquire(ctx, r, 1) > 0 {
+				if s.acquire(ctx, r, 1, true) > 0 {
 					ch <- r
 				}
 			}()
@@ -109,16 +109,32 @@ func TestSlotsShareByWeight(t *testing.T) {
 	})
 }
 
+// A queue polling after finding none waits its turn but is kept no slots while it fetches.
+func TestSlotsKeepNoneForAPoll(t *testing.T) {
+	s := newSlots(2)
+	idle := &registration{queue: "idle", weight: 1, concurrency: 4}
+	if n := s.acquire(t.Context(), idle, 1, false); n != 1 {
+		t.Fatalf("poll got %d slots", n)
+	}
+	if s.kept[idle] != 0 || s.free != 1 {
+		t.Fatalf("kept %d and left %d free for a poll, want none kept", s.kept[idle], s.free)
+	}
+	s.release(idle, 1, true)
+	if s.free != 2 {
+		t.Fatalf("free %d after the poll, want 2", s.free)
+	}
+}
+
 func TestSlotsGivenBackOnCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newSlots(1)
 		r := &registration{queue: "q", weight: 1, concurrency: 5}
-		if n := s.acquire(t.Context(), r, 5); n != 1 {
+		if n := s.acquire(t.Context(), r, 5, true); n != 1 {
 			t.Fatalf("got %d of 1 free slot", n)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		ch := make(chan int)
-		go func() { ch <- s.acquire(ctx, r, 1) }()
+		go func() { ch <- s.acquire(ctx, r, 1, true) }()
 		synctest.Wait()
 		cancel()
 		if n := <-ch; n != 0 {

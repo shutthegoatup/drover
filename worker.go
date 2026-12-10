@@ -390,7 +390,7 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 				ask = 1
 			}
 			start := time.Now()
-			if ask = w.slots.acquire(stop, r, ask); ask == 0 {
+			if ask = w.slots.acquire(stop, r, ask, empty == 0); ask == 0 {
 				continue
 			}
 			if stop.Err() != nil {

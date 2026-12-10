@@ -10,8 +10,8 @@ import (
 // queues. A freed slot goes to the queue with a backlog that runs the fewest jobs for its
 // weight, so a busy queue cannot keep one with a lighter load waiting behind it.
 //
-// A queue has a backlog from when it asks for slots until a fetch finds fewer jobs than it
-// asked for. A slot it wins while fetching is kept for it until it asks again; were only
+// A queue has a backlog from when it asks for slots, other than to poll after finding
+// none, until a fetch finds fewer jobs than it asked for. A slot it wins while fetching is kept for it until it asks again; were only
 // the queues waiting at that moment considered, the one between fetches would lose every
 // slot freed meanwhile, and with jobs shorter than a fetch the weights would come to
 // nothing.
@@ -40,10 +40,13 @@ func newSlots(n int) *slots {
 }
 
 // acquire waits for up to want slots for r, and returns how many it got: at least one,
-// unless ctx is done first.
-func (s *slots) acquire(ctx context.Context, r *registration, want int) int {
+// unless ctx is done first. backlog says r expects jobs, so that slots freed while it
+// fetches are kept for it; a queue polling after an empty fetch does not.
+func (s *slots) acquire(ctx context.Context, r *registration, want int, backlog bool) int {
 	s.mu.Lock()
-	s.backlog[r] = true
+	if backlog {
+		s.backlog[r] = true
+	}
 	if n := min(s.kept[r], want); n > 0 {
 		s.kept[r] -= n
 		s.mu.Unlock()
@@ -93,10 +96,18 @@ func (s *slots) give(r *registration, n int) {
 func (s *slots) hand() {
 	for s.free > 0 {
 		var best *registration
-		for r, ok := range s.backlog {
-			if ok && s.running[r] < r.concurrency && (best == nil || s.before(r, best)) {
+		consider := func(r *registration) {
+			if s.running[r] < r.concurrency && (best == nil || s.before(r, best)) {
 				best = r
 			}
+		}
+		for r, ok := range s.backlog {
+			if ok {
+				consider(r)
+			}
+		}
+		for _, sw := range s.waiting {
+			consider(sw.r)
 		}
 		if best == nil {
 			break
