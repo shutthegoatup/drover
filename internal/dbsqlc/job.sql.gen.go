@@ -809,6 +809,81 @@ func (q *Queries) FailJobs(ctx context.Context, db DBTX, arg FailJobsParams) ([]
 	return items, nil
 }
 
+const findDuplicates = `-- name: FindDuplicates :many
+WITH input AS (
+    SELECT
+        generate_subscripts($1::uuid[], 1) AS ord,
+        unnest($1::uuid[]) AS id,
+        unnest($2::text[]) AS queue,
+        unnest($3::text[]) AS key,
+        unnest($4::boolean[]) AS has_slot,
+        unnest($5::timestamptz[]) AS unique_slot
+)
+SELECT
+    i.ord::integer AS ord,
+    coalesce(
+        (SELECT j.id FROM /* TEMPLATE: schema */job AS j WHERE j.id = i.id AND j.queue = i.queue),
+        (SELECT j.id FROM /* TEMPLATE: schema */job AS j
+            WHERE i.has_slot AND j.queue = i.queue AND j.key = i.key AND j.unique_slot = i.unique_slot
+                AND CASE j.unique_scope
+                    WHEN 'queued' THEN j.attempt = 0 AND j.state IN ('scheduled', 'available')
+                    WHEN 'unfinished' THEN j.state IN ('scheduled', 'available', 'running')
+                    WHEN 'period' THEN j.state <> 'cancelled'
+                END),
+        (SELECT j.id FROM /* TEMPLATE: schema */job AS j
+            WHERE NOT i.has_slot AND j.queue = i.queue AND j.key = i.key AND j.unique_slot IS NULL
+                AND CASE j.unique_scope
+                    WHEN 'queued' THEN j.attempt = 0 AND j.state IN ('scheduled', 'available')
+                    WHEN 'unfinished' THEN j.state IN ('scheduled', 'available', 'running')
+                    WHEN 'period' THEN j.state <> 'cancelled'
+                END),
+        '00000000-0000-0000-0000-000000000000'
+    )::uuid AS holder
+FROM input AS i
+ORDER BY i.ord
+`
+
+type FindDuplicatesParams struct {
+	ID         []uuid.UUID
+	Queue      []string
+	Key        []string
+	HasSlot    []bool
+	UniqueSlot []time.Time
+}
+
+type FindDuplicatesRow struct {
+	Ord    int32
+	Holder uuid.UUID
+}
+
+// The job in each duplicate's queue that took its place: the one with its id, or else the
+// one holding its key in job_unique. The slot comes from the insert, so both read one clock.
+func (q *Queries) FindDuplicates(ctx context.Context, db DBTX, arg FindDuplicatesParams) ([]FindDuplicatesRow, error) {
+	rows, err := db.Query(ctx, findDuplicates,
+		arg.ID,
+		arg.Queue,
+		arg.Key,
+		arg.HasSlot,
+		arg.UniqueSlot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FindDuplicatesRow
+	for rows.Next() {
+		var i FindDuplicatesRow
+		if err := rows.Scan(&i.Ord, &i.Holder); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const finishedDependenciesOfQueue = `-- name: FinishedDependenciesOfQueue :many
 SELECT DISTINCT d.depends_on_id::uuid
 FROM /* TEMPLATE: schema */job_dependency AS d
@@ -1022,8 +1097,10 @@ SELECT
     (q.name IS NOT NULL)::boolean AS queue_exists,
     (ins.id IS NOT NULL)::boolean AS inserted,
     coalesce(ins.state = 'cancelled', false)::boolean AS cancelled,
-    coalesce(t.missing, '00000000-0000-0000-0000-000000000000')::uuid AS missing_dependency
+    coalesce(t.missing, '00000000-0000-0000-0000-000000000000')::uuid AS missing_dependency,
+    coalesce(CASE WHEN i.unique_scope = 'period' THEN date_bin(i.unique_period, c.now, 'epoch') END, 'epoch')::timestamptz AS unique_slot
 FROM input AS i
+CROSS JOIN clock AS c
 LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
 LEFT JOIN inserted AS ins ON ins.id = i.id
 LEFT JOIN tally AS t ON t.job_id = i.id
@@ -1055,6 +1132,7 @@ type InsertDependentJobsRow struct {
 	Inserted          bool
 	Cancelled         bool
 	MissingDependency uuid.UUID
+	UniqueSlot        time.Time
 }
 
 // InsertJobs, for a batch in which some job depends on others: kept apart so that a
@@ -1095,6 +1173,7 @@ func (q *Queries) InsertDependentJobs(ctx context.Context, db DBTX, arg InsertDe
 			&i.Inserted,
 			&i.Cancelled,
 			&i.MissingDependency,
+			&i.UniqueSlot,
 		); err != nil {
 			return nil, err
 		}
@@ -1163,8 +1242,10 @@ inserted AS (
 SELECT
     i.id::uuid AS id,
     (q.name IS NOT NULL)::boolean AS queue_exists,
-    (ins.id IS NOT NULL)::boolean AS inserted
+    (ins.id IS NOT NULL)::boolean AS inserted,
+    coalesce(CASE WHEN i.unique_scope = 'period' THEN date_bin(i.unique_period, c.now, 'epoch') END, 'epoch')::timestamptz AS unique_slot
 FROM input AS i
+CROSS JOIN clock AS c
 LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
 LEFT JOIN inserted AS ins ON ins.id = i.id
 `
@@ -1189,6 +1270,7 @@ type InsertJobsRow struct {
 	ID          uuid.UUID
 	QueueExists bool
 	Inserted    bool
+	UniqueSlot  time.Time
 }
 
 // Every statement that reads the clock takes an optional now, which only tests set.
@@ -1215,7 +1297,12 @@ func (q *Queries) InsertJobs(ctx context.Context, db DBTX, arg InsertJobsParams)
 	var items []InsertJobsRow
 	for rows.Next() {
 		var i InsertJobsRow
-		if err := rows.Scan(&i.ID, &i.QueueExists, &i.Inserted); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.QueueExists,
+			&i.Inserted,
+			&i.UniqueSlot,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

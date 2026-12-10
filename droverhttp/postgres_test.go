@@ -212,7 +212,7 @@ func testSend(t *testing.T, c *drover.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []drover.Sent{{ID: parent, Duplicate: true}, {Duplicate: true}}; !slices.Equal(again, want) {
+	if want := []drover.Sent{{ID: parent, Duplicate: true}, {ID: keyed.ID, Duplicate: true}}; !slices.Equal(again, want) {
 		t.Errorf("sending duplicates = %+v, want %+v", again, want)
 	}
 	d, err := hc.Send(ctx, droverhttp.Message{Queue: "send", Data: 1, Debounce: "d", Delay: time.Hour})

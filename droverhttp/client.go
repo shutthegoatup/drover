@@ -287,9 +287,9 @@ const (
 	ScopeUnfinished Scope = Scope(wire.Unfinished)
 )
 
-// Send sends the jobs as drover.Client.SendMany does: all of them, or none. A duplicate
-// of a job that already had the id sent reports that id, where drover reports none. Once
-// the client has retried the request, though, it cannot tell such a job from one its own
+// Send sends the jobs as drover.Client.SendMany does: all of them, or none, each duplicate
+// reporting the job that took its place. Once the client has retried the request, though,
+// it cannot tell a duplicate of a job that already had the id sent from one its own
 // earlier try made, and reports it sent. A debounce is retried only when the server
 // refused it unseen, as a fetch is. A server older than sending answers 404 with
 // CodeNotFound; one that does not accept sends, with CodeUnsupported.

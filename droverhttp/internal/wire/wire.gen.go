@@ -271,7 +271,7 @@ type Sent struct {
 	// Duplicate No new job was added.
 	Duplicate bool `json:"duplicate"`
 
-	// ID The job the send left: the new one, the one a debounce replaced, or the one that already had the id sent. Absent for a duplicate of another job's key.
+	// ID The job the send left: the new one, the one a debounce replaced, the one that already had the id sent, or the one holding the key. Absent if that job is in another queue, or was gone by the time the server looked; servers before 0.3.0 leave it out for a duplicate of another job's key.
 	ID uuid.UUID `json:"id,omitempty,omitzero"`
 }
 

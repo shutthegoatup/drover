@@ -9,6 +9,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
 
@@ -122,8 +123,11 @@ func unique(key string, scope dbsqlc.UniqueScope, period time.Duration, debounce
 
 // Sent is the outcome of sending one job.
 type Sent struct {
-	// ID is the job's id. For a debounced send that replaced a waiting job, it is that
-	// job's id; for any other duplicate it is the zero UUID.
+	// ID is the job's id. For a duplicate it is the id of the job in the same queue that
+	// took its place: the one with the id sent, the one holding its key, or the waiting job
+	// a debounce replaced. It is the zero UUID if that job is gone, or finished and no longer
+	// holds the key, by the time drover looks, or if a debounce failed in the caller's
+	// transaction on an id already taken.
 	ID uuid.UUID
 	// Duplicate reports that no new job was created.
 	Duplicate bool
@@ -370,14 +374,49 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 		}
 	}
 	sent := make([]Sent, len(batch))
+	var dups []duplicate
 	for i, m := range batch {
-		if byID[m.opts.id].Inserted {
+		if r := byID[m.opts.id]; r.Inserted {
 			sent[i] = Sent{ID: m.opts.id}
 		} else {
 			sent[i] = Sent{Duplicate: true}
+			dups = append(dups, duplicate{index: i, msg: m, slot: r.UniqueSlot})
 		}
 	}
+	if err := c.findDuplicates(ctx, dups, sent); err != nil {
+		return nil, err
+	}
 	return sent, nil
+}
+
+type duplicate struct {
+	index int
+	msg   prepared
+	slot  time.Time
+}
+
+// findDuplicates sets the ID of each duplicate to that of the job that took its place, in a
+// statement of its own: the insert's snapshot cannot see a job committed while it ran.
+func (c *Client) findDuplicates(ctx context.Context, dups []duplicate, sent []Sent) error {
+	if len(dups) == 0 {
+		return nil
+	}
+	var arg dbsqlc.FindDuplicatesParams
+	for _, d := range dups {
+		arg.ID = append(arg.ID, d.msg.opts.id)
+		arg.Queue = append(arg.Queue, d.msg.queue)
+		arg.Key = append(arg.Key, d.msg.opts.key)
+		arg.HasSlot = append(arg.HasSlot, d.msg.opts.scope == dbsqlc.UniqueScopePeriod)
+		arg.UniqueSlot = append(arg.UniqueSlot, d.slot)
+	}
+	rows, err := c.queries.FindDuplicates(ctx, c.conn(), arg)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		sent[dups[r.Ord-1].index].ID = r.Holder
+	}
+	return nil
 }
 
 // insertRows inserts the batch with InsertJobs, unless a job in it depends on others.
@@ -392,7 +431,7 @@ func (c *Client) insertRows(ctx context.Context, db templated, arg dbsqlc.Insert
 	})
 	out := make([]dbsqlc.InsertDependentJobsRow, len(rows))
 	for i, r := range rows {
-		out[i] = dbsqlc.InsertDependentJobsRow{ID: r.ID, QueueExists: r.QueueExists, Inserted: r.Inserted}
+		out[i] = dbsqlc.InsertDependentJobsRow{ID: r.ID, QueueExists: r.QueueExists, Inserted: r.Inserted, UniqueSlot: r.UniqueSlot}
 	}
 	return out, err
 }
@@ -447,15 +486,21 @@ func (c *Client) debounce(ctx context.Context, m prepared, trace []byte) (Sent, 
 	})
 	switch {
 	case pgCode(err) == uniqueViolation:
-		// The key's conflict is handled in SQL; this is a job with the same id.
-		return Sent{Duplicate: true}, nil
+		// The key's conflict is handled in SQL; this is a job with the same id. In the
+		// caller's transaction the error aborted it, so nothing more can be asked.
+		if _, inTx := c.db.(pgx.Tx); inTx {
+			return Sent{Duplicate: true}, nil
+		}
 	case err != nil:
 		return Sent{}, err
 	case !r.QueueExists:
 		return Sent{}, fmt.Errorf("%w: %q", ErrQueueNotFound, m.queue)
 	case r.ID == o.id:
 		return Sent{ID: o.id}, nil
-	default:
+	case r.ID != uuid.UUID{}:
 		return Sent{ID: r.ID, Duplicate: true}, nil
 	}
+	sent := []Sent{{Duplicate: true}}
+	err = c.findDuplicates(ctx, []duplicate{{msg: m}}, sent)
+	return sent[0], err
 }
