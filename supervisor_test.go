@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -212,87 +213,126 @@ func TestScheduleRunOnStart(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		for _, s := range supervisors {
-			wg.Go(func() { runOnce(t, s) })
+			wg.Go(func() {
+				if err := s.RunOnce(ctx); err != nil {
+					t.Error(err)
+				}
+			})
 		}
 		wg.Wait()
 	}
-	ready := func() int {
-		t.Helper()
-		d, err := c.Depth(ctx, "q")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d.Available
-	}
 
 	put("0 * * * *")
-	if n := ready(); n != 1 {
+	if n := ready(t, c, "q"); n != 1 {
 		t.Fatalf("a new schedule that runs on start sent %d jobs, want 1", n)
 	}
 	put("0 * * * *")
-	if n := ready(); n != 1 {
+	if n := ready(t, c, "q"); n != 1 {
 		t.Fatalf("putting it again unchanged sent %d more jobs", n-1)
 	}
 	put("30 * * * *")
-	if n := ready(); n != 2 {
+	if n := ready(t, c, "q"); n != 2 {
 		t.Fatalf("changing its expression sent %d more jobs, want 1", n-1)
 	}
 	clock.Advance(time.Hour)
 	put("30 * * * *")
-	if n := ready(); n != 3 {
+	if n := ready(t, c, "q"); n != 3 {
 		t.Fatalf("its next time sent %d more jobs, want 1", n-2)
 	}
 }
 
-func TestScheduleJobOptions(t *testing.T) {
+func ready(t *testing.T, c *Client, queue string) int {
+	t.Helper()
+	d, err := c.Depth(t.Context(), queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d.Available
+}
+
+func TestScheduleMaxAttempts(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	s := NewSupervisor(c, SupervisorConfig{})
+	if err := c.PutSchedule(t.Context(), Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: 2}); err != nil {
+		t.Fatal(err)
+	}
+	runOnce(t, s)
+	clock.Advance(time.Minute)
+	runOnce(t, s)
+	if j := fetchOne(t, c, "q"); j.MaxAttempts != 2 || j.Key != "" {
+		t.Fatalf("scheduled job: MaxAttempts %d, key %q; want 2 and none", j.MaxAttempts, j.Key)
+	}
+}
+
+func TestScheduleUniqueWhileUnfinished(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{Lease: time.Hour})
-	s := NewSupervisor(c, SupervisorConfig{})
-	sched := Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: 2, UniqueWhileUnfinished: true}
-	if err := c.PutSchedule(ctx, sched); err != nil {
+	var fired []int
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+		if p.Pass == PassCron {
+			fired = append(fired, p.Rows)
+		}
+	}})
+	if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: "* * * * *", UniqueWhileUnfinished: true}); err != nil {
 		t.Fatal(err)
 	}
 	runOnce(t, s)
-
-	clock.Advance(time.Minute)
-	runOnce(t, s)
-	j := fetchOne(t, c, "q")
-	if j.MaxAttempts != 2 {
-		t.Errorf("scheduled job's MaxAttempts = %d, want 2", j.MaxAttempts)
+	tick := func() {
+		t.Helper()
+		clock.Advance(time.Minute)
+		fired = fired[:0]
+		runOnce(t, s)
 	}
-	clock.Advance(time.Minute)
-	runOnce(t, s)
-	if d, _ := c.Depth(ctx, "q"); d.Available != 0 {
-		t.Fatalf("fired while its last job ran: %d jobs ready", d.Available)
+
+	tick()
+	j := fetchOne(t, c, "q")
+	if j.MaxAttempts != 0 {
+		t.Errorf("scheduled job's MaxAttempts = %d, want the queue's", j.MaxAttempts)
+	}
+	tick()
+	if n := ready(t, c, "q"); n != 0 || !slices.Equal(fired, []int{0}) {
+		t.Fatalf("fired while its last job ran: %d jobs ready, cron pass counted %v", n, fired)
 	}
 	if err := c.Complete(ctx, j.Lease(), nil); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(time.Minute)
-	runOnce(t, s)
-	if d, _ := c.Depth(ctx, "q"); d.Available != 1 {
-		t.Fatalf("%d jobs ready once its last job finished, want 1", d.Available)
+	tick()
+	if n := ready(t, c, "q"); n != 1 || !slices.Equal(fired, []int{1}) {
+		t.Fatalf("once its last job finished: %d jobs ready, cron pass counted %v; want 1", n, fired)
 	}
+}
 
-	// Without the options, the next firing sends a plain job beside the waiting one.
-	sched.MaxAttempts, sched.UniqueWhileUnfinished = 0, false
-	if err := c.PutSchedule(ctx, sched); err != nil {
-		t.Fatal(err)
-	}
-	scheds, err := c.Schedules(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := scheds[0]; got.MaxAttempts != 0 || got.UniqueWhileUnfinished {
-		t.Fatalf("changing only the options did not change them: %+v", got)
-	}
-	clock.Advance(time.Minute)
-	runOnce(t, s)
-	jobs := fetch(t, c, "q", 10)
-	if len(jobs) != 2 || jobs[1].MaxAttempts != 0 || jobs[1].Key != "" {
-		t.Fatalf("after dropping the options: %d jobs, last %+v", len(jobs), jobs[len(jobs)-1])
+// Changing any one option of a schedule is stored.
+func TestPutScheduleStoresEachOption(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	base := Schedule{Name: "s", Queue: "q", Cron: "* * * * *"}
+	for _, change := range []func(*Schedule){
+		func(s *Schedule) { s.RunOnStart = true },
+		func(s *Schedule) { s.MaxAttempts = 3 },
+		func(s *Schedule) { s.UniqueWhileUnfinished = true },
+	} {
+		want := base
+		change(&want)
+		for _, s := range []Schedule{base, want} {
+			if err := c.PutSchedule(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		scheds, err := c.Schedules(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := scheds[0]
+		if got.RunOnStart != want.RunOnStart || got.MaxAttempts != want.MaxAttempts ||
+			got.UniqueWhileUnfinished != want.UniqueWhileUnfinished {
+			t.Errorf("put %+v, stored %+v", want, got)
+		}
 	}
 }
 
@@ -309,6 +349,7 @@ func TestPutScheduleRejects(t *testing.T) {
 		{"unknown zone", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", TimeZone: "Mars/Olympus", Data: data}},
 		{"never runs", Schedule{Name: "s", Queue: "q", Cron: "0 0 30 2 *", Data: data}},
 		{"bad data", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Data: json.RawMessage(`{`)}},
+		{"negative max attempts", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: -1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

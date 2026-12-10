@@ -25,14 +25,17 @@ type Schedule struct {
 
 	// RunOnStart fires the schedule as soon as a supervisor sees it start: when it is
 	// created, and when its expression or zone changes. Otherwise it first fires at its
-	// next time. Putting it again unchanged does not fire it.
+	// next time. Putting it again unchanged does not fire it. A supervisor older than this
+	// option that sees the start first skips the firing for good.
 	RunOnStart bool
 
 	// MaxAttempts overrides the queue's MaxAttempts for the jobs it sends.
 	MaxAttempts int
 
-	// UniqueWhileUnfinished skips a firing while the job the schedule last sent has not
-	// finished, so that a frequent schedule does not pile up jobs behind a slow worker.
+	// UniqueWhileUnfinished skips a firing while the job the schedule last sent to its
+	// queue has not finished, so that a frequent schedule does not pile up jobs behind a
+	// slow worker. Its jobs hold the dedupe key "drover:schedule:" and the schedule's name;
+	// keys with that prefix are drover's.
 	UniqueWhileUnfinished bool
 
 	// NextRunAt is when the schedule next fires; zero until the supervisor has worked it out.
