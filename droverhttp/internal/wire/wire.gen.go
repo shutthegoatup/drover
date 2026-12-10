@@ -25,11 +25,13 @@ const (
 	BadRequest    ProblemCode = "bad_request"
 	Forbidden     ProblemCode = "forbidden"
 	Internal      ProblemCode = "internal"
+	JobNotFound   ProblemCode = "job_not_found"
 	LeaseLost     ProblemCode = "lease_lost"
 	NotFound      ProblemCode = "not_found"
 	Overloaded    ProblemCode = "overloaded"
 	QueueNotFound ProblemCode = "queue_not_found"
 	TooLarge      ProblemCode = "too_large"
+	Unsupported   ProblemCode = "unsupported"
 )
 
 // Valid indicates whether the value is a known member of the ProblemCode enum.
@@ -41,6 +43,8 @@ func (e ProblemCode) Valid() bool {
 		return true
 	case Internal:
 		return true
+	case JobNotFound:
+		return true
 	case LeaseLost:
 		return true
 	case NotFound:
@@ -50,6 +54,29 @@ func (e ProblemCode) Valid() bool {
 	case QueueNotFound:
 		return true
 	case TooLarge:
+		return true
+	case Unsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for UniqueScope.
+const (
+	Period     UniqueScope = "period"
+	Queued     UniqueScope = "queued"
+	Unfinished UniqueScope = "unfinished"
+)
+
+// Valid indicates whether the value is a known member of the UniqueScope enum.
+func (e UniqueScope) Valid() bool {
+	switch e {
+	case Period:
+		return true
+	case Queued:
+		return true
+	case Unfinished:
 		return true
 	default:
 		return false
@@ -196,11 +223,78 @@ type ReleaseRequest struct {
 	DelayMS Millis  `json:"delay_ms,omitempty,omitzero"`
 }
 
+// SendJob A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job.
+type SendJob struct {
+	// AfterFinished Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.
+	AfterFinished []uuid.UUID `json:"after_finished,omitempty,omitzero"`
+
+	// Data Any JSON value.
+	Data AnyJSON `json:"data,omitzero"`
+
+	// Debounce A key: the send replaces the payload, priority and run time of the queue's unclaimed job with the key, or adds a new one.
+	Debounce string `json:"debounce,omitempty,omitzero"`
+	DelayMS  Millis `json:"delay_ms,omitempty,omitzero"`
+
+	// DependsOn Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.
+	DependsOn []uuid.UUID `json:"depends_on,omitempty,omitzero"`
+
+	// ID Chosen by the client; not the nil UUID. A job whose id exists already is a duplicate.
+	ID uuid.UUID `json:"id"`
+
+	// MaxAttempts Overrides the queue's.
+	MaxAttempts int `json:"max_attempts,omitempty,omitzero"`
+
+	// Priority Higher runs first. Default 0.
+	Priority int    `json:"priority,omitempty,omitzero"`
+	Queue    string `json:"queue"`
+
+	// RunAt When the job becomes ready.
+	RunAt time.Time `json:"run_at,omitempty,omitzero"`
+
+	// Unique Makes the job a duplicate of another holding the key: one sent in the same period, one not yet claimed, or one not yet finished.
+	Unique Unique `json:"unique,omitempty,omitzero"`
+}
+
+// SendRequest defines model for SendRequest.
+type SendRequest struct {
+	// Jobs A server may bound how many; droverhttp's default is 1,000.
+	Jobs []SendJob `json:"jobs"`
+}
+
+// SendResponse defines model for SendResponse.
+type SendResponse struct {
+	Jobs []Sent `json:"jobs"`
+}
+
+// Sent defines model for Sent.
+type Sent struct {
+	// Duplicate No new job was added.
+	Duplicate bool `json:"duplicate"`
+
+	// ID The job the send left: the new one, the one a debounce replaced, or the one that already had the id sent. Absent for a duplicate of another job's key.
+	ID uuid.UUID `json:"id,omitempty,omitzero"`
+}
+
+// Unique Makes the job a duplicate of another holding the key: one sent in the same period, one not yet claimed, or one not yet finished.
+type Unique struct {
+	Key string `json:"key"`
+
+	// PeriodMS Required for scope period, and only for it: the length of the fixed slots, counted from the Unix epoch, that a key holds for.
+	PeriodMS Millis      `json:"period_ms,omitempty,omitzero"`
+	Scope    UniqueScope `json:"scope"`
+}
+
+// UniqueScope defines model for Unique.Scope.
+type UniqueScope string
+
 // ID defines model for id.
 type ID = uuid.UUID
 
 // Queue defines model for queue.
 type Queue = string
+
+// SendJobsJSONRequestBody defines body for SendJobs for application/json ContentType.
+type SendJobsJSONRequestBody = SendRequest
 
 // ExtendLeasesJSONRequestBody defines body for ExtendLeases for application/json ContentType.
 type ExtendLeasesJSONRequestBody = ExtendRequest
@@ -294,6 +388,20 @@ func WithRequestEditorFn(fn RequestEditorFn) ClientOption {
 // The interface specification for the client above.
 type ClientInterface interface {
 
+	// SendJobsWithBody Add jobs to their queues, all of them or none.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /jobs (the `SendJobs` operationId).
+	SendJobsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SendJobs Add jobs to their queues, all of them or none.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /jobs (the `SendJobs` operationId).
+	SendJobs(ctx context.Context, body SendJobsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ExtendLeasesWithBody Renew leases, recording progress, and report which are still held.
 	//
 	// Takes any type of body and a specified content type.
@@ -382,6 +490,40 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /queues/{queue}/jobs/{id}/release (the `ReleaseJob` operationId).
 	ReleaseJob(ctx context.Context, queue Queue, id ID, body ReleaseJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+}
+
+// SendJobsWithBody Add jobs to their queues, all of them or none.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /jobs (the `SendJobs` operationId).
+func (c *Client) SendJobsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSendJobsRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SendJobs Add jobs to their queues, all of them or none.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /jobs (the `SendJobs` operationId).
+func (c *Client) SendJobs(ctx context.Context, body SendJobsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSendJobsRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
 }
 
 // ExtendLeasesWithBody Renew leases, recording progress, and report which are still held.
@@ -601,6 +743,46 @@ func (c *Client) ReleaseJob(ctx context.Context, queue Queue, id ID, body Releas
 		return nil, err
 	}
 	return c.Client.Do(req)
+}
+
+// NewSendJobsRequest calls the generic SendJobs builder with application/json body
+func NewSendJobsRequest(server string, body SendJobsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewSendJobsRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewSendJobsRequestWithBody constructs an http.Request for the SendJobs method, with any body, and a specified content type
+func NewSendJobsRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/jobs"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
 }
 
 // NewExtendLeasesRequest calls the generic ExtendLeases builder with application/json body
@@ -984,6 +1166,20 @@ func WithBaseURL(baseURL string) ClientOption {
 // ClientWithResponsesInterface is the interface specification for the client with responses above.
 type ClientWithResponsesInterface interface {
 
+	// SendJobsWithBodyWithResponse Add jobs to their queues, all of them or none.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /jobs (the `SendJobs` operationId).
+	SendJobsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SendJobsResponse, error)
+
+	// SendJobsWithResponse Add jobs to their queues, all of them or none.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /jobs (the `SendJobs` operationId).
+	SendJobsWithResponse(ctx context.Context, body SendJobsJSONRequestBody, reqEditors ...RequestEditorFn) (*SendJobsResponse, error)
+
 	// ExtendLeasesWithBodyWithResponse Renew leases, recording progress, and report which are still held.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -1074,6 +1270,89 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /queues/{queue}/jobs/{id}/release (the `ReleaseJob` operationId).
 	ReleaseJobWithResponse(ctx context.Context, queue Queue, id ID, body ReleaseJobJSONRequestBody, reqEditors ...RequestEditorFn) (*ReleaseJobResponse, error)
+}
+
+type SendJobsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *SendResponse
+	// ApplicationProblemJSON400 the response for an HTTP 400 `application/problem+json` response
+	ApplicationProblemJSON400 *Problem
+	// ApplicationProblemJSON403 the response for an HTTP 403 `application/problem+json` response
+	ApplicationProblemJSON403 *Problem
+	// ApplicationProblemJSON404 the response for an HTTP 404 `application/problem+json` response
+	ApplicationProblemJSON404 *Problem
+	// ApplicationProblemJSON413 the response for an HTTP 413 `application/problem+json` response
+	ApplicationProblemJSON413 *Problem
+	// ApplicationProblemJSON503 the response for an HTTP 503 `application/problem+json` response
+	ApplicationProblemJSON503 *Problem
+	// ApplicationProblemJSONDefault the response for an HTTP default `application/problem+json` response
+	ApplicationProblemJSONDefault *Problem
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r SendJobsResponse) GetJSON200() *SendResponse {
+	return r.JSON200
+}
+
+// GetApplicationProblemJSON400 returns the response for an HTTP 400 `application/problem+json` response
+func (r SendJobsResponse) GetApplicationProblemJSON400() *Problem {
+	return r.ApplicationProblemJSON400
+}
+
+// GetApplicationProblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
+func (r SendJobsResponse) GetApplicationProblemJSON403() *Problem {
+	return r.ApplicationProblemJSON403
+}
+
+// GetApplicationProblemJSON404 returns the response for an HTTP 404 `application/problem+json` response
+func (r SendJobsResponse) GetApplicationProblemJSON404() *Problem {
+	return r.ApplicationProblemJSON404
+}
+
+// GetApplicationProblemJSON413 returns the response for an HTTP 413 `application/problem+json` response
+func (r SendJobsResponse) GetApplicationProblemJSON413() *Problem {
+	return r.ApplicationProblemJSON413
+}
+
+// GetApplicationProblemJSON503 returns the response for an HTTP 503 `application/problem+json` response
+func (r SendJobsResponse) GetApplicationProblemJSON503() *Problem {
+	return r.ApplicationProblemJSON503
+}
+
+// GetApplicationProblemJSONDefault returns the response for an HTTP default `application/problem+json` response
+func (r SendJobsResponse) GetApplicationProblemJSONDefault() *Problem {
+	return r.ApplicationProblemJSONDefault
+}
+
+// GetBody returns the raw response body bytes
+func (r SendJobsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r SendJobsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r SendJobsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r SendJobsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
 }
 
 type ExtendLeasesResponse struct {
@@ -1566,6 +1845,32 @@ func (r ReleaseJobResponse) ContentType() string {
 	return ""
 }
 
+// SendJobsWithBodyWithResponse Add jobs to their queues, all of them or none.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /jobs (the `SendJobs` operationId).
+func (c *ClientWithResponses) SendJobsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SendJobsResponse, error) {
+	rsp, err := c.SendJobsWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSendJobsResponse(rsp)
+}
+
+// SendJobsWithResponse Add jobs to their queues, all of them or none.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /jobs (the `SendJobs` operationId).
+func (c *ClientWithResponses) SendJobsWithResponse(ctx context.Context, body SendJobsJSONRequestBody, reqEditors ...RequestEditorFn) (*SendJobsResponse, error) {
+	rsp, err := c.SendJobs(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSendJobsResponse(rsp)
+}
+
 // ExtendLeasesWithBodyWithResponse Renew leases, recording progress, and report which are still held.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -1733,6 +2038,74 @@ func (c *ClientWithResponses) ReleaseJobWithResponse(ctx context.Context, queue 
 		return nil, err
 	}
 	return ParseReleaseJobResponse(rsp)
+}
+
+// ParseSendJobsResponse parses an HTTP response from a SendJobsWithResponse call
+func ParseSendJobsResponse(rsp *http.Response) (*SendJobsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &SendJobsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest SendResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationProblemJSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationProblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationProblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationProblemJSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationProblemJSON503 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && true:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationProblemJSONDefault = &dest
+
+	}
+
+	return response, nil
 }
 
 // ParseExtendLeasesResponse parses an HTTP response from a ExtendLeasesWithResponse call
@@ -2134,6 +2507,9 @@ func ParseReleaseJobResponse(rsp *http.Response) (*ReleaseJobResponse, error) {
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
+	// SendJobs Add jobs to their queues, all of them or none.
+	// (POST /jobs)
+	SendJobs(w http.ResponseWriter, r *http.Request)
 	// ExtendLeases Renew leases, recording progress, and report which are still held.
 	// (POST /leases/extend)
 	ExtendLeases(w http.ResponseWriter, r *http.Request)
@@ -2165,6 +2541,20 @@ type ServerInterfaceWrapper struct {
 }
 
 type MiddlewareFunc func(http.Handler) http.Handler
+
+// SendJobs operation middleware
+func (siw *ServerInterfaceWrapper) SendJobs(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.SendJobs(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
 
 // ExtendLeases operation middleware
 func (siw *ServerInterfaceWrapper) ExtendLeases(w http.ResponseWriter, r *http.Request) {
@@ -2492,6 +2882,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 		ErrorHandlerFunc:   options.ErrorHandlerFunc,
 	}
 
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/jobs", wrapper.SendJobs)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/leases/extend", wrapper.ExtendLeases)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/queues/{queue}/depth", wrapper.QueueDepth)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/queues/{queue}/fetch", wrapper.FetchJobs)
@@ -2504,6 +2895,117 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 }
 
 type ProblemApplicationProblemPlusJSONResponse Problem
+
+type SendJobsRequestObject struct {
+	Body *SendJobsJSONRequestBody
+}
+
+type SendJobsResponseObject interface {
+	VisitSendJobsResponse(w http.ResponseWriter) error
+}
+
+type SendJobs200JSONResponse SendResponse
+
+func (response SendJobs200JSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SendJobs400ApplicationProblemPlusJSONResponse struct {
+	ProblemApplicationProblemPlusJSONResponse
+}
+
+func (response SendJobs400ApplicationProblemPlusJSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ProblemApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SendJobs403ApplicationProblemPlusJSONResponse Problem
+
+func (response SendJobs403ApplicationProblemPlusJSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SendJobs404ApplicationProblemPlusJSONResponse Problem
+
+func (response SendJobs404ApplicationProblemPlusJSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SendJobs413ApplicationProblemPlusJSONResponse Problem
+
+func (response SendJobs413ApplicationProblemPlusJSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SendJobs503ApplicationProblemPlusJSONResponse Problem
+
+func (response SendJobs503ApplicationProblemPlusJSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SendJobsdefaultApplicationProblemPlusJSONResponse struct {
+	Body       Problem
+	StatusCode int
+}
+
+func (response SendJobsdefaultApplicationProblemPlusJSONResponse) VisitSendJobsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(response.StatusCode)
+	_, err := buf.WriteTo(w)
+	return err
+}
 
 type ExtendLeasesRequestObject struct {
 	Body *ExtendLeasesJSONRequestBody
@@ -3143,6 +3645,9 @@ func (response ReleaseJobdefaultApplicationProblemPlusJSONResponse) VisitRelease
 
 // StrictServerInterface represents all server handlers.
 type StrictServerInterface interface {
+	// SendJobs Add jobs to their queues, all of them or none.
+	// (POST /jobs)
+	SendJobs(ctx context.Context, request SendJobsRequestObject) (SendJobsResponseObject, error)
 	// ExtendLeases Renew leases, recording progress, and report which are still held.
 	// (POST /leases/extend)
 	ExtendLeases(ctx context.Context, request ExtendLeasesRequestObject) (ExtendLeasesResponseObject, error)
@@ -3206,6 +3711,37 @@ type strictHandler struct {
 	ssi         StrictServerInterface
 	middlewares []StrictMiddlewareFunc
 	options     StrictHTTPServerOptions
+}
+
+// SendJobs operation middleware
+func (sh *strictHandler) SendJobs(w http.ResponseWriter, r *http.Request) {
+	var request SendJobsRequestObject
+
+	var body SendJobsJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.SendJobs(ctx, request.(SendJobsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "SendJobs")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(SendJobsResponseObject); ok {
+		if err := validResponse.VisitSendJobsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
 }
 
 // ExtendLeases operation middleware

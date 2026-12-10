@@ -144,11 +144,12 @@ func (c *Client) Send(ctx context.Context, queue string, data any, opts ...SendO
 	}
 	trace := c.traceOf(ctx)
 	if m.opts.debounce {
-		return c.debounce(ctx, m, trace)
+		sent, err := c.debounce(ctx, m, trace)
+		return sent, refused(err)
 	}
 	sent, err := c.insert(ctx, []prepared{m}, trace)
 	if err != nil {
-		return Sent{}, err
+		return Sent{}, refused(err)
 	}
 	return sent[0], nil
 }
@@ -168,10 +169,10 @@ func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) 
 			return nil, err
 		}
 		if m.opts.debounce {
-			return nil, errors.New("drover: SendMany cannot debounce; use Send")
+			return nil, invalidf("drover: SendMany cannot debounce; use Send")
 		}
 		if byID[m.opts.id] != nil {
-			return nil, fmt.Errorf("drover: id %s is sent twice", m.opts.id)
+			return nil, invalidf("drover: id %s is sent twice", m.opts.id)
 		}
 		batch[i] = m
 		byID[m.opts.id] = &batch[i]
@@ -179,7 +180,8 @@ func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) 
 	if err := checkBatchDeps(batch, byID); err != nil {
 		return nil, err
 	}
-	return c.insert(ctx, batch, c.traceOf(ctx))
+	sent, err := c.insert(ctx, batch, c.traceOf(ctx))
+	return sent, refused(err)
 }
 
 // checkBatchDeps refuses dependencies within a batch that could never be met: on a job
@@ -188,7 +190,7 @@ func checkBatchDeps(batch []prepared, byID map[uuid.UUID]*prepared) error {
 	for _, m := range batch {
 		for _, d := range m.opts.deps {
 			if p := byID[d.id]; p != nil && p.opts.key != "" {
-				return fmt.Errorf("drover: job %s depends on job %s in the same batch, which holds a dedupe key", m.opts.id, d.id)
+				return invalidf("drover: job %s depends on job %s in the same batch, which holds a dedupe key", m.opts.id, d.id)
 			}
 		}
 	}
@@ -202,7 +204,7 @@ func checkBatchDeps(batch []prepared, byID map[uuid.UUID]*prepared) error {
 	visit = func(id uuid.UUID) error {
 		switch mark[id] {
 		case visiting:
-			return fmt.Errorf("drover: job %s depends on itself through jobs in the same batch", id)
+			return invalidf("drover: job %s depends on itself through jobs in the same batch", id)
 		case done:
 			return nil
 		}
@@ -233,7 +235,7 @@ type prepared struct {
 
 func (c *Client) message(msg Message) (prepared, error) {
 	if msg.Queue == "" {
-		return prepared{}, errors.New("drover: empty queue name")
+		return prepared{}, invalidf("drover: empty queue name")
 	}
 	var o sendOptions
 	for _, opt := range msg.Options {
@@ -241,15 +243,15 @@ func (c *Client) message(msg Message) (prepared, error) {
 	}
 	switch {
 	case o.priority < math.MinInt32 || o.priority > math.MaxInt32:
-		return prepared{}, fmt.Errorf("drover: priority %d out of range", o.priority)
+		return prepared{}, invalidf("drover: priority %d out of range", o.priority)
 	case o.maxAttempts < 0 || o.maxAttempts > math.MaxInt32:
-		return prepared{}, fmt.Errorf("drover: MaxAttempts %d out of range", o.maxAttempts)
+		return prepared{}, invalidf("drover: MaxAttempts %d out of range", o.maxAttempts)
 	case o.scope != "" && o.key == "":
-		return prepared{}, errors.New("drover: empty dedupe key")
+		return prepared{}, invalidf("drover: empty dedupe key")
 	case o.scope == dbsqlc.UniqueScopePeriod && o.period <= 0:
-		return prepared{}, errors.New("drover: UniqueFor needs a positive period")
+		return prepared{}, invalidf("drover: UniqueFor needs a positive period")
 	case len(o.deps) > 0 && o.key != "":
-		return prepared{}, errors.New("drover: a job that depends on others cannot hold a dedupe key")
+		return prepared{}, invalidf("drover: a job that depends on others cannot hold a dedupe key")
 	}
 	if o.id == (uuid.UUID{}) {
 		o.id = uuid.NewV7()
@@ -261,7 +263,7 @@ func (c *Client) message(msg Message) (prepared, error) {
 	o.deps = deps
 	data, err := encode(msg.Data)
 	if err != nil {
-		return prepared{}, fmt.Errorf("drover: encoding data for %q: %w", msg.Queue, err)
+		return prepared{}, invalidf("drover: encoding data for %q: %w", msg.Queue, err)
 	}
 	return prepared{queue: msg.Queue, data: data, opts: o}, nil
 }
@@ -273,9 +275,9 @@ func mergeDeps(self uuid.UUID, deps []dependency) ([]dependency, error) {
 	for _, d := range deps {
 		switch i, seen := at[d.id]; {
 		case d.id == self:
-			return nil, fmt.Errorf("drover: job %s depends on itself", self)
+			return nil, invalidf("drover: job %s depends on itself", self)
 		case d.id == (uuid.UUID{}):
-			return nil, errors.New("drover: depends on the zero id")
+			return nil, invalidf("drover: depends on the zero id")
 		case seen:
 			out[i].required = out[i].required || d.required
 		default:

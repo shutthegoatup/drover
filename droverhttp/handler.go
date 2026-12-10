@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"uuid"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
@@ -26,6 +27,15 @@ type Backend interface {
 	Depth(ctx context.Context, queue string) (drover.Depth, error)
 }
 
+// Sender is what a Backend also implements to accept sends, as a *drover.Client does. Unless
+// HandlerConfig.Send is set and the Backend is a Sender, the Handler answers a send 404,
+// with code unsupported.
+type Sender interface {
+	Send(ctx context.Context, queue string, data any, opts ...drover.SendOption) (drover.Sent, error)
+	SendMany(ctx context.Context, msgs ...drover.Message) ([]drover.Sent, error)
+	GetJob(ctx context.Context, id uuid.UUID) (*drover.RawJob, error)
+}
+
 // Op names an operation, for Authorize.
 type Op string
 
@@ -37,6 +47,7 @@ const (
 	OpRelease  Op = "release"
 	OpCancel   Op = "cancel"
 	OpDepth    Op = "depth"
+	OpSend     Op = "send"
 )
 
 var ops = map[string]Op{
@@ -47,6 +58,7 @@ var ops = map[string]Op{
 	"ReleaseJob":   OpRelease,
 	"CancelJob":    OpCancel,
 	"QueueDepth":   OpDepth,
+	"SendJobs":     OpSend,
 }
 
 // HandlerConfig configures a Handler. The zero value is ready to use, and authorizes every
@@ -65,6 +77,13 @@ type HandlerConfig struct {
 
 	// MaxLeases bounds the leases in one extend. Default 10,000.
 	MaxLeases int
+
+	// Send makes the Handler accept sends, if its Backend is a Sender. Authorize then sees
+	// OpSend, for each queue a send names.
+	Send bool
+
+	// MaxSend bounds the jobs in one send. Default 1,000.
+	MaxSend int
 
 	// MaxBodyBytes bounds a request body. Default 16 MiB.
 	MaxBodyBytes int64
@@ -88,6 +107,9 @@ func NewHandler(b Backend, cfg HandlerConfig) http.Handler {
 	}
 	if cfg.MaxLeases <= 0 {
 		cfg.MaxLeases = 10000
+	}
+	if cfg.MaxSend <= 0 {
+		cfg.MaxSend = 1000
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 16 << 20
@@ -144,25 +166,39 @@ func (h *handler) authorize(next wire.StrictHandlerFunc, operationID string) wir
 		if h.cfg.Authorize == nil {
 			return next(ctx, w, r, req)
 		}
-		ext, ok := req.(wire.ExtendLeasesRequestObject)
-		if !ok {
-			if err := h.cfg.Authorize(r, r.PathValue("queue"), op); err != nil {
-				return nil, &problem{http.StatusForbidden, wire.Forbidden, err.Error()}
-			}
-			return next(ctx, w, r, req)
-		}
-		seen := map[string]bool{}
-		for _, l := range ext.Body.Leases {
-			if seen[l.Queue] {
-				continue
-			}
-			seen[l.Queue] = true
-			if err := h.cfg.Authorize(r, l.Queue, op); err != nil {
+		for _, q := range queuesOf(r, req) {
+			if err := h.cfg.Authorize(r, q, op); err != nil {
 				return nil, &problem{http.StatusForbidden, wire.Forbidden, err.Error()}
 			}
 		}
 		return next(ctx, w, r, req)
 	}
+}
+
+// queuesOf returns the distinct queues a request acts on.
+func queuesOf(r *http.Request, req any) []string {
+	var named []string
+	switch req := req.(type) {
+	case wire.ExtendLeasesRequestObject:
+		for _, l := range req.Body.Leases {
+			named = append(named, l.Queue)
+		}
+	case wire.SendJobsRequestObject:
+		for _, j := range req.Body.Jobs {
+			named = append(named, j.Queue)
+		}
+	default:
+		return []string{r.PathValue("queue")}
+	}
+	seen := map[string]bool{}
+	var queues []string
+	for _, q := range named {
+		if !seen[q] {
+			seen[q] = true
+			queues = append(queues, q)
+		}
+	}
+	return queues
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
@@ -175,8 +211,12 @@ func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		writeProblem(w, http.StatusServiceUnavailable, wire.Overloaded, "the request ran out of time")
 	case errors.As(err, &p):
 		writeProblem(w, p.status, p.code, p.detail)
+	case errors.Is(err, drover.ErrInvalid):
+		writeProblem(w, http.StatusBadRequest, wire.BadRequest, err.Error())
 	case errors.Is(err, drover.ErrQueueNotFound):
 		writeProblem(w, http.StatusNotFound, wire.QueueNotFound, err.Error())
+	case errors.Is(err, drover.ErrJobNotFound):
+		writeProblem(w, http.StatusNotFound, wire.JobNotFound, err.Error())
 	case errors.Is(err, drover.ErrLeaseLost):
 		writeProblem(w, http.StatusConflict, wire.LeaseLost, err.Error())
 	default:
@@ -257,9 +297,15 @@ func validate(r *http.Request, rt specRoute) error {
 	if len(body) > 0 && !json.Valid(body) {
 		return errors.New("the body is not one JSON value")
 	}
+	if hasNUL(body) {
+		return errNUL
+	}
 	params := make(map[string]string, len(rt.pathParams))
 	for _, name := range rt.pathParams {
 		params[name] = r.PathValue(name)
+		if strings.IndexByte(params[name], 0) >= 0 {
+			return errNUL
+		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	err = openapi3filter.ValidateRequest(r.Context(), &openapi3filter.RequestValidationInput{
@@ -271,6 +317,26 @@ func validate(r *http.Request, rt specRoute) error {
 		return fmt.Errorf("/%s: %s", strings.Join(se.JSONPointer(), "/"), se.Reason)
 	}
 	return err
+}
+
+var errNUL = errors.New("a string holds U+0000, which Postgres cannot store")
+
+// hasNUL reports whether a string in the JSON value holds U+0000.
+func hasNUL(body []byte) bool {
+	if !bytes.Contains(body, []byte(`\u0000`)) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if s, ok := tok.(string); ok && strings.IndexByte(s, 0) >= 0 {
+			return true
+		}
+	}
 }
 
 // server implements the generated strict server over the backend.
@@ -358,4 +424,97 @@ func (s server) QueueDepth(ctx context.Context, req wire.QueueDepthRequestObject
 		return nil, err
 	}
 	return wire.QueueDepth200JSONResponse{Available: d.Available, Running: d.Running}, nil
+}
+
+func (s server) SendJobs(ctx context.Context, req wire.SendJobsRequestObject) (wire.SendJobsResponseObject, error) {
+	snd, ok := s.h.b.(Sender)
+	if !ok || !s.h.cfg.Send {
+		return nil, &problem{http.StatusNotFound, wire.Unsupported, "this server does not accept sends"}
+	}
+	jobs := req.Body.Jobs
+	if len(jobs) > s.h.cfg.MaxSend {
+		return nil, &problem{http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("at most %d jobs", s.h.cfg.MaxSend)}
+	}
+	msgs := make([]drover.Message, len(jobs))
+	for i, j := range jobs {
+		opts, err := sendOptions(j)
+		if err != nil {
+			return nil, &problem{http.StatusBadRequest, wire.BadRequest, fmt.Sprintf("/jobs/%d: %v", i, err)}
+		}
+		msgs[i] = drover.Message{Queue: j.Queue, Data: j.Data, Options: opts}
+	}
+	var sent []drover.Sent
+	if len(msgs) == 1 {
+		one, err := snd.Send(ctx, msgs[0].Queue, msgs[0].Data, msgs[0].Options...)
+		if err != nil {
+			return nil, err
+		}
+		sent = []drover.Sent{one}
+	} else {
+		var err error
+		if sent, err = snd.SendMany(ctx, msgs...); err != nil {
+			return nil, err
+		}
+	}
+	resp := wire.SendJobs200JSONResponse{Jobs: make([]wire.Sent, len(sent))}
+	for i, r := range sent {
+		id := r.ID
+		if r.Duplicate && id == (uuid.UUID{}) {
+			// The job holding the id may be this send's own, made by a try whose answer the
+			// client lost.
+			j, err := snd.GetJob(ctx, jobs[i].ID)
+			switch {
+			case err == nil && j.Queue == jobs[i].Queue:
+				id = j.ID
+			case err != nil && !errors.Is(err, drover.ErrJobNotFound):
+				return nil, err
+			}
+		}
+		resp.Jobs[i] = wire.Sent{ID: id, Duplicate: r.Duplicate}
+	}
+	return resp, nil
+}
+
+func sendOptions(j wire.SendJob) ([]drover.SendOption, error) {
+	if j.ID == (uuid.UUID{}) {
+		return nil, errors.New("the id is the nil UUID")
+	}
+	opts := []drover.SendOption{drover.ID(j.ID), drover.Priority(j.Priority)}
+	switch {
+	case !j.RunAt.IsZero() && j.DelayMS > 0:
+		return nil, errors.New("run_at and delay_ms exclude each other")
+	case !j.RunAt.IsZero():
+		opts = append(opts, drover.At(j.RunAt))
+	case j.DelayMS > 0:
+		opts = append(opts, drover.After(duration(j.DelayMS)))
+	}
+	if j.MaxAttempts > 0 {
+		opts = append(opts, drover.MaxAttempts(j.MaxAttempts))
+	}
+	if u := j.Unique; u.Key != "" {
+		if j.Debounce != "" {
+			return nil, errors.New("unique and debounce exclude each other")
+		}
+		if u.Scope != wire.Period && u.PeriodMS > 0 {
+			return nil, fmt.Errorf("period_ms is only for scope %s", wire.Period)
+		}
+		switch u.Scope {
+		case wire.Period:
+			opts = append(opts, drover.UniqueFor(u.Key, duration(u.PeriodMS)))
+		case wire.Queued:
+			opts = append(opts, drover.UniqueWhileQueued(u.Key))
+		case wire.Unfinished:
+			opts = append(opts, drover.UniqueWhileUnfinished(u.Key))
+		}
+	}
+	if j.Debounce != "" {
+		opts = append(opts, drover.Debounce(j.Debounce))
+	}
+	if len(j.DependsOn) > 0 {
+		opts = append(opts, drover.DependsOn(j.DependsOn...))
+	}
+	if len(j.AfterFinished) > 0 {
+		opts = append(opts, drover.AfterFinished(j.AfterFinished...))
+	}
+	return opts, nil
 }

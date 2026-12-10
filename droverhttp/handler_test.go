@@ -88,7 +88,15 @@ func TestAuthorize(t *testing.T) {
 	if !errors.As(err, &herr) || herr.Status != http.StatusForbidden {
 		t.Fatalf("extend naming a forbidden queue: err = %v", err)
 	}
-	want := "open:fetch,secret:fetch,open:extend,secret:extend"
+	_, err = c.Send(t.Context(), droverhttp.Message{Queue: "open"}, droverhttp.Message{Queue: "secret"}, droverhttp.Message{Queue: "open"})
+	if !errors.As(err, &herr) || herr.Status != http.StatusForbidden {
+		t.Fatalf("send naming a forbidden queue: err = %v", err)
+	}
+	_, err = c.Send(t.Context(), droverhttp.Message{Queue: "open"})
+	if !errors.As(err, &herr) || herr.Status != http.StatusNotFound || herr.Code != droverhttp.CodeUnsupported {
+		t.Fatalf("send to a backend that cannot: err = %v, want 404 unsupported", err)
+	}
+	want := "open:fetch,secret:fetch,open:extend,secret:extend,open:send,secret:send,open:send"
 	if got := strings.Join(seen, ","); got != want {
 		t.Errorf("authorized %s, want %s", got, want)
 	}

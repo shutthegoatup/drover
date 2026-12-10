@@ -2,6 +2,7 @@ package drover
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -44,7 +45,30 @@ var (
 	ErrSchemaVersion = errors.New("drover: the schema is newer than this version of drover")
 	// ErrSchemaBehind reports, from CheckSchema, a schema missing steps this drover needs.
 	ErrSchemaBehind = errors.New("drover: the schema is older than this version of drover")
+
+	// ErrInvalid reports a call that could never succeed as made, such as a job Send or
+	// SendMany refuses: the caller's mistake, not the database's.
+	ErrInvalid = errors.New("drover: invalid argument")
 )
+
+// invalidError keeps its cause's message and adds ErrInvalid to its chain.
+type invalidError struct{ err error }
+
+func (e invalidError) Error() string   { return e.err.Error() }
+func (e invalidError) Unwrap() []error { return []error{ErrInvalid, e.err} }
+
+func invalidf(format string, args ...any) error {
+	return invalidError{fmt.Errorf(format, args...)}
+}
+
+// refused marks as ErrInvalid an error of Postgres refusing the values it was given, such
+// as JSON it cannot store or a key too long for its index.
+func refused(err error) error {
+	if code := pgCode(err); strings.HasPrefix(code, "22") || code == programLimitExceeded {
+		return invalidError{err}
+	}
+	return err
+}
 
 func pgCode(err error) string {
 	var pgErr *pgconn.PgError
@@ -62,6 +86,7 @@ const (
 	serializationFailure = "40001"
 	internalError        = "XX000"
 	inFailedTransaction  = "25P02"
+	programLimitExceeded = "54000"
 )
 
 // raced reports a transaction that failed uncommitted because it raced another, so that

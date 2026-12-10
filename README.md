@@ -97,6 +97,17 @@ w := drover.NewWorker(hc, drover.WorkerConfig{})
 
 A worker over HTTP runs no supervisor: the host serving the protocol runs one.
 
+Services can send jobs over HTTP too, with the same options as `SendMany`, once the handler
+allows it with `HandlerConfig{Send: true}`:
+
+```go
+sent, err := hc.Send(ctx, droverhttp.Message{Queue: "emails", Data: email, Delay: time.Minute})
+```
+
+The client picks each job's id before the first try, so a send it retries after losing the
+answer cannot add a job twice. `HandlerConfig.Authorize` sees each queue a send names, with
+`OpSend`, but not the queues of the jobs it depends on.
+
 The protocol is specified in [`droverhttp/openapi.json`](droverhttp/openapi.json), which
 also documents the lease lifecycle for clients in other languages. A server that implements
 it some other way can prove it conforms with `droverhttptest.TestProtocol`.

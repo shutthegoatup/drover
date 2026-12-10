@@ -2,12 +2,12 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
     },
-    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, not_found, too_large, forbidden, queue_not_found, lease_lost, overloaded or internal. Clients may retry every request after a network error, a 5xx or a 429, honouring Retry-After, except fetch: a fetch is retried only after a 503 with code overloaded, which the server sends before it claims any job."
+    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, not_found, too_large, forbidden, unsupported, queue_not_found, job_not_found, lease_lost, overloaded or internal. Clients may retry every request after a network error, a 5xx or a 429, honouring Retry-After, except fetch: a fetch is retried only after a 503 with code overloaded, which the server sends before it claims any job.\n\nA send adds jobs, all of them or none. The client chooses each job's id, so a repeated send finds the jobs its first try made and adds none. A server that does not accept sends answers 404 with code unsupported, and one older than sending with code not_found.\n\nNo string may hold U+0000, which Postgres cannot store; a request with one is a bad request, as is a send with data or a key Postgres refuses to store."
   },
   "paths": {
     "/queues/{queue}/fetch": {
@@ -298,6 +298,52 @@
             "$ref": "#/components/responses/Problem"
           },
           "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/jobs": {
+      "post": {
+        "operationId": "sendJobs",
+        "summary": "Add jobs to their queues, all of them or none.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What became of each job, in the order sent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -661,11 +707,152 @@
               "too_large",
               "not_found",
               "forbidden",
+              "unsupported",
               "queue_not_found",
+              "job_not_found",
               "lease_lost",
               "overloaded",
               "internal"
             ]
+          }
+        }
+      },
+      "SendRequest": {
+        "type": "object",
+        "required": [
+          "jobs"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/SendJob"
+            },
+            "description": "A server may bound how many; droverhttp's default is 1,000."
+          }
+        }
+      },
+      "SendJob": {
+        "type": "object",
+        "description": "A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job.",
+        "required": [
+          "queue",
+          "id"
+        ],
+        "properties": {
+          "queue": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Chosen by the client; not the nil UUID. A job whose id exists already is a duplicate."
+          },
+          "data": {
+            "$ref": "#/components/schemas/AnyJSON"
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": -2147483648,
+            "maximum": 2147483647,
+            "description": "Higher runs first. Default 0."
+          },
+          "max_attempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Overrides the queue's."
+          },
+          "run_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the job becomes ready."
+          },
+          "delay_ms": {
+            "$ref": "#/components/schemas/Millis"
+          },
+          "unique": {
+            "$ref": "#/components/schemas/Unique"
+          },
+          "debounce": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A key: the send replaces the payload, priority and run time of the queue's unclaimed job with the key, or adds a new one."
+          },
+          "depends_on": {
+            "type": "array",
+            "description": "Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "after_finished": {
+            "type": "array",
+            "description": "Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      },
+      "Unique": {
+        "type": "object",
+        "description": "Makes the job a duplicate of another holding the key: one sent in the same period, one not yet claimed, or one not yet finished.",
+        "required": [
+          "key",
+          "scope"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "period",
+              "queued",
+              "unfinished"
+            ]
+          },
+          "period_ms": {
+            "$ref": "#/components/schemas/Millis",
+            "description": "Required for scope period, and only for it: the length of the fixed slots, counted from the Unix epoch, that a key holds for."
+          }
+        }
+      },
+      "SendResponse": {
+        "type": "object",
+        "required": [
+          "jobs"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Sent"
+            }
+          }
+        }
+      },
+      "Sent": {
+        "type": "object",
+        "required": [
+          "duplicate"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The job the send left: the new one, the one a debounce replaced, or the one that already had the id sent. Absent for a duplicate of another job's key."
+          },
+          "duplicate": {
+            "type": "boolean",
+            "description": "No new job was added."
           }
         }
       }
