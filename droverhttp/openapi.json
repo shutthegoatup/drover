@@ -352,7 +352,8 @@
       "Millis": {
         "type": "integer",
         "format": "int64",
-        "minimum": 0
+        "minimum": 0,
+        "maximum": 8796093022208
       },
       "AnyJSON": {
         "description": "Any JSON value.",

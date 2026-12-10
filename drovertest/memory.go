@@ -38,7 +38,7 @@ type outcome struct {
 	settle  string
 }
 
-// MemoryConfig configures a Memory.
+// MemoryConfig configures a Memory. The zero value is ready to use.
 type MemoryConfig struct {
 	// Lease is every queue's lease. Default 1m.
 	Lease time.Duration
@@ -77,7 +77,8 @@ func (m *Memory) exists(queue string) error {
 
 var _ drover.Transport = (*Memory)(nil)
 
-// Add queues a ready job and returns its id. Data is encoded as JSON.
+// Add queues a ready job and returns its id. Data is encoded as JSON; Add panics if it
+// cannot be.
 func (m *Memory) Add(queue string, data any) uuid.UUID {
 	raw, err := json.Marshal(data)
 	if err != nil {

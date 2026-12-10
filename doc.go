@@ -10,7 +10,8 @@
 //
 // A [Supervisor] must run somewhere against the same schema. It makes deferred and
 // retrying jobs ready, fails attempts whose lease ran out, fires schedules and deletes
-// finished jobs past their queue's retention.
+// finished jobs past their queue's retention. A [Worker] on a [Client] runs one unless
+// [WorkerConfig].NoSupervisor is set; supervisors on one schema share the work safely.
 //
 // Every statement's cost depends on the rows it touches, not on the size of the job table.
 package drover

@@ -35,7 +35,7 @@ type Protocol struct {
 // matches the spec's schema. Its subtests share p's queue, so they run in sequence.
 func TestProtocol(t *testing.T, p Protocol) {
 	t.Helper()
-	spec, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec)
+	spec, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}

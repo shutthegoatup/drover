@@ -70,7 +70,8 @@ type WorkerConfig struct {
 }
 
 // Worker fetches jobs from its queues and runs their handlers, renewing each job's lease
-// while its handler runs. Register handlers with Handle or Work, then call Run.
+// while its handler runs. Register handlers with Handle or Work, then call Run. A Worker on
+// a *Client also runs a Supervisor, unless WorkerConfig.NoSupervisor is set.
 type Worker struct {
 	t       Transport
 	cfg     WorkerConfig
