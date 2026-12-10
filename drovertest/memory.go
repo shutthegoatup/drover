@@ -242,7 +242,7 @@ func (m *Memory) settle(l drover.Lease, name string, apply func(*drover.RawJob))
 	m.outcomes[l.ID] = outcome{l.Attempt, name}
 	apply(j)
 	if j.State.Finished() {
-		m.finished(j, time.Now())
+		m.finished([]*drover.RawJob{j}, time.Now())
 	}
 	return nil
 }

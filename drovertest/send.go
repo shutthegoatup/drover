@@ -1,6 +1,7 @@
 package drovertest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -76,44 +77,45 @@ func (m *Memory) send(msgs []sendspec.Message) ([]drover.Sent, error) {
 	}
 	now := time.Now()
 	sent := make([]drover.Sent, len(msgs))
-	var cancelled []uuid.UUID
+	var cancelled []*drover.RawJob
 	for i, msg := range msgs {
 		if msg.Debounce {
 			sent[i] = m.debounce(msg, now)
-			continue
-		}
-		if j := m.jobs[msg.ID]; j != nil {
-			sent[i] = duplicateOf(j, msg.Queue)
 			continue
 		}
 		var slot time.Time
 		if msg.Scope == "period" {
 			slot = time.Unix(0, now.UnixNano()/int64(msg.Period)*int64(msg.Period))
 		}
+		var h *drover.RawJob
 		if msg.Key != "" {
-			if h := m.holder(msg.Queue, msg.Key, slot); h != nil {
-				sent[i] = drover.Sent{ID: h.ID, Duplicate: true}
-				continue
-			}
+			h = m.holder(msg.Queue, msg.Key, slot)
 		}
-		j := m.insert(msg, slot, now)
+		if m.jobs[msg.ID] != nil || h != nil {
+			sent[i] = m.duplicate(msg, h)
+			continue
+		}
+		j := m.insert(msg, slot, now, batch)
 		if j.State == drover.StateCancelled {
-			cancelled = append(cancelled, j.ID)
+			cancelled = append(cancelled, j)
 		}
 		sent[i] = drover.Sent{ID: j.ID}
 	}
-	for _, id := range cancelled {
-		m.finished(m.jobs[id], now)
-	}
+	m.finished(cancelled, now)
 	return sent, nil
 }
 
-// duplicateOf reports a send whose id j has, naming j only if it is in the send's queue.
-func duplicateOf(j *drover.RawJob, queue string) drover.Sent {
-	if j.Queue != queue {
-		return drover.Sent{Duplicate: true}
+// duplicate reports a send that added no job, naming the job that took its place as
+// drover does: the one in its queue with its id, or else the key's holder h, if any. m.mu
+// must be held.
+func (m *Memory) duplicate(msg sendspec.Message, h *drover.RawJob) drover.Sent {
+	if j := m.jobs[msg.ID]; j != nil && j.Queue == msg.Queue {
+		return drover.Sent{ID: j.ID, Duplicate: true}
 	}
-	return drover.Sent{ID: j.ID, Duplicate: true}
+	if h != nil {
+		return drover.Sent{ID: h.ID, Duplicate: true}
+	}
+	return drover.Sent{Duplicate: true}
 }
 
 // holder returns the job holding the key in the queue's slot, as drover's unique index
@@ -152,16 +154,16 @@ func (m *Memory) debounce(msg sendspec.Message, now time.Time) drover.Sent {
 		}
 		return drover.Sent{ID: h.ID, Duplicate: true}
 	}
-	if j := m.jobs[msg.ID]; j != nil {
-		return duplicateOf(j, msg.Queue)
+	if m.jobs[msg.ID] != nil {
+		return m.duplicate(msg, nil)
 	}
 	msg.Scope = "queued"
-	return drover.Sent{ID: m.insert(msg, time.Time{}, now).ID}
+	return drover.Sent{ID: m.insert(msg, time.Time{}, now, nil).ID}
 }
 
-// insert adds the job, waiting for the jobs it depends on that have not finished. m.mu
-// must be held.
-func (m *Memory) insert(msg sendspec.Message, slot time.Time, now time.Time) *drover.RawJob {
+// insert adds the job, waiting for the jobs it depends on that have not finished, and for
+// those of its batch, which drover's insert cannot see yet. m.mu must be held.
+func (m *Memory) insert(msg sendspec.Message, slot time.Time, now time.Time, batch map[uuid.UUID]bool) *drover.RawJob {
 	j := &drover.RawJob{
 		ID: msg.ID, Queue: msg.Queue, Data: msg.Data, Priority: msg.Priority,
 		MaxAttempts: msg.MaxAttempts, Key: msg.Key, RunAt: runAt(msg, now), CreatedAt: now,
@@ -172,7 +174,7 @@ func (m *Memory) insert(msg sendspec.Message, slot time.Time, now time.Time) *dr
 		j.DependsOn = append(j.DependsOn, d.ID)
 		p := m.jobs[d.ID]
 		switch {
-		case p == nil || !p.State.Finished():
+		case p == nil || batch[d.ID] || !p.State.Finished():
 			waits = append(waits, d)
 		case p.State != drover.StateCompleted && d.Required && j.State != drover.StateCancelled:
 			cancel(j, d.ID, now)
@@ -193,33 +195,56 @@ func (m *Memory) insert(msg sendspec.Message, slot time.Time, now time.Time) *dr
 	return j
 }
 
-// finished releases the jobs that waited for j, which has just finished: each runs once
-// nothing else holds it back, or is cancelled if it needed j to complete. m.mu must be
-// held.
-func (m *Memory) finished(j *drover.RawJob, now time.Time) {
-	edges := m.dependents[j.ID]
-	delete(m.dependents, j.ID)
-	for _, e := range edges {
-		d := m.jobs[e.job]
-		if d.State != drover.StatePending {
-			continue
+// finished releases the jobs that waited for jobs, which have just finished, a generation
+// at a time as drover does: each runs once nothing else holds it back, or is cancelled,
+// naming the lowest id among those it needed to complete. m.mu must be held.
+func (m *Memory) finished(jobs []*drover.RawJob, now time.Time) {
+	for len(jobs) > 0 {
+		var order []uuid.UUID
+		met := map[uuid.UUID]int{}
+		broken := map[uuid.UUID]uuid.UUID{}
+		for _, j := range jobs {
+			edges := m.dependents[j.ID]
+			delete(m.dependents, j.ID)
+			for _, e := range edges {
+				if m.jobs[e.job].State != drover.StatePending {
+					continue
+				}
+				if _, seen := met[e.job]; !seen {
+					order = append(order, e.job)
+					met[e.job] = 0
+				}
+				if e.required && j.State != drover.StateCompleted {
+					if b, ok := broken[e.job]; !ok || bytes.Compare(j.ID[:], b[:]) < 0 {
+						broken[e.job] = j.ID
+					}
+				} else {
+					met[e.job]++
+				}
+			}
 		}
-		if e.required && j.State != drover.StateCompleted {
-			delete(m.waiting, d.ID)
-			cancel(d, j.ID, now)
-			m.finished(d, now)
-			continue
-		}
-		if m.waiting[d.ID]--; m.waiting[d.ID] == 0 {
-			delete(m.waiting, d.ID)
-			d.State = readyAt(d.RunAt, now)
+		jobs = nil
+		for _, id := range order {
+			d := m.jobs[id]
+			if b, ok := broken[id]; ok {
+				delete(m.waiting, id)
+				cancel(d, b, now)
+				jobs = append(jobs, d)
+				continue
+			}
+			if m.waiting[id] -= met[id]; m.waiting[id] == 0 {
+				delete(m.waiting, id)
+				d.State = readyAt(d.RunAt, now)
+			}
 		}
 	}
 }
 
 func cancel(j *drover.RawJob, dependency uuid.UUID, now time.Time) {
 	j.State, j.FinishedAt = drover.StateCancelled, now
-	j.Error, _ = json.Marshal(map[string]string{"message": fmt.Sprintf("dependency %s did not complete", dependency)})
+	// Spaced as Postgres prints jsonb, so the error reads the same from either.
+	msg, _ := json.Marshal(fmt.Sprintf("dependency %s did not complete", dependency))
+	j.Error = json.RawMessage(`{"message": ` + string(msg) + `}`)
 }
 
 func runAt(msg sendspec.Message, now time.Time) time.Time {
