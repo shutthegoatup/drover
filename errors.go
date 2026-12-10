@@ -37,7 +37,9 @@ var (
 	// ErrScheduleNotFound reports a schedule that does not exist.
 	ErrScheduleNotFound = errors.New("drover: schedule not found")
 
-	// ErrSchemaVersion reports a database schema newer than this version of drover.
+	// ErrSchemaVersion reports a database schema newer than this version of drover can work
+	// with: Migrate returns it when a step it does not know is breaking, MigrateTo whenever
+	// the schema is at a version it does not know.
 	ErrSchemaVersion = errors.New("drover: the schema is newer than this version of drover")
 )
 

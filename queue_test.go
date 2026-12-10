@@ -125,11 +125,30 @@ func TestMigrate(t *testing.T) {
 	if err := c.Migrate(ctx); err != nil {
 		t.Fatalf("a second Migrate: %v", err)
 	}
-	if _, err := pool(t).Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (999)"); err != nil {
+	p := pool(t)
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (998)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate on a newer, compatible schema: %v", err)
+	}
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	fetchOne(t, c, "q")
+	if err := c.MigrateTo(ctx, 1); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("MigrateTo from a version it does not know: err = %v, want ErrSchemaVersion", err)
+	}
+	// A step several releases on can require a drover newer than this one without being the
+	// latest: what counts is the greatest requirement of any step.
+	known := knownVersions(t)
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version, requires) VALUES (999, $1)", known+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (1000)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Migrate(ctx); !errors.Is(err, ErrSchemaVersion) {
-		t.Fatalf("Migrate on a newer schema: err = %v, want ErrSchemaVersion", err)
+		t.Fatalf("Migrate on a schema that requires a newer drover: err = %v, want ErrSchemaVersion", err)
 	}
 }
 
