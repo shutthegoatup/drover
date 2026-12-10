@@ -44,6 +44,11 @@ type QueueConfig struct {
 	// MaxRunning bounds how many of the queue's jobs run at once across every worker.
 	// Default no limit. Negative: no limit.
 	MaxRunning int
+
+	// History keeps a record of each of a job's attempts, read with Client.Attempts: when
+	// it started and ended, how, on which worker, and its error. It costs a row written as
+	// each attempt ends. Set in either this config or the client's QueueDefaults.
+	History bool
 }
 
 // Backoff is how the wait after a failed attempt grows.
@@ -91,6 +96,7 @@ func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
 	if cfg.MaxRunning == 0 {
 		cfg.MaxRunning = defaults.MaxRunning
 	}
+	cfg.History = cfg.History || defaults.History
 	switch {
 	case cfg.MaxAttempts < 0:
 		return cfg, errors.New("negative MaxAttempts")
@@ -139,6 +145,7 @@ func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig)
 		Retention:     nonNegative(cfg.Retention),
 		DeadLetter:    nonEmpty(cfg.DeadLetter),
 		MaxRunning:    positiveInt(cfg.MaxRunning),
+		History:       cfg.History,
 		Now:           c.clock(),
 	})
 	if pgCode(err) == foreignKeyViolation {
@@ -220,6 +227,7 @@ func queueInfo(q dbsqlc.Queue) *QueueInfo {
 		TimeLimit:     orNegative(q.TimeLimit),
 		Retention:     orNegative(q.Retention),
 		DeadLetter:    deref(q.DeadLetter),
+		History:       q.History,
 	}
 	if q.RetryBackoff {
 		cfg.Backoff = Exponential

@@ -365,6 +365,21 @@ RETURNING
 -- name: CompleteJob :execrows
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    FROM /* TEMPLATE: schema */job AS p
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = @id AND p.queue = @queue AND p.attempt = @attempt AND p.state = 'running'
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'completed', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -373,8 +388,8 @@ SET
     output = sqlc.narg('output')::jsonb,
     finished_at = c.now,
     lease_expires_at = NULL
-FROM clock AS c
-WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
 
 -- A failed attempt goes back to the queue after the retry delay, or ends the job once the
 -- retry budget is spent, sending a copy to the queue's dead-letter queue. With expired_only
@@ -440,7 +455,17 @@ failed AS (
         AND (NOT @expired_only::boolean OR j.lease_expires_at <= c.now)
     RETURNING
         j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.errors,
-        j.trace, t.exhausted, t.dead_letter, t.dead_letter_id
+        j.trace, j.attempt, j.attempted_at, j.attempted_by, j.outcome, t.exhausted, t.dead_letter,
+        t.dead_letter_id
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT
+        f.id, f.attempt, f.attempted_at, c.now, f.outcome, f.attempted_by, f.error
+    FROM failed AS f
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = f.queue AND q.history
+    CROSS JOIN clock AS c
+    ON CONFLICT DO NOTHING
 ),
 dead AS (
     INSERT INTO /* TEMPLATE: schema */job (
@@ -467,6 +492,21 @@ LEFT JOIN dead AS d ON d.origin_id = f.id;
 -- name: ReleaseJob :execrows
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    FROM /* TEMPLATE: schema */job AS p
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = @id AND p.queue = @queue AND p.attempt = @attempt AND p.state = 'running'
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'released', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -474,12 +514,27 @@ SET
     run_at = c.now + greatest(@delay::interval, '0'),
     lease_expires_at = NULL,
     outcome = 'released'
-FROM clock AS c
-WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
 
 -- name: CancelLease :execrows
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    FROM /* TEMPLATE: schema */job AS p
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = @id AND p.queue = @queue AND p.attempt = @attempt AND p.state = 'running'
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'cancelled', p.attempted_by, sqlc.narg('error')::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -488,8 +543,8 @@ SET
     error = sqlc.narg('error')::jsonb,
     finished_at = c.now,
     lease_expires_at = NULL
-FROM clock AS c
-WHERE j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = @id AND j.queue = @queue AND j.attempt = @attempt AND j.state = 'running';
 
 -- Settles the edges of jobs that have finished or been deleted: a waiting job whose last
 -- edge goes becomes ready, and one that needed a job to complete that did not is
@@ -591,6 +646,21 @@ WHERE id = @id;
 -- name: CancelJob :one
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    FROM /* TEMPLATE: schema */job AS p
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = @id AND p.state IN ('pending', 'scheduled', 'available', 'running')
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'cancelled', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -598,13 +668,28 @@ SET
     finished_at = c.now,
     lease_expires_at = NULL,
     waiting = 0
-FROM clock AS c
-WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.*;
 
 -- name: CompleteJobByID :one
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, q.history
+    FROM /* TEMPLATE: schema */job AS p
+    JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = @id AND p.state IN ('pending', 'scheduled', 'available', 'running')
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'completed', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -613,8 +698,8 @@ SET
     lease_expires_at = NULL,
     waiting = 0,
     output = sqlc.narg('output')::jsonb
-FROM clock AS c
-WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.*;
 
 -- name: RetryJob :one
@@ -639,6 +724,12 @@ UPDATE /* TEMPLATE: schema */job AS j
 SET priority = @priority::integer
 WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.*;
+
+-- name: JobAttempts :many
+SELECT *
+FROM /* TEMPLATE: schema */job_attempt
+WHERE job_id = @job_id
+ORDER BY attempt;
 
 -- name: GetJob :one
 SELECT *

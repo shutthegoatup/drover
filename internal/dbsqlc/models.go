@@ -180,6 +180,16 @@ type Job struct {
 	AttemptedBy    *string
 }
 
+type JobAttempt struct {
+	JobID     uuid.UUID
+	Attempt   int32
+	StartedAt time.Time
+	EndedAt   time.Time
+	Outcome   AttemptOutcome
+	Worker    *string
+	Error     []byte
+}
+
 type JobDependency struct {
 	DependsOnID uuid.UUID
 	JobID       uuid.UUID
@@ -205,6 +215,7 @@ type Queue struct {
 	MaxRunning    *int32
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+	History       bool
 }
 
 type Schedule struct {
