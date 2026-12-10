@@ -287,6 +287,63 @@ func TestWorkerOutcomes(t *testing.T) {
 	}
 }
 
+// Middleware can tell how a handler chose to end its job, through any wrapping.
+func TestHandlerOutcomeErrorsAreRecognisable(t *testing.T) {
+	reason := errors.New("bad input")
+	var (
+		snooze  *drover.SnoozeError
+		discard *drover.DiscardError
+		retry   *drover.RetryAfterError
+	)
+	tests := []struct {
+		name  string
+		err   error
+		state drover.State
+		check func(error) bool
+	}{
+		{"snooze", drover.Snooze(time.Minute), drover.StateScheduled, func(err error) bool {
+			return errors.As(err, &snooze) && snooze.Delay == time.Minute
+		}},
+		{"discard", drover.Discard(reason), drover.StateCancelled, func(err error) bool {
+			return errors.As(err, &discard) && errors.Is(discard.Err, reason)
+		}},
+		{"retry after", drover.RetryAfter(time.Hour, reason), drover.StateFailed, func(err error) bool {
+			return errors.As(err, &retry) && retry.Delay == time.Hour && errors.Is(retry.Err, reason)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := drovertest.NewMemory(drovertest.MemoryConfig{})
+				id := m.Add("q", 1)
+				var seen error
+				cfg := quietConfig()
+				cfg.Middleware = []drover.Middleware{func(next drover.Handler) drover.Handler {
+					return func(ctx context.Context, j *drover.RawJob) error {
+						seen = next(ctx, j)
+						return seen
+					}
+				}}
+				w := drover.NewWorker(m, cfg)
+				w.Handle("q", func(context.Context, *drover.RawJob) error {
+					return fmt.Errorf("handling: %w", tt.err)
+				})
+				stop := runWorker(t, w)
+				synctest.Wait()
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				if !tt.check(seen) {
+					t.Errorf("middleware could not recognise %v", seen)
+				}
+				if j := m.Job(id); j.State != tt.state {
+					t.Errorf("job is %s, want %s", j.State, tt.state)
+				}
+			})
+		})
+	}
+}
+
 func TestWorkerUndecodablePayloadFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := drovertest.NewMemory(drovertest.MemoryConfig{})
