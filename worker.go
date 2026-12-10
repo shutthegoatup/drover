@@ -39,6 +39,13 @@ type WorkerConfig struct {
 	// Default the host's name and the process id.
 	ID string
 
+	// Concurrency bounds how many handlers run at once across all the worker's queues, each
+	// still bounded by its own Concurrency option. Queues with jobs waiting share it by
+	// their Weight. A slot is held from the fetch that claims a job until the job settles;
+	// a fetch that finds less than it asked for gives the rest back at once. Default no
+	// bound beyond each queue's own.
+	Concurrency int
+
 	// PollInterval is the wait after a fetch that found nothing, doubling with each empty
 	// fetch up to PollIntervalMax, with jitter. Default 1s.
 	PollInterval time.Duration
@@ -108,6 +115,9 @@ type FetchInfo struct {
 	Jobs int
 	Took time.Duration
 	Err  error
+	// Waited is how long the queue waited for a slot of WorkerConfig.Concurrency before
+	// the fetch. Long waits on a queue say the worker's other queues hold its slots.
+	Waited time.Duration
 }
 
 // HeartbeatInfo describes one renewal.
@@ -156,6 +166,8 @@ type Worker struct {
 	queues  []*registration
 	started bool
 
+	slots *slots
+
 	mu      sync.Mutex
 	running map[*attempt]struct{}
 	wake    chan struct{}
@@ -165,6 +177,7 @@ type registration struct {
 	queue       string
 	handler     Handler
 	concurrency int
+	weight      int
 }
 
 // WorkOption configures one queue's registration.
@@ -173,6 +186,13 @@ type WorkOption func(*registration)
 // Concurrency sets how many of the queue's jobs a worker runs at once. Default 1.
 func Concurrency(n int) WorkOption {
 	return func(r *registration) { r.concurrency = n }
+}
+
+// Weight sets the queue's share of WorkerConfig.Concurrency against the worker's other
+// queues when they all have jobs waiting: a queue of weight 2 is given slots until it runs
+// twice the jobs of one of weight 1. Default 1.
+func Weight(n int) WorkOption {
+	return func(r *registration) { r.weight = n }
 }
 
 // NewWorker returns a Worker that reaches its jobs through t.
@@ -223,9 +243,12 @@ func (w *Worker) Handle(queue string, h Handler, opts ...WorkOption) {
 			panic(fmt.Sprintf("drover: queue %q registered twice", queue))
 		}
 	}
-	r := &registration{queue: queue, handler: h, concurrency: 1}
+	r := &registration{queue: queue, handler: h, concurrency: 1, weight: 1}
 	for _, opt := range opts {
 		opt(r)
+	}
+	if r.weight <= 0 {
+		panic(fmt.Sprintf("drover: queue %q: weight %d", queue, r.weight))
 	}
 	if r.concurrency <= 0 {
 		panic(fmt.Sprintf("drover: queue %q: concurrency %d", queue, r.concurrency))
@@ -276,6 +299,9 @@ func (w *Worker) Run(ctx context.Context) error {
 		})
 	}
 
+	if w.cfg.Concurrency > 0 {
+		w.slots = newSlots(w.cfg.Concurrency)
+	}
 	var handlers, fetchers sync.WaitGroup
 	for _, r := range w.queues {
 		fetchers.Go(func() { w.fetchLoop(ctx, base, r, &handlers) })
@@ -351,32 +377,53 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 			}
 			continue
 		}
+		ask, waited := free, time.Duration(0)
+		if w.slots != nil {
+			// A queue last found empty asks for one slot, so that polling it holds back
+			// little from the queues that have jobs.
+			if empty > 0 {
+				ask = 1
+			}
+			start := time.Now()
+			if ask = w.slots.acquire(stop, r, ask); ask == 0 {
+				continue
+			}
+			waited = time.Since(start)
+		}
 		// The fetch is not cancelled by stop: jobs claimed by a fetch whose answer went
 		// unread would sit leased until their leases ran out.
 		sent := time.Now()
 		fetchCtx, cancel := context.WithTimeout(WithWorkerID(base, w.cfg.ID), w.cfg.FetchTimeout)
-		jobs, err := w.t.Fetch(fetchCtx, r.queue, free)
+		jobs, err := w.t.Fetch(fetchCtx, r.queue, ask)
 		cancel()
 		if hook := w.cfg.Hooks.Fetched; hook != nil {
-			hook(FetchInfo{Queue: r.queue, Jobs: len(jobs), Took: time.Since(sent), Err: err})
+			hook(FetchInfo{Queue: r.queue, Jobs: len(jobs), Took: time.Since(sent), Err: err, Waited: waited})
 		}
 		if err != nil {
 			w.cfg.Logger.ErrorContext(base, "drover: fetch failed", "queue", r.queue, "error", err)
 		}
-		if len(jobs) > free {
+		if len(jobs) > ask {
 			w.cfg.Logger.ErrorContext(base, "drover: fetch returned more jobs than asked; releasing the rest",
-				"queue", r.queue, "asked", free, "got", len(jobs))
-			for _, extra := range jobs[free:] {
+				"queue", r.queue, "asked", ask, "got", len(jobs))
+			for _, extra := range jobs[ask:] {
 				if err := w.t.Release(base, extra.Lease(), 0); err != nil {
 					w.cfg.Logger.ErrorContext(base, "drover: releasing job", "queue", r.queue, "job", extra.ID, "error", err)
 				}
 			}
-			jobs = jobs[:free]
+			jobs = jobs[:ask]
+		}
+		if w.slots != nil {
+			w.slots.release(r, ask-len(jobs))
 		}
 		for _, job := range jobs {
 			free--
 			handlers.Go(func() {
-				defer func() { finished <- struct{}{} }()
+				defer func() {
+					if w.slots != nil {
+						w.slots.release(r, 1)
+					}
+					finished <- struct{}{}
+				}()
 				w.work(base, r, job, sent)
 			})
 		}
