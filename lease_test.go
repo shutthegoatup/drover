@@ -411,6 +411,12 @@ func TestCompleteJob(t *testing.T) {
 	if err != nil || ext[0].Held {
 		t.Fatalf("a completed job's lease was extended: %+v, %v", ext, err)
 	}
+	if err := c.Complete(ctx, running.Lease(), nil); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the worker's own settle after CompleteJob = %v, want ErrLeaseLost", err)
+	}
+	if _, err := c.CompleteJob(ctx, queued.ID, json.RawMessage(`{`)); err == nil {
+		t.Fatal("CompleteJob accepted output that is not JSON")
+	}
 
 	cancelled := send(t, c, "q", 3)
 	if _, err := c.CancelJob(ctx, cancelled.ID); err != nil {

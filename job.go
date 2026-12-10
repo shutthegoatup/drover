@@ -179,8 +179,11 @@ func (c *Client) CancelJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
 
 // CompleteJob completes the job unless it has finished, and returns it: for work done without
 // a lease, such as a job its sender ended up doing itself. A running job's worker finds out at
-// its next heartbeat.
+// its next heartbeat, and its settle returns ErrLeaseLost.
 func (c *Client) CompleteJob(ctx context.Context, id uuid.UUID, output json.RawMessage) (*RawJob, error) {
+	if err := checkJSON("output", output); err != nil {
+		return nil, err
+	}
 	r, err := c.queries.CompleteJobByID(ctx, c.conn(), dbsqlc.CompleteJobByIDParams{ID: id, Output: output, Now: c.clock()})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c.GetJob(ctx, id)
