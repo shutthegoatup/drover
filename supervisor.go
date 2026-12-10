@@ -163,8 +163,8 @@ func (s *Supervisor) promote(ctx context.Context) (int, error) {
 }
 
 var (
-	errLeaseExpired = ErrorJSON(errors.New("lease expired"))
-	errTimeLimit    = ErrorJSON(errors.New("time limit exceeded"))
+	leaseExpiredJSON = ErrorJSON(errors.New("lease expired"))
+	timeLimitJSON    = ErrorJSON(errors.New("time limit exceeded"))
 )
 
 // expire fails the attempts whose lease ran out. The rows stay locked from selection to
@@ -181,9 +181,9 @@ func (s *Supervisor) expire(ctx context.Context) (int, error) {
 			}
 			arg := dbsqlc.FailJobsParams{Now: s.c.clock(), ExpiredOnly: true}
 			for _, e := range expired {
-				reason := errLeaseExpired
+				reason := leaseExpiredJSON
 				if e.TimedOut {
-					reason = errTimeLimit
+					reason = timeLimitJSON
 				}
 				arg.ID = append(arg.ID, e.ID)
 				arg.Queue = append(arg.Queue, e.Queue)

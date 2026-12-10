@@ -88,6 +88,9 @@ func NewHandler(b Backend, cfg HandlerConfig) http.Handler {
 	h.mux.HandleFunc("POST /queues/{queue}/jobs/{id}/release", h.release)
 	h.mux.HandleFunc("POST /queues/{queue}/jobs/{id}/cancel", h.cancel)
 	h.mux.HandleFunc("GET /queues/{queue}/depth", h.depth)
+	h.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeProblem(w, http.StatusNotFound, codeNotFound, r.Method+" "+r.URL.Path+" is not part of the protocol")
+	})
 	return h
 }
 
@@ -121,7 +124,13 @@ func (h *handler) authorize(w http.ResponseWriter, r *http.Request, queue string
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+	err := json.NewDecoder(r.Body).Decode(v)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		writeProblem(w, http.StatusRequestEntityTooLarge, codeTooLarge, err.Error())
+		return errHandled
+	case err != nil:
 		writeProblem(w, http.StatusBadRequest, codeBadRequest, "invalid body: "+err.Error())
 		return errHandled
 	}
@@ -199,7 +208,7 @@ func (h *handler) extend(w http.ResponseWriter, r *http.Request) {
 }
 
 // settle decodes a settle's body and calls do with the lease it names.
-func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body any, attempt func() int, do func(drover.Lease) error) {
+func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body settleRequest, do func(drover.Lease) error) {
 	queue := r.PathValue("queue")
 	if h.authorize(w, r, queue, op) != nil {
 		return
@@ -212,11 +221,12 @@ func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body any
 	if decode(w, r, body) != nil {
 		return
 	}
-	if attempt() < 1 {
+	attempt := body.attemptNumber()
+	if attempt < 1 {
 		writeProblem(w, http.StatusBadRequest, codeBadRequest, "attempt must be at least 1")
 		return
 	}
-	if err := do(drover.Lease{Queue: queue, ID: id, Attempt: attempt()}); err != nil {
+	if err := do(drover.Lease{Queue: queue, ID: id, Attempt: attempt}); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
@@ -225,28 +235,28 @@ func (h *handler) settle(w http.ResponseWriter, r *http.Request, op Op, body any
 
 func (h *handler) complete(w http.ResponseWriter, r *http.Request) {
 	var req completeRequest
-	h.settle(w, r, OpComplete, &req, func() int { return req.Attempt }, func(l drover.Lease) error {
+	h.settle(w, r, OpComplete, &req, func(l drover.Lease) error {
 		return h.b.Complete(r.Context(), l, req.Output)
 	})
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request) {
 	var req failRequest
-	h.settle(w, r, OpFail, &req, func() int { return req.Attempt }, func(l drover.Lease) error {
+	h.settle(w, r, OpFail, &req, func(l drover.Lease) error {
 		return h.b.Fail(r.Context(), l, drover.Failure{Error: req.Error, RetryAfter: duration(req.RetryAfterMS)})
 	})
 }
 
 func (h *handler) release(w http.ResponseWriter, r *http.Request) {
 	var req releaseRequest
-	h.settle(w, r, OpRelease, &req, func() int { return req.Attempt }, func(l drover.Lease) error {
+	h.settle(w, r, OpRelease, &req, func(l drover.Lease) error {
 		return h.b.Release(r.Context(), l, duration(req.DelayMS))
 	})
 }
 
 func (h *handler) cancel(w http.ResponseWriter, r *http.Request) {
 	var req cancelRequest
-	h.settle(w, r, OpCancel, &req, func() int { return req.Attempt }, func(l drover.Lease) error {
+	h.settle(w, r, OpCancel, &req, func(l drover.Lease) error {
 		return h.b.Cancel(r.Context(), l, req.Reason)
 	})
 }

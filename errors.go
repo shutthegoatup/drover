@@ -30,6 +30,10 @@ var (
 	// stopping. The worker gives the job back, unspent.
 	ErrShutdown = errors.New("drover: worker shutting down")
 
+	// ErrTimeLimit is the cause of a handler's context cancelled because the attempt ran
+	// out of its queue's TimeLimit.
+	ErrTimeLimit = errors.New("drover: attempt time limit exceeded")
+
 	// ErrScheduleNotFound reports a schedule that does not exist.
 	ErrScheduleNotFound = errors.New("drover: schedule not found")
 

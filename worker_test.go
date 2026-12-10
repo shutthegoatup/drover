@@ -144,8 +144,75 @@ func TestWorkerLostLease(t *testing.T) {
 		if err := stop(); err != nil {
 			t.Fatal(err)
 		}
-		if j := m.Job(id); j.State != drover.StateRunning {
-			t.Fatalf("a lost job was settled: %s", j.State)
+		if n := m.Settles(); n != 0 {
+			t.Fatalf("the worker tried %d settles of a lost job", n)
+		}
+	})
+}
+
+// hangingExtends is a transport whose heartbeats never answer.
+type hangingExtends struct{ *drovertest.Memory }
+
+func (hangingExtends) Extend(ctx context.Context, _ ...drover.Heartbeat) ([]drover.Extension, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A heartbeat that hangs must not keep a handler running past its lease.
+func TestWorkerHungHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
+		m.Add("q", 1)
+		lost := make(chan time.Duration, 1)
+		start := time.Now()
+		w := drover.NewWorker(hangingExtends{m}, quietConfig())
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			<-ctx.Done()
+			if errors.Is(context.Cause(ctx), drover.ErrLeaseLost) {
+				lost <- time.Since(start)
+			}
+			return ctx.Err()
+		})
+		stop := runWorker(t, w)
+		if got := <-lost; got != 30*time.Second {
+			t.Errorf("handler cancelled after %v, want 30s", got)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Jobs fetched at different times share one heartbeat call.
+func TestWorkerRenewsAllLeasesTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
+		m.Add("q", 1)
+		release := make(chan struct{})
+		w := drover.NewWorker(m, quietConfig())
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		}, drover.Concurrency(2))
+		stop := runWorker(t, w)
+		time.Sleep(4 * time.Second)
+		m.Add("q", 2)
+		time.Sleep(21 * time.Second)
+		close(release)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		for i, beats := range m.Extends() {
+			if len(beats) != 2 {
+				t.Errorf("heartbeat %d carried %d leases, want both", i, len(beats))
+			}
+		}
+		if len(m.Extends()) == 0 {
+			t.Fatal("no heartbeats")
 		}
 	})
 }
@@ -299,7 +366,7 @@ func TestWorkerShutdown(t *testing.T) {
 		if j := m.Job(quick); j.State != drover.StateCompleted {
 			t.Errorf("quick job = %s, want completed within the timeout", j.State)
 		}
-		if c, _ := causes.Load(slow); !errors.Is(c.(error), drover.ErrShutdown) {
+		if c, _ := causes.Load(slow); c == nil || !errors.Is(c.(error), drover.ErrShutdown) {
 			t.Errorf("slow job's cause = %v, want ErrShutdown", c)
 		}
 		if j := m.Job(slow); j.State != drover.StateAvailable {

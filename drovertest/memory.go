@@ -27,6 +27,7 @@ type Memory struct {
 	order     []uuid.UUID
 	extendErr error
 	fetches   int
+	settles   int
 	extends   [][]drover.Heartbeat
 	// outcomes records how each job's latest attempt ended, so a repeated settle succeeds.
 	outcomes map[uuid.UUID]outcome
@@ -129,6 +130,13 @@ func (m *Memory) Extends() [][]drover.Heartbeat {
 	return slices.Clone(m.extends)
 }
 
+// Settles counts calls of Complete, Fail, Release and Cancel, whatever their outcome.
+func (m *Memory) Settles() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.settles
+}
+
 // Fetches counts Fetch calls.
 func (m *Memory) Fetches() int {
 	m.mu.Lock()
@@ -215,6 +223,7 @@ func (m *Memory) holding(l drover.Lease) *drover.RawJob {
 func (m *Memory) settle(l drover.Lease, name string, apply func(*drover.RawJob)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.settles++
 	j := m.holding(l)
 	if j == nil {
 		if j, ok := m.jobs[l.ID]; ok && j.Queue == l.Queue && j.Attempt == l.Attempt && m.outcomes[l.ID] == (outcome{l.Attempt, name}) {
@@ -268,7 +277,7 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
-// Depth counts the queue's ready and running jobs. Every queue exists in a Memory.
+// Depth counts the queue's ready and running jobs.
 func (m *Memory) Depth(_ context.Context, queue string) (drover.Depth, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -23,8 +23,9 @@ type ClientConfig struct {
 	// http.DefaultClient.
 	HTTPClient *http.Client
 
-	// Retry is the wait before each retry of a request that may safely repeat (every
-	// request but fetch), after a network error, a 5xx or a 429. Each wait is shortened by
+	// Retry is the wait before each retry of a request that may safely repeat, after a
+	// network error, a 5xx or a 429. Every request may but fetch, which is retried only when
+	// the server reports it overloaded, before it claimed anything. Each wait is shortened by
 	// up to a quarter at random. A Retry-After header waits longer if it says so. Default
 	// 100ms, 500ms, 2s. Use an empty non-nil slice to disable retries.
 	Retry []time.Duration
@@ -93,8 +94,14 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*drover.
 	if err := c.do(ctx, http.MethodPost, c.queuePath(queue, "fetch"), fetchRequest{Limit: limit}, &resp, false); err != nil {
 		return nil, err
 	}
+	if len(resp.Jobs) > limit {
+		return nil, fmt.Errorf("droverhttp: fetch answered %d jobs, asked for %d", len(resp.Jobs), limit)
+	}
 	jobs := make([]*drover.RawJob, len(resp.Jobs))
 	for i, w := range resp.Jobs {
+		if w.LeaseMS <= 0 {
+			return nil, fmt.Errorf("droverhttp: fetch answered job %s with no lease", w.ID)
+		}
 		jobs[i] = fromWire(w, sent)
 	}
 	return jobs, nil
@@ -118,6 +125,9 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 	}
 	out := make([]drover.Extension, len(beats))
 	for i, e := range resp.Leases {
+		if l := beats[i].Lease; e.Queue != l.Queue || e.ID != l.ID || e.Attempt != l.Attempt {
+			return nil, fmt.Errorf("droverhttp: extend answer %d is for %s attempt %d, not %s attempt %d", i, e.ID, e.Attempt, l.ID, l.Attempt)
+		}
 		out[i] = drover.Extension{
 			Lease: beats[i].Lease, Held: e.Held,
 			LeaseLeft: duration(e.LeaseMS), DeadlineLeft: duration(e.DeadlineMS),
@@ -175,7 +185,9 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any, repea
 	}
 	for try := 0; ; try++ {
 		wait, err := c.once(ctx, method, path, body, out)
-		if wait < 0 || !repeatable || try == len(c.retry) {
+		var herr *Error
+		overloaded := errors.As(err, &herr) && herr.Code == codeOverloaded
+		if wait < 0 || !(repeatable || overloaded) || try == len(c.retry) {
 			return err
 		}
 		d := c.retry[try]
@@ -191,9 +203,14 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any, repea
 // once sends the request once. It returns a negative wait if the error is final, or how
 // long the server asked to wait before a retry.
 func (c *Client) once(ctx context.Context, method, path string, body []byte, out any) (time.Duration, error) {
+	// path is escaped already; JoinPath would also clean it, which a queue named ".." breaks.
 	u := *c.base
-	u.Path += path
-	u.RawPath = ""
+	u.RawPath = c.base.EscapedPath() + path
+	unescaped, err := url.PathUnescape(u.RawPath)
+	if err != nil {
+		return -1, err
+	}
+	u.Path = unescaped
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 	if err != nil {
 		return -1, err

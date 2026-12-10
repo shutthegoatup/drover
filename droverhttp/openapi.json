@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, forbidden, queue_not_found, lease_lost, overloaded or internal. Clients may retry every request but fetch after a network error, a 5xx or a 429, honouring Retry-After."
+    "description": "Workers lease jobs from drover queues without a database connection.\n\nA fetch leases jobs. Each job's lease is its queue, id and attempt; every later request about the job names all three. While a worker runs a job it extends the lease, all its leases in one request, well before lease_ms runs out (a third of the way is customary). A lease that is not held any more answers held: false, and the worker should stop the job. The job ends with exactly one of complete, fail, release or cancel. Once another attempt has claimed a job, settling the old attempt answers 409. Repeating a settle that succeeded succeeds again, so a client may retry one whose answer it lost.\n\nDurations are whole milliseconds, counted by the client from when it sent the request, so its clock need not agree with the server's. deadline_ms is how long the attempt may run in all, whatever its heartbeats; it is absent when the queue has no time limit.\n\nErrors are RFC 9457 problem details with a code: bad_request, not_found, too_large, forbidden, queue_not_found, lease_lost, overloaded or internal. Clients may retry every request after a network error, a 5xx or a 429, honouring Retry-After, except fetch: a fetch is retried only after a 503 with code overloaded, which the server sends before it claims any job."
   },
   "paths": {
     "/queues/{queue}/fetch": {
@@ -51,6 +51,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Problem"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
           }
         }
       }
@@ -87,6 +90,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "default": {
             "$ref": "#/components/responses/Problem"
           }
         }
@@ -129,6 +135,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Problem"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
           }
         }
       }
@@ -169,6 +178,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "default": {
             "$ref": "#/components/responses/Problem"
           }
         }
@@ -211,6 +223,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Problem"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
           }
         }
       }
@@ -252,6 +267,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Problem"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
           }
         }
       }
@@ -283,6 +301,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "default": {
             "$ref": "#/components/responses/Problem"
           }
         }
@@ -619,6 +640,8 @@
             "type": "string",
             "enum": [
               "bad_request",
+              "too_large",
+              "not_found",
               "forbidden",
               "queue_not_found",
               "lease_lost",

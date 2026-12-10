@@ -45,6 +45,9 @@ type WorkerConfig struct {
 	// before their contexts are cancelled with cause ErrShutdown. Default 30s.
 	ShutdownTimeout time.Duration
 
+	// FetchTimeout bounds one fetch. Default 30s.
+	FetchTimeout time.Duration
+
 	// StuckTimeout is how long a cancelled handler may take to return before Run gives up
 	// on it and reports it to OnStuck. Default 10s.
 	StuckTimeout time.Duration
@@ -104,6 +107,9 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 	cfg.PollIntervalMax = max(cfg.PollIntervalMax, cfg.PollInterval)
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 30 * time.Second
+	}
+	if cfg.FetchTimeout <= 0 {
+		cfg.FetchTimeout = 30 * time.Second
 	}
 	if cfg.StuckTimeout <= 0 {
 		cfg.StuckTimeout = 10 * time.Second
@@ -257,10 +263,24 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 			}
 			continue
 		}
+		// The fetch is not cancelled by stop: jobs claimed by a fetch whose answer went
+		// unread would sit leased until their leases ran out.
 		sent := time.Now()
-		jobs, err := w.t.Fetch(stop, r.queue, free)
-		if err != nil && stop.Err() == nil {
-			w.cfg.Logger.ErrorContext(stop, "drover: fetch failed", "queue", r.queue, "error", err)
+		fetchCtx, cancel := context.WithTimeout(base, w.cfg.FetchTimeout)
+		jobs, err := w.t.Fetch(fetchCtx, r.queue, free)
+		cancel()
+		if err != nil {
+			w.cfg.Logger.ErrorContext(base, "drover: fetch failed", "queue", r.queue, "error", err)
+		}
+		if len(jobs) > free {
+			w.cfg.Logger.ErrorContext(base, "drover: fetch returned more jobs than asked; releasing the rest",
+				"queue", r.queue, "asked", free, "got", len(jobs))
+			for _, extra := range jobs[free:] {
+				if err := w.t.Release(base, extra.Lease(), 0); err != nil {
+					w.cfg.Logger.ErrorContext(base, "drover: releasing job", "queue", r.queue, "job", extra.ID, "error", err)
+				}
+			}
+			jobs = jobs[:free]
 		}
 		for _, job := range jobs {
 			free--
@@ -274,7 +294,7 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 			continue
 		}
 		wait := w.pollDelay(empty)
-		empty++
+		empty = min(empty+1, 64)
 		select {
 		case <-stop.Done():
 		case <-time.After(wait):
@@ -285,9 +305,13 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 // pollDelay is the wait after the nth consecutive empty fetch: PollInterval doubled n
 // times, capped at PollIntervalMax, less up to a quarter at random.
 func (w *Worker) pollDelay(n int) time.Duration {
-	d := w.cfg.PollIntervalMax
-	if n < 32 {
-		d = min(w.cfg.PollInterval<<n, w.cfg.PollIntervalMax)
+	d := w.cfg.PollInterval
+	for range n {
+		if d >= w.cfg.PollIntervalMax/2 {
+			d = w.cfg.PollIntervalMax
+			break
+		}
+		d *= 2
 	}
 	return d - rand.N(d/4+1)
 }
@@ -297,10 +321,10 @@ type attempt struct {
 	job    *RawJob
 	cancel context.CancelCauseFunc
 	lease  time.Duration
-	// deadline is when the attempt's time limit runs out, by the worker's clock.
-	deadline time.Time
 
 	// Guarded by Worker.mu.
+	// deadline is when the attempt's time limit runs out, by the worker's clock.
+	deadline  time.Time
 	beating   bool
 	renewAt   time.Time
 	expiresAt time.Time
@@ -341,8 +365,6 @@ type attemptHandle struct {
 	a *attempt
 }
 
-var errTimeLimitExceeded = errors.New("drover: attempt time limit exceeded")
-
 // work runs the job's handler and settles the job by its result. Durations from the job
 // are counted from sent, when the fetch was sent, so the worker's clock need not agree
 // with the database's.
@@ -353,7 +375,7 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	if !job.DeadlineAt.IsZero() {
 		deadline = sent.Add(job.DeadlineAt.Sub(job.AttemptedAt))
 		var stop context.CancelFunc
-		ctx, stop = context.WithDeadlineCause(ctx, deadline, errTimeLimitExceeded)
+		ctx, stop = context.WithDeadlineCause(ctx, deadline, ErrTimeLimit)
 		defer stop()
 	}
 	lease := job.LeaseExpiresAt.Sub(job.AttemptedAt)
@@ -419,7 +441,7 @@ func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, outp
 		return w.t.Cancel(ctx, lease, ErrorJSON(discard.err))
 	case errors.As(err, &retry):
 		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(retry.err), RetryAfter: retry.delay})
-	case errors.Is(cause, errTimeLimitExceeded):
+	case errors.Is(cause, ErrTimeLimit):
 		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cause)})
 	default:
 		return w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(err)})
@@ -433,8 +455,9 @@ func (w *Worker) poke() {
 	}
 }
 
-// heartbeat renews leases a third of the way through, all due leases in one call, and
-// cancels a handler whose lease is lost or ran out unrenewed.
+// heartbeat renews leases a third of the way through, and cancels a handler whose lease
+// is lost or ran out unrenewed. Once any lease is due it renews every live one, so a
+// worker sends one heartbeat request a round however its jobs' ages differ.
 func (w *Worker) heartbeat(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -446,49 +469,57 @@ func (w *Worker) heartbeat(ctx context.Context) {
 		case <-timer.C:
 		}
 		now := time.Now()
-		var due []*attempt
-		var beats []Heartbeat
-		next := time.Time{}
+		var (
+			live   []*attempt
+			beats  []Heartbeat
+			due    bool
+			expiry time.Time
+		)
 		w.mu.Lock()
 		for a := range w.running {
-			switch {
-			case !a.beating:
-			case !now.Before(a.expiresAt):
+			if !a.beating {
+				continue
+			}
+			if !now.Before(a.expiresAt) {
 				// A lease that ends with the attempt's time limit is not lost: the deadline
 				// cancels the handler, which then fails the attempt.
 				a.beating = false
 				if a.deadline.IsZero() || now.Before(a.deadline) {
 					a.cancel(ErrLeaseLost)
 				}
-			case !now.Before(a.renewAt):
-				due = append(due, a)
-				beats = append(beats, Heartbeat{Lease: a.job.Lease(), Progress: a.progress})
-			default:
-				if next.IsZero() || a.renewAt.Before(next) {
-					next = a.renewAt
-				}
+				continue
 			}
+			live = append(live, a)
+			beats = append(beats, Heartbeat{Lease: a.job.Lease(), Progress: a.progress})
+			due = due || !now.Before(a.renewAt)
+			expiry = earliest(expiry, a.expiresAt)
 		}
 		w.mu.Unlock()
 
-		if len(beats) > 0 {
-			ext, err := w.t.Extend(ctx, beats...)
+		if due {
+			// A call outliving the first lease it carries is no use to that lease, and would
+			// hold up the expiry checks above.
+			callCtx, cancel := context.WithDeadline(ctx, expiry)
+			ext, err := w.t.Extend(callCtx, beats...)
+			cancel()
+			if err == nil && len(ext) != len(beats) {
+				err = fmt.Errorf("drover: extend answered %d leases, sent %d", len(ext), len(beats))
+			}
 			w.mu.Lock()
-			for i, a := range due {
+			for i, a := range live {
 				switch {
 				case !a.beating:
 				case err != nil:
-					// Try again before expiry; at expiry the check above gives the job up.
 					a.renewAt = renewal(now, a.expiresAt.Sub(now), a.lease)
 				case !ext[i].Held:
 					a.beating = false
 					a.cancel(ErrLeaseLost)
 				default:
 					a.expiresAt = now.Add(ext[i].LeaseLeft)
+					if ext[i].DeadlineLeft > 0 {
+						a.deadline = earliest(a.deadline, now.Add(ext[i].DeadlineLeft))
+					}
 					a.renewAt = renewal(now, ext[i].LeaseLeft, a.lease)
-				}
-				if a.beating && (next.IsZero() || a.renewAt.Before(next)) {
-					next = a.renewAt
 				}
 			}
 			w.mu.Unlock()
@@ -497,16 +528,26 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			}
 		}
 
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
+		var next time.Time
+		w.mu.Lock()
+		for a := range w.running {
+			if a.beating {
+				next = earliest(next, a.renewAt)
 			}
 		}
+		w.mu.Unlock()
 		if !next.IsZero() {
 			timer.Reset(time.Until(next))
 		}
 	}
+}
+
+// earliest returns the earlier of a and b, ignoring a zero time.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
 }
 
 // renewal is when to renew a lease with left to run: a third of the way, but no sooner

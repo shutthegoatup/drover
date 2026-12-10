@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"uuid"
@@ -35,25 +36,27 @@ func TestProtocol(t *testing.T, p Protocol) {
 		t.Fatal(err)
 	}
 	c := &protocolClient{h: p.Handler, spec: spec}
+	queue := "/queues/" + url.PathEscape(p.Queue)
+	missing := "/queues/" + url.PathEscape(p.MissingQueue)
 
 	t.Run("fetch from an empty queue", func(t *testing.T) {
-		resp := c.call(t, "fetchJobs", "POST", "/queues/"+p.Queue+"/fetch", `{"limit":10}`)
+		resp := c.call(t, "fetchJobs", "POST", queue+"/fetch", `{"limit":10}`)
 		resp.status(t, 200)
-		if jobs := resp.body["jobs"].([]any); len(jobs) != 0 {
+		if jobs := resp.array(t, "jobs"); len(jobs) != 0 {
 			t.Fatalf("fetched %d jobs from an empty queue", len(jobs))
 		}
 	})
 
 	t.Run("fetch, extend, complete", func(t *testing.T) {
 		id := p.Add(t, p.Queue, map[string]any{"n": 1})
-		resp := c.call(t, "fetchJobs", "POST", "/queues/"+p.Queue+"/fetch", `{"limit":10}`)
+		resp := c.call(t, "fetchJobs", "POST", queue+"/fetch", `{"limit":10}`)
 		resp.status(t, 200)
-		jobs := resp.body["jobs"].([]any)
+		jobs := resp.array(t, "jobs")
 		if len(jobs) != 1 {
 			t.Fatalf("fetched %d jobs, want 1", len(jobs))
 		}
-		job := jobs[0].(map[string]any)
-		if job["id"] != id.String() || job["attempt"] != 1.0 || job["lease_ms"].(float64) <= 0 {
+		job := object(t, jobs[0])
+		if lease, _ := job["lease_ms"].(float64); job["id"] != id.String() || job["attempt"] != 1.0 || lease <= 0 {
 			t.Fatalf("fetched %v", job)
 		}
 		if data, _ := json.Marshal(job["data"]); string(data) != `{"n":1}` {
@@ -64,12 +67,12 @@ func TestProtocol(t *testing.T, p Protocol) {
 		stale := fmt.Sprintf(`{"queue":%q,"id":%q,"attempt":2}`, p.Queue, id)
 		resp = c.call(t, "extendLeases", "POST", "/leases/extend", `{"leases":[`+lease+`,`+stale+`]}`)
 		resp.status(t, 200)
-		ext := resp.body["leases"].([]any)
-		if len(ext) != 2 || ext[0].(map[string]any)["held"] != true || ext[1].(map[string]any)["held"] != false {
+		ext := resp.array(t, "leases")
+		if len(ext) != 2 || object(t, ext[0])["held"] != true || object(t, ext[1])["held"] != false {
 			t.Fatalf("extend answered %v, want the first held and the stale one not", ext)
 		}
 
-		path := "/queues/" + p.Queue + "/jobs/" + id.String()
+		path := queue + "/jobs/" + id.String()
 		c.call(t, "completeJob", "POST", path+"/complete", `{"attempt":2}`).problem(t, 409, "lease_lost")
 		c.call(t, "completeJob", "POST", path+"/complete", `{"attempt":1,"output":{"ok":true}}`).status(t, 204)
 		c.call(t, "completeJob", "POST", path+"/complete", `{"attempt":1,"output":{"ok":true}}`).status(t, 204)
@@ -77,15 +80,19 @@ func TestProtocol(t *testing.T, p Protocol) {
 	})
 
 	settles := []struct{ op, action, body string }{
-		{"failJob", "fail", `{"attempt":1,"error":{"message":"boom"},"retry_after_ms":1000}`},
-		{"releaseJob", "release", `{"attempt":1,"delay_ms":1000}`},
+		{"failJob", "fail", `{"attempt":1,"error":{"message":"boom"},"retry_after_ms":3600000}`},
+		{"releaseJob", "release", `{"attempt":1,"delay_ms":3600000}`},
 		{"cancelJob", "cancel", `{"attempt":1,"reason":{"message":"no"}}`},
 	}
 	for _, s := range settles {
 		t.Run(s.action, func(t *testing.T) {
 			id := p.Add(t, p.Queue, 1)
-			c.call(t, "fetchJobs", "POST", "/queues/"+p.Queue+"/fetch", `{"limit":1}`).status(t, 200)
-			path := "/queues/" + p.Queue + "/jobs/" + id.String() + "/" + s.action
+			resp := c.call(t, "fetchJobs", "POST", queue+"/fetch", `{"limit":1}`)
+			resp.status(t, 200)
+			if jobs := resp.array(t, "jobs"); len(jobs) != 1 || object(t, jobs[0])["id"] != id.String() {
+				t.Fatalf("fetched %v, want only job %s", jobs, id)
+			}
+			path := queue + "/jobs/" + id.String() + "/" + s.action
 			c.call(t, s.op, "POST", path, s.body).status(t, 204)
 			c.call(t, s.op, "POST", path, s.body).status(t, 204)
 		})
@@ -93,24 +100,24 @@ func TestProtocol(t *testing.T, p Protocol) {
 
 	t.Run("depth", func(t *testing.T) {
 		p.Add(t, p.Queue, 1)
-		resp := c.call(t, "queueDepth", "GET", "/queues/"+p.Queue+"/depth", "")
+		resp := c.call(t, "queueDepth", "GET", queue+"/depth", "")
 		resp.status(t, 200)
-		if resp.body["available"].(float64) < 1 {
+		if n, _ := resp.body["available"].(float64); n < 1 {
 			t.Fatalf("depth = %v, want a ready job", resp.body)
 		}
 	})
 
 	t.Run("missing queue", func(t *testing.T) {
-		c.call(t, "fetchJobs", "POST", "/queues/"+p.MissingQueue+"/fetch", `{"limit":1}`).problem(t, 404, "queue_not_found")
-		c.call(t, "queueDepth", "GET", "/queues/"+p.MissingQueue+"/depth", "").problem(t, 404, "queue_not_found")
+		c.call(t, "fetchJobs", "POST", missing+"/fetch", `{"limit":1}`).problem(t, 404, "queue_not_found")
+		c.call(t, "queueDepth", "GET", missing+"/depth", "").problem(t, 404, "queue_not_found")
 	})
 
 	t.Run("bad requests", func(t *testing.T) {
-		job := "/queues/" + p.Queue + "/jobs/" + uuid.NewV7().String()
+		job := queue + "/jobs/" + uuid.NewV7().String()
 		for _, r := range []struct{ op, path, body string }{
-			{"fetchJobs", "/queues/" + p.Queue + "/fetch", `{"limit":0}`},
-			{"fetchJobs", "/queues/" + p.Queue + "/fetch", `{`},
-			{"completeJob", "/queues/" + p.Queue + "/jobs/not-a-uuid/complete", `{"attempt":1}`},
+			{"fetchJobs", queue + "/fetch", `{"limit":0}`},
+			{"fetchJobs", queue + "/fetch", `{`},
+			{"completeJob", queue + "/jobs/not-a-uuid/complete", `{"attempt":1}`},
 			{"completeJob", job + "/complete", `{"attempt":0}`},
 			{"failJob", job + "/fail", `{"attempt":1,"error":`},
 			{"extendLeases", "/leases/extend", `{"leases":[{"queue":"q","id":"` + uuid.NewV7().String() + `","attempt":0}]}`},
@@ -154,6 +161,24 @@ func (c *protocolClient) call(t *testing.T, op, method, path, body string) proto
 		}
 	}
 	return resp
+}
+
+func (r protocolResponse) array(t *testing.T, field string) []any {
+	t.Helper()
+	a, ok := r.body[field].([]any)
+	if !ok {
+		t.Fatalf("%s is not an array: %s", field, r.raw)
+	}
+	return a
+}
+
+func object(t *testing.T, v any) map[string]any {
+	t.Helper()
+	o, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("%v is not an object", v)
+	}
+	return o
 }
 
 func (r protocolResponse) status(t *testing.T, want int) {
@@ -260,10 +285,11 @@ func validate(spec, schema map[string]any, v any, at string) error {
 				return fmt.Errorf("%s: missing %s", at, name)
 			}
 		}
+		// Members the schema does not name are allowed, as JSON Schema allows them.
 		for name, val := range obj {
 			prop, ok := props[name].(map[string]any)
 			if !ok {
-				return fmt.Errorf("%s: %s is not in the schema", at, name)
+				continue
 			}
 			if err := validate(spec, prop, val, at+"."+name); err != nil {
 				return err

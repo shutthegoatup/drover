@@ -2,8 +2,8 @@
 // that workers can lease jobs without a database connection.
 //
 // The protocol is specified by [Spec], an OpenAPI 3.1 document. Durations on the wire are
-// whole milliseconds counted from when the server answered, so a client's clock never has
-// to agree with the server's.
+// whole milliseconds, which a client counts from when it sent the request, so its clock
+// never has to agree with the server's.
 package droverhttp
 
 import (
@@ -74,6 +74,14 @@ type extendResponse struct {
 	Leases []wireExtension `json:"leases"`
 }
 
+// settleRequest is the body of a settle, which names the attempt it settles.
+type settleRequest interface{ attemptNumber() int }
+
+func (r *completeRequest) attemptNumber() int { return r.Attempt }
+func (r *failRequest) attemptNumber() int     { return r.Attempt }
+func (r *releaseRequest) attemptNumber() int  { return r.Attempt }
+func (r *cancelRequest) attemptNumber() int   { return r.Attempt }
+
 type completeRequest struct {
 	Attempt int             `json:"attempt"`
 	Output  json.RawMessage `json:"output,omitempty"`
@@ -111,6 +119,8 @@ type problem struct {
 // Problem codes.
 const (
 	codeBadRequest    = "bad_request"
+	codeNotFound      = "not_found"
+	codeTooLarge      = "too_large"
 	codeForbidden     = "forbidden"
 	codeQueueNotFound = "queue_not_found"
 	codeLeaseLost     = "lease_lost"

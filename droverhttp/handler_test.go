@@ -19,10 +19,12 @@ import (
 )
 
 func TestProtocolOnMemory(t *testing.T) {
-	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	// A queue name that needs escaping in a path.
+	const queue = "renders/a b?"
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{queue}})
 	drovertest.TestProtocol(t, drovertest.Protocol{
 		Handler:      droverhttp.NewHandler(m, droverhttp.HandlerConfig{}),
-		Queue:        "q",
+		Queue:        queue,
 		MissingQueue: "missing",
 		Add:          func(_ *testing.T, queue string, data any) uuid.UUID { return m.Add(queue, data) },
 	})
@@ -164,12 +166,20 @@ func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestClientErrors(t *testing.T) {
-	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q", "a b/c%"}})
 	c, err := droverhttp.NewClient("http://drover.test/prefix/", droverhttp.ClientConfig{
 		HTTPClient: &http.Client{Transport: handlerTransport{http.StripPrefix("/prefix", droverhttp.NewHandler(m, droverhttp.HandlerConfig{}))}},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	id := m.Add("a b/c%", 1)
+	jobs, err := c.Fetch(t.Context(), "a b/c%", 1)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != id {
+		t.Fatalf("fetch from a queue whose name needs escaping = %v, %v", jobs, err)
+	}
+	if err := c.Complete(t.Context(), jobs[0].Lease(), nil); err != nil {
+		t.Fatalf("complete in that queue: %v", err)
 	}
 	if _, err := c.Fetch(t.Context(), "missing", 1); !errors.Is(err, drover.ErrQueueNotFound) {
 		t.Errorf("fetch from a missing queue: err = %v, want ErrQueueNotFound", err)
