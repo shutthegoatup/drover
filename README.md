@@ -97,8 +97,20 @@ it some other way can prove it conforms with `droverhttptest.TestProtocol`.
 
 `Client.Migrate` creates or upgrades the schema, committing each step on its own, and is
 safe to call from every process at start. `Client.MigrateTo` moves it to a given version,
-down as well as up. To apply the DDL with your own tooling instead, take each step's up and
-down SQL from `Client.Migrations` and run each in its own transaction.
+down as well as up.
+
+To run the DDL with the migration tool you already use instead, write drover's migrations
+out in its format and add the directory to your deploy:
+
+```sh
+go run github.com/shutthegoatup/drover/cmd/drover-migrations@latest -format goose -out db/drover
+```
+
+The formats are `goose`, `golang-migrate` (which Atlas imports too) and `tern`; CI applies
+each with the tool itself and checks it makes the schema `Migrate` makes. Point the tool at
+a version table of its own for drover's directory, since the files number drover's versions
+from 1. Run the command again after upgrading drover. `drover.MigrationFiles` does the same
+from Go, and `Client.Migrations` gives each step's up and down SQL for anything else.
 
 Migrations are written so the previous release keeps working against the new schema: during a
 rolling deploy, the old version's `Migrate` leaves the newer schema alone and carries on, and

@@ -118,19 +118,23 @@ type Migration struct {
 // its DDL through its own tooling. Run each in its own transaction, in order; Migrate then
 // finds the work done.
 func (c *Client) Migrations() ([]Migration, error) {
+	return migrationSteps(c.schema, c.sql)
+}
+
+func migrationSteps(schemaName string, sql *schemaSQL) ([]Migration, error) {
 	all, err := migrations()
 	if err != nil {
 		return nil, err
 	}
-	schema := pgx.Identifier{c.schema}.Sanitize()
+	schema := pgx.Identifier{schemaName}.Sanitize()
 	out := make([]Migration, len(all))
 	for i, m := range all {
 		var up strings.Builder
 		if i == 0 {
 			fmt.Fprintf(&up, "%s;\n\n%s;\n\n", createSchema(schema), createMigrationTable(schema))
 		}
-		fmt.Fprintf(&up, "%s\n\n%s;\n", strings.TrimSpace(c.sql.rewrite(m.up)), recordVersion(schema, m))
-		down := fmt.Sprintf("%s\n\n%s;\n", strings.TrimSpace(c.sql.rewrite(m.down)), forgetVersion(schema, m))
+		fmt.Fprintf(&up, "%s\n\n%s;\n", strings.TrimSpace(sql.rewrite(m.up)), recordVersion(schema, m))
+		down := fmt.Sprintf("%s\n\n%s;\n", strings.TrimSpace(sql.rewrite(m.down)), forgetVersion(schema, m))
 		out[i] = Migration{Version: m.version, Name: m.name, SQL: up.String(), Down: down, Requires: m.requires}
 	}
 	return out, nil
