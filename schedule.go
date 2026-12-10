@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
 
-// Schedule sends a job to a queue at the times a cron expression names.
+// Schedule sends a job to a queue at the times a cron expression names. The zero value of
+// each option leaves the job as a plain Send would.
 type Schedule struct {
 	Name  string
 	Queue string
@@ -20,15 +22,34 @@ type Schedule struct {
 	TimeZone string
 	Data     json.RawMessage
 	Priority int
+
+	// RunOnStart fires the schedule as soon as a supervisor sees it start: when it is
+	// created, and when its expression or zone changes. Otherwise it first fires at its
+	// next time. Putting it again unchanged does not fire it.
+	RunOnStart bool
+
+	// MaxAttempts overrides the queue's MaxAttempts for the jobs it sends.
+	MaxAttempts int
+
+	// UniqueWhileUnfinished skips a firing while the job the schedule last sent has not
+	// finished, so that a frequent schedule does not pile up jobs behind a slow worker.
+	UniqueWhileUnfinished bool
+
 	// NextRunAt is when the schedule next fires; zero until the supervisor has worked it out.
 	NextRunAt time.Time
 }
+
+// scheduleKey is the dedupe key of the jobs a schedule with UniqueWhileUnfinished sends.
+func scheduleKey(name string) string { return "drover:schedule:" + name }
 
 // PutSchedule creates the schedule, or replaces the one with its name. The supervisor
 // sends its jobs. A schedule keeps its next run unless its expression or zone changes.
 func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	if s.Name == "" || s.Queue == "" {
 		return errors.New("drover: a schedule needs a name and a queue")
+	}
+	if s.MaxAttempts < 0 || s.MaxAttempts > math.MaxInt32 {
+		return fmt.Errorf("drover: schedule %q: MaxAttempts %d out of range", s.Name, s.MaxAttempts)
 	}
 	if s.TimeZone == "" {
 		s.TimeZone = "UTC"
@@ -48,9 +69,15 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	if err != nil {
 		return fmt.Errorf("drover: schedule %q: encoding data: %w", s.Name, err)
 	}
+	var maxAttempts *int32
+	if s.MaxAttempts > 0 {
+		n := int32(s.MaxAttempts)
+		maxAttempts = &n
+	}
 	return c.queries.PutSchedule(ctx, c.conn(), dbsqlc.PutScheduleParams{
 		Name: s.Name, Queue: s.Queue, Cron: s.Cron, TimeZone: s.TimeZone,
-		Priority: int32(s.Priority), Data: data, Now: c.clock(),
+		Priority: int32(s.Priority), Data: data, RunOnStart: s.RunOnStart, MaxAttempts: maxAttempts,
+		UniqueWhileUnfinished: s.UniqueWhileUnfinished, Now: c.clock(),
 	})
 }
 
@@ -73,7 +100,9 @@ func (c *Client) Schedules(ctx context.Context) ([]Schedule, error) {
 	for i, r := range rows {
 		out[i] = Schedule{
 			Name: r.Name, Queue: r.Queue, Cron: r.Cron, TimeZone: r.TimeZone,
-			Data: json.RawMessage(r.Data), Priority: int(r.Priority), NextRunAt: deref(r.NextRunAt),
+			Data: json.RawMessage(r.Data), Priority: int(r.Priority), RunOnStart: r.RunOnStart,
+			MaxAttempts: int(deref(r.MaxAttempts)), UniqueWhileUnfinished: r.UniqueWhileUnfinished,
+			NextRunAt: deref(r.NextRunAt),
 		}
 	}
 	return out, nil

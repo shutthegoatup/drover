@@ -254,11 +254,14 @@ func (s *Supervisor) cron(ctx context.Context) (int, error) {
 				s.cfg.Logger.ErrorContext(ctx, "drover: schedule has no next run; trying again later",
 					"schedule", r.Name, "error", err, "retry", s.cfg.ScheduleRetry)
 				at = r.Now.Add(s.cfg.ScheduleRetry)
-			} else if r.NextRunAt != nil {
-				if err := s.fire(ctx, c, r); err != nil {
+			} else if r.NextRunAt != nil || r.RunOnStart {
+				sent, err := s.fire(ctx, c, r)
+				if err != nil {
 					return err
 				}
-				fired++
+				if sent {
+					fired++
+				}
 			}
 			next.Name = append(next.Name, r.Name)
 			next.NextRunAt = append(next.NextRunAt, at)
@@ -268,13 +271,24 @@ func (s *Supervisor) cron(ctx context.Context) (int, error) {
 	return fired, err
 }
 
-func (s *Supervisor) fire(ctx context.Context, c *Client, r dbsqlc.LockDueSchedulesRow) error {
-	_, err := c.Send(ctx, r.Queue, json.RawMessage(r.Data), Priority(int(r.Priority)))
-	if errors.Is(err, ErrQueueNotFound) {
-		s.cfg.Logger.WarnContext(ctx, "drover: schedule's queue does not exist", "schedule", r.Name, "queue", r.Queue)
-		return nil
+// fire sends the schedule's job and reports whether it sent one.
+func (s *Supervisor) fire(ctx context.Context, c *Client, r dbsqlc.LockDueSchedulesRow) (bool, error) {
+	opts := []SendOption{Priority(int(r.Priority)), MaxAttempts(int(deref(r.MaxAttempts)))}
+	if r.UniqueWhileUnfinished {
+		opts = append(opts, UniqueWhileUnfinished(scheduleKey(r.Name)))
 	}
-	return err
+	sent, err := c.Send(ctx, r.Queue, json.RawMessage(r.Data), opts...)
+	switch {
+	case errors.Is(err, ErrQueueNotFound):
+		s.cfg.Logger.WarnContext(ctx, "drover: schedule's queue does not exist", "schedule", r.Name, "queue", r.Queue)
+		return false, nil
+	case err != nil:
+		return false, err
+	case sent.Duplicate:
+		s.cfg.Logger.DebugContext(ctx, "drover: schedule's last job has not finished; skipping", "schedule", r.Name)
+		return false, nil
+	}
+	return true, nil
 }
 
 func nextRun(cron, zone string, after time.Time) (time.Time, error) {

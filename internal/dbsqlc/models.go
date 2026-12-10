@@ -196,15 +196,18 @@ type Queue struct {
 }
 
 type Schedule struct {
-	Name      string
-	Queue     string
-	Cron      string
-	TimeZone  string
-	Priority  int32
-	Data      []byte
-	NextRunAt *time.Time
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	Name                  string
+	Queue                 string
+	Cron                  string
+	TimeZone              string
+	Priority              int32
+	Data                  []byte
+	NextRunAt             *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	RunOnStart            bool
+	MaxAttempts           *int32
+	UniqueWhileUnfinished bool
 }
 
 type Supervisor struct {
