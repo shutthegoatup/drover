@@ -2,6 +2,7 @@ package drover
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -50,6 +51,20 @@ func pgCode(err error) string {
 }
 
 const (
-	uniqueViolation     = "23505"
-	foreignKeyViolation = "23503"
+	uniqueViolation      = "23505"
+	foreignKeyViolation  = "23503"
+	serializationFailure = "40001"
+	internalError        = "XX000"
 )
+
+// raced reports a transaction that failed uncommitted because it raced another, so that
+// running it again may succeed. YugabyteDB reports some such races only at commit, as an
+// internal error.
+func raced(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == serializationFailure ||
+		pgErr.Code == internalError && strings.HasPrefix(pgErr.Message, "Commit of transaction that requires restart")
+}

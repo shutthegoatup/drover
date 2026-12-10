@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,6 +38,18 @@ func pool(t testing.TB) *pgxpool.Pool {
 		t.Skip("DROVER_TEST_DATABASE_URL is not set")
 	}
 	return p
+}
+
+// skipOnYugabyte skips a test that reads what YugabyteDB does not report, saying what.
+func skipOnYugabyte(t testing.TB, what string) {
+	t.Helper()
+	var version string
+	if err := pool(t).QueryRow(t.Context(), "SELECT version()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(version, "-YB-") {
+		t.Skip("YugabyteDB does not report " + what)
+	}
 }
 
 // testClock is a clock a test moves by hand.

@@ -26,12 +26,17 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	if limit <= 0 || limit > math.MaxInt32 {
 		return nil, fmt.Errorf("drover: fetch limit %d out of range", limit)
 	}
-	var b pgx.Batch
-	dbsqlc.QueueClaim(&b, c.sql.rewrite, dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)})
-	br := c.db.SendBatch(ctx, &b)
-	gate, rows, err := dbsqlc.ReadClaim(br)
-	if closeErr := br.Close(); err == nil {
-		err = closeErr
+	arg := dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)}
+	gate, rows, err := c.claim(ctx, arg)
+	// Outside the caller's transaction the batch is its own, so a failed one claimed
+	// nothing and can be sent again. Inside it, the failure aborted the caller's.
+	if _, inTx := c.db.(pgx.Tx); !inTx {
+		for range c.fetchRetries {
+			if !raced(err) || ctx.Err() != nil {
+				break
+			}
+			gate, rows, err = c.claim(ctx, arg)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -42,6 +47,19 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	jobs := rawJobs(rows)
 	slices.SortFunc(jobs, fetchOrder)
 	return jobs, nil
+}
+
+// claim sends the claim as one batch. A pgx.Batch keeps state from being sent, so each
+// attempt needs a new one.
+func (c *Client) claim(ctx context.Context, arg dbsqlc.ClaimJobsParams) (dbsqlc.GateQueueRow, []dbsqlc.Job, error) {
+	var b pgx.Batch
+	dbsqlc.QueueClaim(&b, c.sql.rewrite, arg)
+	br := c.db.SendBatch(ctx, &b)
+	gate, rows, err := dbsqlc.ReadClaim(br)
+	if closeErr := br.Close(); err == nil {
+		err = closeErr
+	}
+	return gate, rows, err
 }
 
 func fetchOrder(a, b *RawJob) int {

@@ -216,6 +216,7 @@ func TestDebounce(t *testing.T) {
 // running job; it sends a new one.
 func TestDebounceAgainstFetchInterleaved(t *testing.T) {
 	t.Parallel()
+	skipOnYugabyte(t, "lock waits in pg_stat_activity")
 	ctx := t.Context()
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})

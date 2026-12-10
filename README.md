@@ -120,6 +120,9 @@ fail). Each test migrates its own schema and drops it afterwards.
 DROVER_TEST_DATABASE_URL=postgres://postgres:test@localhost:5432/postgres go test -race ./...
 ```
 
+The suite runs on YugabyteDB too, with `-parallel 1`, since its schema changes conflict when
+run at once. It skips the tests that read what YugabyteDB does not report, such as lock waits.
+
 `DROVER_TEST_PLANS=1` also checks every query's plan at a million rows, which takes a few
 minutes.
 

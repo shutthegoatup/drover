@@ -191,6 +191,7 @@ func TestRetryJob(t *testing.T) {
 // second would count running jobs without the first's lock.
 func TestClaimBatchIsOneTransaction(t *testing.T) {
 	t.Parallel()
+	skipOnYugabyte(t, "a transaction id for a batch's implicit transaction")
 	ctx := t.Context()
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{MaxRunning: 1})
