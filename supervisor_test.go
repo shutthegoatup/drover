@@ -57,7 +57,7 @@ func TestOnPass(t *testing.T) {
 	send(t, c, "q", 1, After(time.Minute))
 	clock.Advance(time.Minute)
 	runOnce(t, s)
-	want := map[Pass]int{PassPromote: 1, PassExpire: 0, PassCron: 0, PassRetain: 0}
+	want := map[Pass]int{PassPromote: 1, PassExpire: 0, PassRelease: 0, PassCron: 0, PassRetain: 0}
 	if !maps.Equal(rows, want) {
 		t.Fatalf("passes reported %v, want %v", rows, want)
 	}

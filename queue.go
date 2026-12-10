@@ -181,7 +181,8 @@ func (c *Client) Queues(ctx context.Context) ([]*QueueInfo, error) {
 
 // DeleteQueue deletes the queue and all its jobs, which costs time in proportion to the
 // number of jobs. Stop sending to the queue first: a job sent while it is deleted can be
-// left behind.
+// left behind. Jobs elsewhere that waited for one of its unfinished jobs are released as if
+// it had been cancelled.
 func (c *Client) DeleteQueue(ctx context.Context, name string) error {
 	return c.inTx(ctx, func(tx templated) error {
 		n, err := c.queries.DeleteQueue(ctx, tx, name)
@@ -194,8 +195,18 @@ func (c *Client) DeleteQueue(ctx context.Context, name string) error {
 		if n == 0 {
 			return fmt.Errorf("%w: %q", ErrQueueNotFound, name)
 		}
-		_, err = c.queries.DeleteQueueJobs(ctx, tx, name)
-		return err
+		finished, err := c.queries.FinishedDependenciesOfQueue(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if err := c.releaseDependents(ctx, tx, finished); err != nil {
+			return err
+		}
+		unfinished, err := c.queries.DeleteQueueJobs(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		return c.releaseDependents(ctx, tx, unfinished)
 	})
 }
 

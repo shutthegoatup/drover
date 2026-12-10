@@ -121,15 +121,52 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 	return out, nil
 }
 
-// Complete ends the attempt's job successfully, recording output, which may be nil.
+// Complete ends the attempt's job successfully, recording output, which may be nil, and
+// releases the jobs that waited only for it.
+//
+// In a REPEATABLE READ or SERIALIZABLE transaction, a settle cannot see a dependent sent
+// after the transaction's snapshot; the supervisor's release pass releases it instead.
 func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessage) error {
 	if err := checkJSON("output", output); err != nil {
 		return err
 	}
-	n, err := c.queries.CompleteJob(ctx, c.conn(), dbsqlc.CompleteJobParams{
+	var b pgx.Batch
+	dbsqlc.QueueComplete(&b, c.sql.rewrite, dbsqlc.CompleteJobParams{
 		Output: output, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
 	})
+	br := c.db.SendBatch(ctx, &b)
+	n, err := dbsqlc.ReadComplete(br)
+	if closeErr := br.Close(); err == nil {
+		err = closeErr
+	}
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeCompleted)
+}
+
+// releaseDependents releases the dependents of jobs that an earlier statement in tx
+// finished or deleted, then those of the dependents it cancelled, one generation per
+// statement: each must see the edges sent while the one before waited for locks.
+func (c *Client) releaseDependents(ctx context.Context, tx templated, ids []uuid.UUID) error {
+	_, err := c.releaseCounting(ctx, tx, ids)
+	return err
+}
+
+// releaseCounting is releaseDependents, reporting how many jobs it changed.
+func (c *Client) releaseCounting(ctx context.Context, tx templated, ids []uuid.UUID) (int, error) {
+	changed := 0
+	for len(ids) > 0 {
+		rows, err := c.queries.ReleaseDependents(ctx, tx, dbsqlc.ReleaseDependentsParams{ID: ids, Now: c.clock()})
+		if err != nil {
+			return changed, err
+		}
+		changed += len(rows)
+		ids = ids[:0:0]
+		for _, r := range rows {
+			if r.State == dbsqlc.JobStateCancelled {
+				ids = append(ids, r.ID)
+			}
+		}
+	}
+	return changed, nil
 }
 
 // Failure says why an attempt failed.
@@ -149,22 +186,31 @@ func ErrorJSON(err error) json.RawMessage {
 }
 
 // Fail records a failed attempt. The job runs again after the retry delay or, with its
-// attempts spent, fails for good, sending a copy to the queue's dead-letter queue.
+// attempts spent, fails for good, sending a copy to the queue's dead-letter queue and
+// releasing the jobs that waited for it.
 func (c *Client) Fail(ctx context.Context, lease Lease, f Failure) error {
 	if err := checkJSON("error", f.Error); err != nil {
 		return err
 	}
-	rows, err := c.queries.FailJobs(ctx, c.conn(), dbsqlc.FailJobsParams{
-		Now:           c.clock(),
-		ID:            []uuid.UUID{lease.ID},
-		Queue:         []string{lease.Queue},
-		Attempt:       []int32{int32(lease.Attempt)},
-		Error:         [][]byte{f.Error},
-		RetryAfter:    []time.Duration{max(f.RetryAfter, 0)},
-		HasRetryAfter: []bool{f.RetryAfter > 0},
-		DeadLetterID:  []uuid.UUID{uuid.NewV7()},
+	var n int64
+	err := c.inTx(ctx, func(tx templated) error {
+		rows, err := c.queries.FailJobs(ctx, tx, dbsqlc.FailJobsParams{
+			Now:           c.clock(),
+			ID:            []uuid.UUID{lease.ID},
+			Queue:         []string{lease.Queue},
+			Attempt:       []int32{int32(lease.Attempt)},
+			Error:         [][]byte{f.Error},
+			RetryAfter:    []time.Duration{max(f.RetryAfter, 0)},
+			HasRetryAfter: []bool{f.RetryAfter > 0},
+			DeadLetterID:  []uuid.UUID{uuid.NewV7()},
+		})
+		n = int64(len(rows))
+		if err != nil || n == 0 || rows[0].State != dbsqlc.JobStateFailed {
+			return err
+		}
+		return c.releaseDependents(ctx, tx, []uuid.UUID{lease.ID})
 	})
-	return c.settled(ctx, lease, int64(len(rows)), err, dbsqlc.AttemptOutcomeFailed)
+	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeFailed)
 }
 
 // Release gives the job back unfinished, ready again after delay. The attempt does not
@@ -176,14 +222,22 @@ func (c *Client) Release(ctx context.Context, lease Lease, delay time.Duration) 
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeReleased)
 }
 
-// Cancel ends the attempt's job for good, without retrying it. Reason, which may be nil,
-// is stored as the job's error.
+// Cancel ends the attempt's job for good, without retrying it, and releases the jobs that
+// waited for it. Reason, which may be nil, is stored as the job's error.
 func (c *Client) Cancel(ctx context.Context, lease Lease, reason json.RawMessage) error {
 	if err := checkJSON("reason", reason); err != nil {
 		return err
 	}
-	n, err := c.queries.CancelLease(ctx, c.conn(), dbsqlc.CancelLeaseParams{
-		Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	var n int64
+	err := c.inTx(ctx, func(tx templated) error {
+		var err error
+		n, err = c.queries.CancelLease(ctx, tx, dbsqlc.CancelLeaseParams{
+			Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+		})
+		if err != nil || n == 0 {
+			return err
+		}
+		return c.releaseDependents(ctx, tx, []uuid.UUID{lease.ID})
 	})
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeCancelled)
 }

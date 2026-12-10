@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 	"uuid"
 
@@ -47,6 +48,12 @@ type SupervisorConfig struct {
 type Supervisor struct {
 	c   *Client
 	cfg SupervisorConfig
+
+	// sweep is where the release pass reads the dependency table next.
+	sweep struct {
+		sync.Mutex
+		after, until uuid.UUID
+	}
 }
 
 // NewSupervisor returns a Supervisor for c's schema.
@@ -77,6 +84,10 @@ const (
 	PassExpire  Pass = "expire"
 	PassCron    Pass = "cron"
 	PassRetain  Pass = "retain"
+	// PassRelease releases jobs left waiting for jobs that have already finished. Each pass
+	// reads the next BatchSize rows of what jobs wait for, so a job may take several passes
+	// to be reached.
+	PassRelease Pass = "release"
 )
 
 // PassInfo describes one supervisor pass.
@@ -125,7 +136,7 @@ type pass struct {
 
 // pass runs the passes and returns those that succeeded.
 func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
-	passes := []pass{{PassPromote, s.promote}, {PassExpire, s.expire}, {PassCron, s.cron}}
+	passes := []pass{{PassPromote, s.promote}, {PassExpire, s.expire}, {PassRelease, s.release}, {PassCron, s.cron}}
 	if retain {
 		passes = append(passes, pass{PassRetain, s.retain})
 	}
@@ -192,6 +203,53 @@ var (
 	timeLimitJSON    = ErrorJSON(errors.New("time limit exceeded"))
 )
 
+// release reads the next slice of the dependency table and releases the jobs waiting on
+// those of it that finished without releasing them. A pass reads one slice, so its cost
+// does not grow with the number of jobs waiting. A sweep ends at the greatest key the table
+// held when it began, so jobs sent waiting meanwhile cannot keep it from starting again.
+func (s *Supervisor) release(ctx context.Context) (int, error) {
+	s.sweep.Lock()
+	defer s.sweep.Unlock()
+	if s.sweep.after == (uuid.UUID{}) {
+		end, err := s.c.queries.DependencySweepEnd(ctx, s.c.conn())
+		if err != nil {
+			return 0, err
+		}
+		s.sweep.until = end
+	}
+	slice, err := s.c.queries.DependencySlice(ctx, s.c.conn(), dbsqlc.DependencySliceParams{
+		After: s.sweep.after, Until: s.sweep.until, Max: int32(s.cfg.BatchSize),
+	})
+	if err != nil {
+		return 0, err
+	}
+	var finished []uuid.UUID
+	edges := 0
+	for _, w := range slice {
+		edges += int(w.Edges)
+		if w.Finished {
+			finished = append(finished, w.DependsOnID)
+		}
+	}
+	changed := 0
+	if len(finished) > 0 {
+		err := s.c.inTx(ctx, func(tx templated) error {
+			var err error
+			changed, err = s.c.releaseCounting(ctx, tx, finished)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
+	if edges < s.cfg.BatchSize {
+		s.sweep.after = uuid.UUID{}
+	} else {
+		s.sweep.after = slice[len(slice)-1].DependsOnID
+	}
+	return changed, nil
+}
+
 // expire fails the attempts whose lease ran out. The rows stay locked from selection to
 // failure, so other supervisors skip them.
 func (s *Supervisor) expire(ctx context.Context) (int, error) {
@@ -220,7 +278,16 @@ func (s *Supervisor) expire(ctx context.Context) (int, error) {
 			}
 			rows, err := s.c.queries.FailJobs(ctx, tx, arg)
 			failed = len(rows)
-			return err
+			if err != nil {
+				return err
+			}
+			var ended []uuid.UUID
+			for _, r := range rows {
+				if r.State == dbsqlc.JobStateFailed {
+					ended = append(ended, r.ID)
+				}
+			}
+			return s.c.releaseDependents(ctx, tx, ended)
 		})
 		return failed, err
 	})
