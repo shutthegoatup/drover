@@ -1,0 +1,171 @@
+package drover
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+func sqlDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db := stdlib.OpenDBFromPool(pool(t))
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func beginSQL(t *testing.T, db *sql.DB) *sql.Tx {
+	t.Helper()
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tx.Rollback() })
+	return tx
+}
+
+func TestSendInSQLTx(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	db := sqlDB(t)
+
+	if _, err := c.With(SQLTx(beginSQL(t, db))).Send(ctx, "missing", 1); !errors.Is(err, ErrQueueNotFound) {
+		t.Fatalf("sending to a missing queue: err = %v", err)
+	}
+	for _, commit := range []bool{true, false} {
+		key := fmt.Sprint("key-", commit)
+		tx := beginSQL(t, db)
+		bound := c.With(SQLTx(tx))
+		sent, err := bound.Send(ctx, "q", map[string]int{"n": 1}, After(time.Minute), MaxAttempts(3), UniqueWhileQueued(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dup, err := bound.Send(ctx, "q", 5, UniqueWhileQueued(key)); err != nil || !dup.Duplicate {
+			t.Fatalf("a second send with the key: %+v, %v", dup, err)
+		}
+		many, err := bound.SendMany(ctx, Message{Queue: "q", Data: 2}, Message{Queue: "q", Data: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		debounced, err := bound.Send(ctx, "q", 4, Debounce(key+"-debounce"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := []Sent{sent, many[0], many[1], debounced}
+
+		if commit {
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range ids {
+				getJob(t, c, s.ID)
+			}
+			if j := getJob(t, c, sent.ID); j.State != StateScheduled || j.MaxAttempts != 3 || string(j.Data) != `{"n": 1}` {
+				t.Errorf("committed job = %+v", j)
+			}
+		} else {
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range ids {
+				if _, err := c.GetJob(ctx, s.ID); !errors.Is(err, ErrJobNotFound) {
+					t.Errorf("job %s outlived its rolled back transaction: %v", s.ID, err)
+				}
+			}
+		}
+	}
+}
+
+func TestSettleInSQLTx(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{RetryDelay: -1})
+	db := sqlDB(t)
+
+	for _, commit := range []bool{true, false} {
+		sent := send(t, c, "q", 1)
+		j := fetchOne(t, c, "q")
+		tx := beginSQL(t, db)
+		bound := c.With(SQLTx(tx))
+		if _, err := bound.Extend(ctx, Heartbeat{Lease: j.Lease(), Progress: json.RawMessage(`1`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := bound.Complete(ctx, j.Lease(), json.RawMessage(`{"ok": true}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := bound.Complete(ctx, j.Lease(), nil); err != nil {
+			t.Fatalf("repeating the settle: %v", err)
+		}
+		if err := bound.Fail(ctx, j.Lease(), Failure{}); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("a different settle after Complete: err = %v, want ErrLeaseLost", err)
+		}
+		want := StateRunning
+		if commit {
+			want = StateCompleted
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if got := getJob(t, c, sent.ID); got.State != want {
+			t.Fatalf("commit %v: job is %s, want %s", commit, got.State, want)
+		}
+		if !commit {
+			if err := c.Fail(ctx, j.Lease(), Failure{Error: ErrorJSON(errors.New("boom"))}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// Every other operation runs through the same adapter: reads that decode intervals and
+// enums, a batch, and a savepoint.
+func TestClientInSQLTx(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	tx := beginSQL(t, sqlDB(t))
+	bound := c.With(SQLTx(tx))
+	cfg := QueueConfig{Lease: 45 * time.Second, TimeLimit: time.Hour, MaxRunning: 2}
+	if err := bound.DeclareQueue(ctx, "q", cfg); err != nil {
+		t.Fatal(err)
+	}
+	q, err := bound.Queue(ctx, "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Config.Lease != cfg.Lease || q.Config.TimeLimit != cfg.TimeLimit || q.Config.MaxRunning != 2 {
+		t.Fatalf("queue = %+v", q.Config)
+	}
+	sent, err := bound.Send(ctx, "q", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := bound.Fetch(ctx, "q", 5)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != sent.ID || jobs[0].State != StateRunning {
+		t.Fatalf("fetched %+v, %v", jobs, err)
+	}
+	if got, err := bound.GetJob(ctx, sent.ID); err != nil || got.LeaseExpiresAt.Sub(got.AttemptedAt) != cfg.Lease {
+		t.Fatalf("job = %+v, %v", got, err)
+	}
+	if _, err := bound.GetJob(ctx, jobs[0].Lease().ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetJob(ctx, sent.ID); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("a job sent in an open transaction is visible outside it: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := getJob(t, c, sent.ID); got.State != StateRunning {
+		t.Fatalf("after commit: %s", got.State)
+	}
+}
