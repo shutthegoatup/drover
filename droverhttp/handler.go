@@ -166,11 +166,13 @@ func (h *handler) authorize(next wire.StrictHandlerFunc, operationID string) wir
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
-	if r.Context().Err() != nil {
+	if errors.Is(r.Context().Err(), context.Canceled) {
 		return
 	}
 	var p *problem
 	switch {
+	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
+		writeProblem(w, http.StatusServiceUnavailable, wire.Overloaded, "the request ran out of time")
 	case errors.As(err, &p):
 		writeProblem(w, p.status, p.code, p.detail)
 	case errors.Is(err, drover.ErrQueueNotFound):

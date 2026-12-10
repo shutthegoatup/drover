@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -290,8 +291,8 @@ func retryable(resp *http.Response, err error, once bool) (time.Duration, bool) 
 	if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 		return 0, false
 	}
-	secs, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
-	wait := time.Duration(max(secs, 0)) * time.Second
+	secs, _ := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 64)
+	wait := time.Duration(min(max(secs, 0), math.MaxInt64/int64(time.Second))) * time.Second
 	if !once {
 		return wait, true
 	}

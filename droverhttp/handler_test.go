@@ -270,6 +270,7 @@ func TestClientRetryLimits(t *testing.T) {
 			{"fetch, 503 overloaded", 503, "1", 3},
 			{"fetch, 500 overloaded", 500, "1", 1},
 			{"fetch, Retry-After past the longest wait", 503, "60", 1},
+			{"fetch, Retry-After that overflows a Duration", 503, "9223372036854775807", 1},
 		} {
 			calls.Store(0)
 			status.Store(int32(tc.status))
@@ -306,5 +307,31 @@ func TestClientUndecodableSuccess(t *testing.T) {
 	var herr *droverhttp.Error
 	if err == nil || errors.As(err, &herr) || !strings.Contains(err.Error(), "text/html") {
 		t.Fatalf("err = %v, want a decode error naming the content type", err)
+	}
+}
+
+type expiredBackend struct{ *drovertest.Memory }
+
+func (expiredBackend) Depth(ctx context.Context, _ string) (drover.Depth, error) {
+	<-ctx.Done()
+	return drover.Depth{}, ctx.Err()
+}
+
+// A request the host timed out is answered, unlike one whose client went away.
+func TestRequestDeadline(t *testing.T) {
+	h := droverhttp.NewHandler(expiredBackend{drovertest.NewMemory(drovertest.MemoryConfig{})}, droverhttp.HandlerConfig{Logger: discardLogger()})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/queues/q/depth", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "overloaded") {
+		t.Fatalf("timed-out request: %d %s", rec.Code, rec.Body)
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	cancel()
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/queues/q/depth", nil))
+	if rec.Body.Len() != 0 {
+		t.Fatalf("a request whose client went away was answered: %s", rec.Body)
 	}
 }
