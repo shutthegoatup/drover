@@ -1,5 +1,8 @@
 # drover
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/shutthegoatup/drover.svg)](https://pkg.go.dev/github.com/shutthegoatup/drover)
+[![CI](https://github.com/shutthegoatup/drover/actions/workflows/ci.yml/badge.svg)](https://github.com/shutthegoatup/drover/actions/workflows/ci.yml)
+
 A Postgres job queue for Go whose workers lease jobs, and need no database connection to do
 so.
 
@@ -12,11 +15,17 @@ so.
   retention.
 - Every operation's cost is bounded by what it touches, not by the size of the table.
 
-Status: v0.x. The API may change between minor versions until v1.
+Status: v0.x. The API may change between minor versions until v1; the
+[changelog](CHANGELOG.md) says when it does.
 
-## Requirements
+## Install
 
-Go 1.27 and Postgres 15 or later.
+```sh
+go get github.com/shutthegoatup/drover
+```
+
+Go 1.27 and Postgres 15 or later. The core package depends on pgx alone; the OpenAPI
+libraries are built only into programs that import `droverhttp`.
 
 ## Use
 
@@ -73,6 +82,35 @@ The protocol is specified in [`droverhttp/openapi.json`](droverhttp/openapi.json
 also documents the lease lifecycle for clients in other languages. A server that implements
 it some other way can prove it conforms with `drovertest.TestProtocol`.
 
+## Observability
+
+- Logs go to the `slog.Logger` in each config.
+- `WorkerConfig.Middleware` wraps every handler: time it there, and continue the trace that
+  `Config.Trace` stored on the job (`Job.Trace`) when it was sent.
+- `WorkerConfig.Hooks` reports fetches, heartbeats and how each attempt was settled;
+  `SupervisorConfig.OnPass` reports each supervisor pass. Neither brings a metrics library
+  with it: feed whichever you use.
+- `Client.Depth` measures a queue, and `Client.Health` says when each supervisor pass last
+  ran. Alert when a pass has not run for several intervals.
+
+## Migrations
+
+`Client.Migrate` creates or upgrades the schema, and is safe to call from every process at
+start. To apply the DDL with your own tooling instead, take it from `Client.Migrations`.
+
+A release that changes the schema says so in the changelog. Migrate before the new version
+starts; until v1, an older version is not promised to work against a newer schema.
+
+## What to expect
+
+- Delivery is at least once. A handler may run again after its lease is lost, so make it
+  safe to repeat; what drover guarantees is that only one attempt settles the job.
+- Workers poll: an idle queue is asked every `PollInterval`, backing off to
+  `PollIntervalMax` (1s and 5s by default), so a job sent to an idle queue starts within
+  that. There is no LISTEN/NOTIFY, so a worker holds no connection of its own and behaves
+  the same over HTTP as over Postgres.
+- The database is reached through pgx; there is no `database/sql` driver.
+
 ## Development
 
 Tests that need Postgres read `DROVER_TEST_DATABASE_URL` and skip without it (in CI they
@@ -84,6 +122,15 @@ DROVER_TEST_DATABASE_URL=postgres://postgres:test@localhost:5432/postgres go tes
 
 `DROVER_TEST_PLANS=1` also checks every query's plan at a million rows, which takes a few
 minutes.
+
+Benchmarks and fuzz tests run the same way:
+
+```sh
+go test -run '^$' -bench . .
+go test -run '^$' -fuzz FuzzHandler -fuzztime 30s ./droverhttp
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change.
 
 Generated code is committed, and CI fails if it is stale. Queries live in
 `internal/dbsqlc/*.sql`; the HTTP types, server and client come from

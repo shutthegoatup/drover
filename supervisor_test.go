@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -38,6 +39,36 @@ func TestPromote(t *testing.T) {
 		if j.ID.String() != ids[i] {
 			t.Errorf("job %d is %s, want %s", i, j.ID, ids[i])
 		}
+	}
+}
+
+func TestOnPass(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	rows := map[Pass]int{}
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+		if p.Err != nil {
+			t.Errorf("%s pass: %v", p.Pass, p.Err)
+		}
+		rows[p.Pass] += p.Rows
+	}})
+	send(t, c, "q", 1, After(time.Minute))
+	clock.Advance(time.Minute)
+	runOnce(t, s)
+	want := map[Pass]int{PassPromote: 1, PassExpire: 0, PassCron: 0, PassRetain: 0}
+	if !maps.Equal(rows, want) {
+		t.Fatalf("passes reported %v, want %v", rows, want)
+	}
+
+	clear(rows)
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.RunOnce(stopped); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce on a done context: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("passes cut short by shutdown were reported: %v", rows)
 	}
 }
 

@@ -43,6 +43,43 @@ func migrations() ([]migration, error) {
 	return all, nil
 }
 
+func createSchema(schema string) string { return "CREATE SCHEMA IF NOT EXISTS " + schema }
+
+func createMigrationTable(schema string) string {
+	return "CREATE TABLE IF NOT EXISTS " + schema +
+		".migration (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+}
+
+// Migration is one step of drover's schema.
+type Migration struct {
+	Version int
+	// SQL is the step's statements, written for the client's schema. They end by recording
+	// the version as applied.
+	SQL string
+}
+
+// Migrations returns the steps Migrate applies to an empty database, for a host that runs
+// its DDL through its own tooling. Run each in a transaction, in order; Migrate then finds
+// the work done.
+func (c *Client) Migrations() ([]Migration, error) {
+	all, err := migrations()
+	if err != nil {
+		return nil, err
+	}
+	schema := pgx.Identifier{c.schema}.Sanitize()
+	out := make([]Migration, len(all))
+	for i, m := range all {
+		var b strings.Builder
+		if i == 0 {
+			fmt.Fprintf(&b, "%s;\n\n%s;\n\n", createSchema(schema), createMigrationTable(schema))
+		}
+		b.WriteString(strings.TrimSpace(c.sql.rewrite(m.sql)))
+		fmt.Fprintf(&b, "\n\nINSERT INTO %s.migration (version) VALUES (%d);\n", schema, m.version)
+		out[i] = Migration{Version: m.version, SQL: b.String()}
+	}
+	return out, nil
+}
+
 // Migrate creates or upgrades drover's schema. Racing calls are safe: one migrates and the
 // rest find the work done. It returns ErrSchemaVersion if the schema is newer than this
 // version of drover knows.
@@ -56,11 +93,10 @@ func (c *Client) Migrate(ctx context.Context) error {
 		if _, err := tx.db.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "drover.migrate."+c.schema); err != nil {
 			return err
 		}
-		if _, err := tx.db.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+schema); err != nil {
+		if _, err := tx.db.Exec(ctx, createSchema(schema)); err != nil {
 			return err
 		}
-		if _, err := tx.db.Exec(ctx, "CREATE TABLE IF NOT EXISTS "+schema+
-			".migration (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"); err != nil {
+		if _, err := tx.db.Exec(ctx, createMigrationTable(schema)); err != nil {
 			return err
 		}
 		var current int

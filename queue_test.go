@@ -133,6 +133,38 @@ func TestMigrate(t *testing.T) {
 	}
 }
 
+func TestMigrationsAppliedByHand(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	p := pool(t)
+	c, _ := newClient(t, Config{})
+	if _, err := p.Exec(ctx, "DROP SCHEMA "+c.Schema()+" CASCADE"); err != nil {
+		t.Fatal(err)
+	}
+	steps, err := c.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range steps {
+		if _, err := p.Exec(ctx, m.SQL); err != nil {
+			t.Fatalf("migration %d: %v", m.Version, err)
+		}
+	}
+	var applied int
+	if err := p.QueryRow(ctx, "SELECT count(*) FROM "+c.Schema()+".migration").Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != len(steps) {
+		t.Fatalf("%d versions recorded, want %d", applied, len(steps))
+	}
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate after applying by hand: %v", err)
+	}
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	fetchOne(t, c, "q")
+}
+
 func TestMigrateRace(t *testing.T) {
 	t.Parallel()
 	p := pool(t)

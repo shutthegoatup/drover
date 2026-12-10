@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"strings"
 	"sync"
@@ -83,8 +84,8 @@ func New(db DB, cfg Config) (*Client, error) {
 	if cfg.DepthCap == 0 {
 		cfg.DepthCap = 10_000
 	}
-	if cfg.DepthCap < 0 {
-		return nil, errors.New("drover: negative DepthCap")
+	if cfg.DepthCap < 0 || cfg.DepthCap > math.MaxInt32 {
+		return nil, fmt.Errorf("drover: DepthCap %d is out of range", cfg.DepthCap)
 	}
 	defaults, err := cfg.QueueDefaults.resolve(builtinQueueDefaults)
 	if err != nil {

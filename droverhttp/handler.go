@@ -192,7 +192,7 @@ func badRequest(w http.ResponseWriter, _ *http.Request, err error) {
 func writeProblem(w http.ResponseWriter, status int, code wire.ProblemCode, detail string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(wire.Problem{Title: http.StatusText(status), Status: status, Detail: detail, Code: code})
+	_ = json.NewEncoder(w).Encode(wire.Problem{Title: http.StatusText(status), Status: status, Detail: detail, Code: code})
 }
 
 // validatingMux registers each generated route behind a check of the request against the

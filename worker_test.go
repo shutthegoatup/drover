@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -428,6 +429,108 @@ func TestWorkerMiddleware(t *testing.T) {
 		}
 		if got := strings.Join(order, ","); got != "outer,inner,handler" {
 			t.Fatalf("order = %s", got)
+		}
+	})
+}
+
+func TestWorkerHooks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: time.Minute})
+		done, snoozed, lost := m.Add("q", "done"), m.Add("q", "snooze"), m.Add("q", "lost")
+		var (
+			mu       sync.Mutex
+			fetched  int
+			beats    int
+			outcomes = map[uuid.UUID]drover.Outcome{}
+		)
+		cfg := quietConfig()
+		cfg.Hooks = drover.WorkerHooks{
+			Fetched: func(f drover.FetchInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				if f.Queue != "q" || f.Err != nil {
+					t.Errorf("Fetched(%q, err %v)", f.Queue, f.Err)
+				}
+				fetched += f.Jobs
+			},
+			Heartbeat: func(h drover.HeartbeatInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				if h.Err != nil {
+					t.Errorf("Heartbeat: %v", h.Err)
+				}
+				beats += h.Leases
+			},
+			Settled: func(s drover.SettleInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				if s.Err != nil {
+					t.Errorf("Settled(%s): %v", s.Job.ID, s.Err)
+				}
+				if snoozing := s.HandlerErr != nil; snoozing != (s.Job.ID == snoozed) {
+					t.Errorf("Settled(%s): handler error %v", s.Job.ID, s.HandlerErr)
+				}
+				outcomes[s.Job.ID] = s.Outcome
+			},
+		}
+		w := drover.NewWorker(m, cfg)
+		drover.Work(w, "q", func(ctx context.Context, j *drover.Job[string]) error {
+			switch j.Data {
+			case "snooze":
+				return drover.Snooze(time.Hour)
+			case "lost":
+				<-ctx.Done()
+			}
+			return nil
+		}, drover.Concurrency(3))
+		stop := runWorker(t, w)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		m.LoseLease(lost)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if fetched != 3 {
+			t.Errorf("Fetched counted %d jobs, want 3", fetched)
+		}
+		if beats != 2 {
+			t.Errorf("Heartbeat counted %d leases, want 2: one renewal, then the lost one", beats)
+		}
+		want := map[uuid.UUID]drover.Outcome{
+			done: drover.OutcomeCompleted, snoozed: drover.OutcomeReleased, lost: drover.OutcomeLeaseLost,
+		}
+		if !maps.Equal(outcomes, want) {
+			t.Errorf("outcomes = %v, want %v", outcomes, want)
+		}
+	})
+}
+
+func TestWorkerHooksSettleLosesLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		id := m.Add("q", 1)
+		var (
+			outcome drover.Outcome
+			settled error
+		)
+		cfg := quietConfig()
+		cfg.Hooks.Settled = func(s drover.SettleInfo) { outcome, settled = s.Outcome, s.Err }
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(context.Context, *drover.RawJob) error {
+			m.LoseLease(id)
+			return nil
+		})
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if outcome != drover.OutcomeLeaseLost || !errors.Is(settled, drover.ErrLeaseLost) {
+			t.Fatalf("Settled(%s, %v), want lease_lost with ErrLeaseLost", outcome, settled)
 		}
 	})
 }

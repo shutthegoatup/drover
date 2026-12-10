@@ -1,0 +1,35 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nolintlint
+    - unconvert
+    - unparam
+  settings:
+    gosec:
+      excludes:
+        - G104 # errcheck already reports unchecked errors.
+        - G115 # Counts and limits are narrowed to Postgres integers; their bounds are checked where they are set.
+        - G404 # math/rand jitters retry and poll waits; nothing secret depends on it.
+        - G704 # droverhttp.Client requests the base URL its caller configured.
+  exclusions:
+    generated: strict
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+          - unparam
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: strict

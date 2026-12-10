@@ -1,0 +1,22 @@
+# Changelog
+
+Notable changes to drover. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): until v1, a
+minor version may break the API, and a patch version never does.
+
+A change that needs `Client.Migrate` run again says so under **Schema**.
+
+## Unreleased
+
+### Added
+
+- The job queue: `Client`, `Worker`, `Supervisor`, schedules, dead-letter queues, dedupe
+  keys and debounce, and queues limited to N running jobs.
+- `droverhttp`: the lease protocol over HTTP, as a handler and a client.
+- `drovertest`: an in-memory transport, and a conformance test for the protocol.
+- `WorkerConfig.Hooks` and `SupervisorConfig.OnPass`, for metrics.
+- `Client.Migrations`, for applying the schema with your own tooling.
+
+### Schema
+
+- Version 1.
