@@ -10,6 +10,11 @@ From v0.2.0, every merge to main is released and the changes are in each
 [release's notes](https://github.com/shutthegoatup/drover/releases), which open with any
 breaking changes and say when the schema changed.
 
+### Added
+
+- `Client.CompleteJob`, which completes a job by id without a lease: for work its sender ended
+  up doing itself.
+
 ## [0.1.0] - 2026-12-10
 
 The first release.
