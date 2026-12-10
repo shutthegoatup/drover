@@ -52,11 +52,18 @@ done < <(git log --first-parent --format='%s%n%b%x00' "$range")
 schema=
 if [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
   schema='This release changes the schema. `Client.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
+  known=$("$(dirname "$0")/known-versions.sh" "$last")
   while IFS= read -r file; do
     first=$(git show "$target:$file" | sed -n 1p)
-    if [[ $first =~ ^--\ drover:requires\ ([0-9]+) ]]; then
-      breaking+="- Migration \`${file#migrations/}\` needs drovers that know schema version ${BASH_REMATCH[1]}: older ones refuse the new schema, so stop them before migrating."$'\n'
+    if [[ ! $first =~ ^--\ drover:requires\ ([0-9]+)$ ]]; then
+      continue
+    fi
+    requires=${BASH_REMATCH[1]}
+    if [ "$requires" -gt "$known" ]; then
+      breaking+="- Migration \`${file#migrations/}\` needs drovers that know schema version $requires, which $last does not: older releases refuse the new schema, so stop them before migrating."$'\n'
       schema='This release changes the schema in a way older releases cannot run against: stop them before `Client.Migrate` applies it.'
+    else
+      schema+=" Drovers that know fewer than $requires schema versions, older than $last, refuse it after migration \`${file#migrations/}\`: upgrade them first."
     fi
   done < <(git diff --no-renames --name-only --diff-filter=A "$last" "$target" -- 'migrations/*.up.sql')
 fi

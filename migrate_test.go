@@ -243,6 +243,8 @@ func TestParseRequires(t *testing.T) {
 		{up: "-- drover:requires 0\n", wantErr: true},
 		{up: "-- drover:requires two\n", wantErr: true},
 		{up: "-- drover:requiresX 2\n", wantErr: true},
+		{up: " -- drover:requires 2\n", wantErr: true},
+		{up: "-- drover:requires 2\r\nALTER TABLE x;", want: 2},
 	} {
 		got, err := parseRequires(tc.up, 2)
 		if (err != nil) != tc.wantErr || got != tc.want {
@@ -278,7 +280,11 @@ func TestMigrateToRacingMigrate(t *testing.T) {
 		t.Helper()
 		for {
 			var got int
-			q := `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = (hashtextextended($1, 0) & x'ffffffff'::bigint)::oid`
+			q := `SELECT count(*) FROM pg_locks
+			      WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+			        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+			        AND classid = ((hashtextextended($1, 0) >> 32) & x'ffffffff'::bigint)::oid
+			        AND objid = (hashtextextended($1, 0) & x'ffffffff'::bigint)::oid`
 			if err := p.QueryRow(ctx, q, "drover.migrate."+c.Schema()).Scan(&got); err != nil {
 				t.Fatal(err)
 			}

@@ -49,11 +49,13 @@ while IFS= read -r -d '' commit; do
   fi
 done < <(git log --first-parent --format='%s%n%b%x00' "$range")
 
-# A migration that older drovers refuse breaks a deploy that runs them beside this one.
+# A migration that the last release cannot run against breaks a deploy that runs it beside
+# this one. One that only shuts out older releases does not.
 if [ "$bump" != breaking ] && [ "$range" != "$target" ]; then
+  known=$("$(dirname "$0")/known-versions.sh" "${range%%..*}")
   while IFS= read -r file; do
     first=$(git show "$target:$file" | sed -n 1p)
-    if [[ $first == "-- drover:requires "* ]]; then
+    if [[ $first =~ ^--\ drover:requires\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt "$known" ]; then
       bump=breaking
     fi
   done < <(git diff --no-renames --name-only --diff-filter=A "$range" -- 'migrations/*.up.sql')

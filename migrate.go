@@ -62,10 +62,12 @@ func migrations() ([]migration, error) {
 }
 
 func parseRequires(up string, version int) (int, error) {
+	// The release scripts read the marker too, from the very start of the file.
 	first, _, _ := strings.Cut(up, "\n")
-	arg, ok := strings.CutPrefix(strings.TrimSpace(first), requiresMarker)
+	first = strings.TrimRight(first, "\r")
+	arg, ok := strings.CutPrefix(first, requiresMarker)
 	if !ok {
-		if strings.HasPrefix(first, strings.TrimSpace(requiresMarker)) {
+		if strings.Contains(first, strings.TrimSpace(requiresMarker)) {
 			return 0, fmt.Errorf("malformed %q", first)
 		}
 		return 0, nil
@@ -135,7 +137,8 @@ func (c *Client) Migrations() ([]Migration, error) {
 }
 
 // errMigrateInTx refuses to migrate on a client bound to a transaction: every step must
-// commit before the next, which may use what it added.
+// commit before the next, which may use what it added. Only a pgx.Tx is recognised; a
+// wrapper around one, or a connection on which BEGIN was run by hand, is not.
 var errMigrateInTx = errors.New("drover: Migrate and MigrateTo commit each step, so they cannot run on a client bound to a transaction")
 
 // Migrate creates or upgrades drover's schema. Racing calls are safe: one migrates and the

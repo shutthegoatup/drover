@@ -27,7 +27,10 @@ go test -race -shuffle=on ./...
   it), and CI runs that release against it to check. A migration that some older drovers
   cannot run against, such as one that drops what they still read, opens its up file with
   `-- drover:requires N`, where N is the oldest schema version whose drover can: those
-  before it then refuse the schema, and the release notes say so.
+  before it then refuse the schema, and the release notes say so. N names a schema
+  version, not a release, so a change that stops reading something must ship with a
+  migration of its own, even an empty one, for N to tell the releases apart. CI runs only
+  the last release, so it cannot catch an N set too low: check it by hand.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
   `droverhttptest.TestProtocol` must cover it.
 - Title the pull request as a [Conventional Commits](https://www.conventionalcommits.org/)
