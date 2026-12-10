@@ -30,7 +30,9 @@ type Transport interface {
 // that choose otherwise. A panic fails the attempt.
 type Handler func(ctx context.Context, job *RawJob) error
 
-// Middleware wraps every handler of a worker, outermost first.
+// Middleware wraps every handler of a worker, outermost first. The job is settled on the
+// context the handler received, without its cancellation or deadline, so what middleware puts
+// on that context, such as a trace span, reaches the settle and Hooks.Settled.
 type Middleware func(Handler) Handler
 
 // WorkerConfig configures a Worker. The zero value is ready to use.
@@ -78,6 +80,11 @@ type WorkerConfig struct {
 
 	// JobLogger receives what handlers log through Logger(ctx). Default Logger.
 	JobLogger *slog.Logger
+
+	// ProgressInterval is how long after a job's progress last went out, or its attempt began,
+	// SetProgress sends it with a heartbeat of its own rather than with the lease's next
+	// renewal. Default 5s. Negative: only with renewals.
+	ProgressInterval time.Duration
 
 	// MaxLog bounds how much of each attempt's log is kept, for a queue with
 	// QueueConfig.History: what its handler logs through Logger(ctx) at Info and above.
@@ -129,6 +136,9 @@ type SettleInfo struct {
 	// Err is the settle's error. With one other than ErrLeaseLost, Outcome is what the
 	// worker tried to record, and the job stays leased until its lease runs out.
 	Err error
+	// Context is the context the job was settled on: the one its handler received, values
+	// from middleware included, without its cancellation or deadline.
+	Context context.Context
 }
 
 // Outcome is how a worker ended an attempt.
@@ -201,6 +211,9 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 	}
 	if cfg.MaxLog == 0 {
 		cfg.MaxLog = 64 << 10
+	}
+	if cfg.ProgressInterval == 0 {
+		cfg.ProgressInterval = 5 * time.Second
 	}
 	if cfg.ID == "" {
 		cfg.ID = defaultWorkerID()
@@ -420,24 +433,33 @@ type attempt struct {
 	renewAt   time.Time
 	expiresAt time.Time
 	progress  json.RawMessage
-	output    json.RawMessage
-	log       attemptLog
+	// progressSent is when progress last went out with a heartbeat, or the attempt began.
+	progressSent time.Time
+	output       json.RawMessage
+	log          attemptLog
 }
 
 type attemptKey struct{}
 
-// SetProgress records the job's progress, sent with its next heartbeat. ctx is the
-// handler's.
+// SetProgress records the job's progress, sent with a heartbeat: at once if none has carried
+// progress for WorkerConfig.ProgressInterval, otherwise with the next. ctx is the handler's.
 func SetProgress(ctx context.Context, v any) error {
-	return setOnAttempt(ctx, v, func(a *attempt, raw json.RawMessage) { a.progress = raw })
+	return setOnAttempt(ctx, v, func(h *attemptHandle, raw json.RawMessage) {
+		a := h.a
+		a.progress = raw
+		if every := h.w.cfg.ProgressInterval; every > 0 && a.beating && time.Since(a.progressSent) >= every {
+			a.renewAt = time.Now()
+			h.w.poke()
+		}
+	})
 }
 
 // SetOutput records the job's output, stored when it completes. ctx is the handler's.
 func SetOutput(ctx context.Context, v any) error {
-	return setOnAttempt(ctx, v, func(a *attempt, raw json.RawMessage) { a.output = raw })
+	return setOnAttempt(ctx, v, func(h *attemptHandle, raw json.RawMessage) { h.a.output = raw })
 }
 
-func setOnAttempt(ctx context.Context, v any, set func(*attempt, json.RawMessage)) error {
+func setOnAttempt(ctx context.Context, v any, set func(*attemptHandle, json.RawMessage)) error {
 	h, ok := ctx.Value(attemptKey{}).(*attemptHandle)
 	if !ok {
 		return errors.New("drover: not a handler's context")
@@ -448,7 +470,7 @@ func setOnAttempt(ctx context.Context, v any, set func(*attempt, json.RawMessage
 	}
 	h.w.mu.Lock()
 	defer h.w.mu.Unlock()
-	set(h.a, raw)
+	set(h, raw)
 	return nil
 }
 
@@ -484,13 +506,14 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	}
 	lease := job.LeaseExpiresAt.Sub(job.AttemptedAt)
 	a := &attempt{
-		job:       job,
-		cancel:    cancel,
-		lease:     lease,
-		deadline:  deadline,
-		beating:   true,
-		renewAt:   renewal(sent, lease, lease),
-		expiresAt: sent.Add(lease),
+		job:          job,
+		cancel:       cancel,
+		lease:        lease,
+		deadline:     deadline,
+		beating:      true,
+		renewAt:      renewal(sent, lease, lease),
+		expiresAt:    sent.Add(lease),
+		progressSent: sent,
 	}
 	w.mu.Lock()
 	w.running[a] = struct{}{}
@@ -498,8 +521,10 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	w.poke()
 
 	started := time.Now()
-	err := w.call(context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, w.jobLogger(a)}), r, job)
+	handlerCtx := context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, w.jobLogger(a)})
+	err := w.call(handlerCtx, r, job, &handlerCtx)
 	ran := time.Since(started)
+	settleCtx := context.WithoutCancel(handlerCtx)
 
 	w.mu.Lock()
 	delete(w.running, a)
@@ -510,28 +535,33 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	cause := context.Cause(ctx)
 	outcome, settleErr := OutcomeLeaseLost, error(nil)
 	if errors.Is(cause, ErrLeaseLost) {
-		w.cfg.Logger.WarnContext(base, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
+		w.cfg.Logger.WarnContext(settleCtx, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
 	} else {
-		w.flushLog(base, a)
-		if outcome, settleErr = w.settle(base, job.Lease(), err, cause, output); settleErr != nil {
-			w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
+		w.flushLog(settleCtx, a)
+		if outcome, settleErr = w.settle(settleCtx, job.Lease(), err, cause, output); settleErr != nil {
+			w.cfg.Logger.ErrorContext(settleCtx, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
 			if errors.Is(settleErr, ErrLeaseLost) {
 				outcome = OutcomeLeaseLost
 			}
 		}
 	}
 	if hook := w.cfg.Hooks.Settled; hook != nil {
-		hook(SettleInfo{Job: job, Outcome: outcome, Ran: ran, HandlerErr: err, Err: settleErr})
+		hook(SettleInfo{Job: job, Outcome: outcome, Ran: ran, HandlerErr: err, Err: settleErr, Context: settleCtx})
 	}
 }
 
-func (w *Worker) call(ctx context.Context, r *registration, job *RawJob) (err error) {
+// call runs the job's handler through the middleware, recording in seen the context the
+// handler received.
+func (w *Worker) call(ctx context.Context, r *registration, job *RawJob, seen *context.Context) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("drover: handler panicked: %v\n%s", p, debug.Stack())
 		}
 	}()
-	h := r.handler
+	h := func(ctx context.Context, job *RawJob) error {
+		*seen = ctx
+		return r.handler(ctx, job)
+	}
 	for _, m := range slices.Backward(w.cfg.Middleware) {
 		h = m(h)
 	}
@@ -610,6 +640,13 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			beats = append(beats, Heartbeat{Lease: a.job.Lease(), Progress: a.progress})
 			due = due || !now.Before(a.renewAt)
 			expiry = earliest(expiry, a.expiresAt)
+		}
+		if due {
+			for _, a := range live {
+				if a.progress != nil {
+					a.progressSent = now
+				}
+			}
 		}
 		chunks := make([]*logChunk, len(live))
 		carried := false

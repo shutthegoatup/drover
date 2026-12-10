@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -713,3 +714,120 @@ func TestWorkerRejectsBadSetup(t *testing.T) {
 }
 
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+// timedExtends records when each heartbeat call was made, and what progress it carried.
+type timedExtends struct {
+	*drovertest.Memory
+	start time.Time
+	mu    sync.Mutex
+	calls []string
+}
+
+func (x *timedExtends) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drover.Extension, error) {
+	x.mu.Lock()
+	x.calls = append(x.calls, fmt.Sprintf("%v %s", time.Since(x.start), beats[0].Progress))
+	x.mu.Unlock()
+	return x.Memory.Extend(ctx, beats...)
+}
+
+func TestSetProgressSendsAHeartbeatAtMostEveryProgressInterval(t *testing.T) {
+	for name, c := range map[string]struct {
+		every time.Duration
+		want  []string
+	}{
+		// Progress at 1s, 3s, 4s, 7s and 12s. Not at 1s, within the interval of the attempt's
+		// start, nor at 4s, within it of 3s. The handler returns at 19s, before the renewal
+		// due 10s after the last heartbeat.
+		"interval": {2 * time.Second, []string{"3s 1", "7s 3", "12s 4"}},
+		"renewals": {-1, []string{"10s 3"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &timedExtends{Memory: drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second}), start: time.Now()}
+				m.Add("q", 1)
+				cfg := quietConfig()
+				cfg.ProgressInterval = c.every
+				w := drover.NewWorker(m, cfg)
+				w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+					for i, at := range []time.Duration{time.Second, 2 * time.Second, time.Second, 3 * time.Second, 5 * time.Second} {
+						time.Sleep(at)
+						if err := drover.SetProgress(ctx, i); err != nil {
+							return err
+						}
+					}
+					time.Sleep(7 * time.Second)
+					return nil
+				})
+				stop := runWorker(t, w)
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if !slices.Equal(m.calls, c.want) {
+					t.Errorf("heartbeats %q, want %q", m.calls, c.want)
+				}
+			})
+		})
+	}
+}
+
+type ctxKey struct{}
+
+// settleContexts records the context each settle was made on.
+type settleContexts struct {
+	*drovertest.Memory
+	mu   sync.Mutex
+	ctxs []context.Context
+}
+
+func (s *settleContexts) Fail(ctx context.Context, l drover.Lease, f drover.Failure) error {
+	s.mu.Lock()
+	s.ctxs = append(s.ctxs, ctx)
+	s.mu.Unlock()
+	return s.Memory.Fail(ctx, l, f)
+}
+
+func TestWorkerSettlesOnTheHandlersContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &settleContexts{Memory: drovertest.NewMemory(drovertest.MemoryConfig{TimeLimit: time.Minute})}
+		id := m.Add("q", 1)
+		var hooked context.Context
+		cfg := quietConfig()
+		cfg.Middleware = []drover.Middleware{func(next drover.Handler) drover.Handler {
+			return func(ctx context.Context, j *drover.RawJob) error {
+				return next(context.WithValue(ctx, ctxKey{}, "span"), j)
+			}
+		}}
+		cfg.Hooks.Settled = func(s drover.SettleInfo) { hooked = s.Context }
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		stop := runWorker(t, w)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if j := m.Job(id); j.State != drover.StateFailed {
+			t.Fatalf("job %s, want failed past its time limit", j.State)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if len(m.ctxs) != 1 {
+			t.Fatalf("%d fails, want 1", len(m.ctxs))
+		}
+		for name, ctx := range map[string]context.Context{"settle": m.ctxs[0], "Settled hook": hooked} {
+			if ctx == nil {
+				t.Errorf("%s context is nil", name)
+			} else if ctx.Value(ctxKey{}) != "span" || ctx.Err() != nil {
+				t.Errorf("%s context: value %v, err %v: want middleware's value, not cancelled by the time limit",
+					name, ctx.Value(ctxKey{}), ctx.Err())
+			}
+		}
+	})
+}
