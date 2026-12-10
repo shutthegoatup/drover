@@ -6,6 +6,7 @@ var JobQueries = map[string]string{
 	"CancelLease":     cancelLease,
 	"ClaimJobs":       claimJobs,
 	"CompleteJob":     completeJob,
+	"CompleteJobByID": completeJobByID,
 	"DebounceJob":     debounceJob,
 	"DeleteFinished":  deleteFinished,
 	"DeleteQueueJobs": deleteQueueJobs,

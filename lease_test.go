@@ -388,6 +388,39 @@ func TestCancelJobEndsLease(t *testing.T) {
 	}
 }
 
+func TestCompleteJob(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	queued := send(t, c, "q", 1)
+	got, err := c.CompleteJob(ctx, queued.ID, json.RawMessage(`{"done":true}`))
+	if err != nil || got.State != StateCompleted || string(got.Output) != `{"done": true}` || got.FinishedAt.IsZero() {
+		t.Fatalf("CompleteJob on a queued job = %+v, %v", got, err)
+	}
+	if jobs := fetch(t, c, "q", 10); len(jobs) != 0 {
+		t.Fatalf("a completed job was fetched: %+v", jobs)
+	}
+
+	send(t, c, "q", 2)
+	running := fetchOne(t, c, "q")
+	if got, err := c.CompleteJob(ctx, running.ID, nil); err != nil || got.State != StateCompleted {
+		t.Fatalf("CompleteJob on a running job = %+v, %v", got, err)
+	}
+	ext, err := c.Extend(ctx, Heartbeat{Lease: running.Lease()})
+	if err != nil || ext[0].Held {
+		t.Fatalf("a completed job's lease was extended: %+v, %v", ext, err)
+	}
+
+	cancelled := send(t, c, "q", 3)
+	if _, err := c.CancelJob(ctx, cancelled.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.CompleteJob(ctx, cancelled.ID, nil); err != nil || got.State != StateCancelled {
+		t.Fatalf("CompleteJob changed a finished job: %+v, %v", got, err)
+	}
+}
+
 func TestFetchOrder(t *testing.T) {
 	t.Parallel()
 	c, clock := newClient(t, Config{})

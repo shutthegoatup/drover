@@ -177,6 +177,20 @@ func (c *Client) CancelJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {
 	return rawJob(r), nil
 }
 
+// CompleteJob completes the job unless it has finished, and returns it: for work done without
+// a lease, such as a job its sender ended up doing itself. A running job's worker finds out at
+// its next heartbeat.
+func (c *Client) CompleteJob(ctx context.Context, id uuid.UUID, output json.RawMessage) (*RawJob, error) {
+	r, err := c.queries.CompleteJobByID(ctx, c.conn(), dbsqlc.CompleteJobByIDParams{ID: id, Output: output, Now: c.clock()})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c.GetJob(ctx, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rawJob(r), nil
+}
+
 // RetryJob makes a failed or cancelled job ready again, with at least one more attempt, and
 // returns it. It returns ErrDuplicate if a newer job holds the job's key.
 func (c *Client) RetryJob(ctx context.Context, id uuid.UUID) (*RawJob, error) {

@@ -8,6 +8,11 @@ A change that needs `Client.Migrate` run again says so under **Schema**.
 
 ## Unreleased
 
+### Added
+
+- `Client.CompleteJob`, which completes a job by id without a lease: for work its sender ended
+  up doing itself.
+
 ## [0.1.0] - 2026-12-10
 
 The first release.
