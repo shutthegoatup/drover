@@ -43,6 +43,12 @@ type Config struct {
 	// measure than one at the cap. Default 10,000.
 	DepthCap int
 
+	// FetchRetries is how many times Fetch sends its claim again after it failed for racing
+	// another transaction, as YugabyteDB reports with SQLSTATE 40001 or, at commit, as an
+	// internal error. A fetch within the caller's transaction is not retried. Default 10.
+	// Negative: none.
+	FetchRetries int
+
 	// Trace returns the trace context to store with each job sent under ctx, for a worker
 	// to continue. Default none.
 	Trace func(ctx context.Context) json.RawMessage
@@ -54,15 +60,16 @@ type Config struct {
 
 // Client sends, leases and manages jobs in one schema.
 type Client struct {
-	db       DB
-	queries  *dbsqlc.Queries
-	schema   string
-	sql      *schemaSQL
-	logger   *slog.Logger
-	defaults QueueConfig
-	depthCap int
-	trace    func(context.Context) json.RawMessage
-	now      func() time.Time
+	db           DB
+	queries      *dbsqlc.Queries
+	schema       string
+	sql          *schemaSQL
+	logger       *slog.Logger
+	defaults     QueueConfig
+	depthCap     int
+	fetchRetries int
+	trace        func(context.Context) json.RawMessage
+	now          func() time.Time
 }
 
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
@@ -96,20 +103,24 @@ func New(db DB, cfg Config) (*Client, error) {
 	if cfg.DepthCap < 0 || cfg.DepthCap > math.MaxInt32 {
 		return nil, fmt.Errorf("drover: DepthCap %d is out of range", cfg.DepthCap)
 	}
+	if cfg.FetchRetries == 0 {
+		cfg.FetchRetries = 10
+	}
 	defaults, err := cfg.QueueDefaults.resolve(builtinQueueDefaults)
 	if err != nil {
 		return nil, fmt.Errorf("drover: QueueDefaults: %w", err)
 	}
 	return &Client{
-		db:       db,
-		queries:  dbsqlc.New(),
-		schema:   cfg.Schema,
-		sql:      newSchemaSQL(cfg.Schema),
-		logger:   cfg.Logger,
-		defaults: defaults,
-		depthCap: cfg.DepthCap,
-		trace:    cfg.Trace,
-		now:      cfg.Now,
+		db:           db,
+		queries:      dbsqlc.New(),
+		schema:       cfg.Schema,
+		sql:          newSchemaSQL(cfg.Schema),
+		logger:       cfg.Logger,
+		defaults:     defaults,
+		depthCap:     cfg.DepthCap,
+		fetchRetries: max(cfg.FetchRetries, 0),
+		trace:        cfg.Trace,
+		now:          cfg.Now,
 	}, nil
 }
 
