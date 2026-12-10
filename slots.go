@@ -7,12 +7,20 @@ import (
 )
 
 // slots is WorkerConfig.Concurrency: the handlers a worker may run at once across its
-// queues. A freed slot goes to the waiting queue that runs the fewest jobs for its weight,
-// so a busy queue cannot keep one with a lighter load waiting behind it.
+// queues. A freed slot goes to the queue with a backlog that runs the fewest jobs for its
+// weight, so a busy queue cannot keep one with a lighter load waiting behind it.
+//
+// A queue has a backlog from when it asks for slots until a fetch finds fewer jobs than it
+// asked for. A slot it wins while fetching is kept for it until it asks again; were only
+// the queues waiting at that moment considered, the one between fetches would lose every
+// slot freed meanwhile, and with jobs shorter than a fetch the weights would come to
+// nothing.
 type slots struct {
 	mu      sync.Mutex
 	free    int
-	running map[*registration]int
+	running map[*registration]int // including kept
+	kept    map[*registration]int
+	backlog map[*registration]bool
 	waiting []*slotWaiter
 }
 
@@ -23,13 +31,24 @@ type slotWaiter struct {
 }
 
 func newSlots(n int) *slots {
-	return &slots{free: n, running: make(map[*registration]int)}
+	return &slots{
+		free:    n,
+		running: make(map[*registration]int),
+		kept:    make(map[*registration]int),
+		backlog: make(map[*registration]bool),
+	}
 }
 
 // acquire waits for up to want slots for r, and returns how many it got: at least one,
 // unless ctx is done first.
 func (s *slots) acquire(ctx context.Context, r *registration, want int) int {
 	s.mu.Lock()
+	s.backlog[r] = true
+	if n := min(s.kept[r], want); n > 0 {
+		s.kept[r] -= n
+		s.mu.Unlock()
+		return n
+	}
 	sw := &slotWaiter{r: r, want: want, ready: make(chan struct{})}
 	s.waiting = append(s.waiting, sw)
 	s.hand()
@@ -44,19 +63,20 @@ func (s *slots) acquire(ctx context.Context, r *registration, want int) int {
 	if i := slices.Index(s.waiting, sw); i >= 0 {
 		s.waiting = slices.Delete(s.waiting, i, i+1)
 	}
-	if sw.got > 0 {
-		s.give(r, sw.got)
-	}
+	s.give(r, sw.got)
 	return 0
 }
 
-// release returns n of r's slots.
-func (s *slots) release(r *registration, n int) {
-	if n == 0 {
-		return
-	}
+// release returns n of r's slots. drained says r's last fetch found fewer jobs than it
+// asked for, or failed, so it has no backlog to keep slots for.
+func (s *slots) release(r *registration, n int, drained bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if drained {
+		s.backlog[r] = false
+		n += s.kept[r]
+		s.kept[r] = 0
+	}
 	s.give(r, n)
 }
 
@@ -66,23 +86,32 @@ func (s *slots) give(r *registration, n int) {
 	s.hand()
 }
 
-// hand deals free slots one at a time, each to the waiter whose queue runs the fewest jobs
-// for its weight, the longest waiting first among equals. A waiter given any is woken:
-// it fetches with what there is rather than wait for the rest.
+// hand deals free slots one at a time, each to the queue with a backlog that runs the
+// fewest jobs for its weight, a waiting one first among equals and then the longest
+// waiting. A waiter given any is woken: it fetches with what there is rather than wait
+// for the rest.
 func (s *slots) hand() {
-	for s.free > 0 && len(s.waiting) > 0 {
-		best := 0
-		for i, sw := range s.waiting[1:] {
-			if s.running[sw.r]*s.waiting[best].r.weight < s.running[s.waiting[best].r]*sw.r.weight {
-				best = i + 1
+	for s.free > 0 {
+		var best *registration
+		for r, ok := range s.backlog {
+			if ok && s.running[r] < r.concurrency && (best == nil || s.before(r, best)) {
+				best = r
 			}
 		}
-		sw := s.waiting[best]
-		sw.got++
-		s.running[sw.r]++
+		if best == nil {
+			break
+		}
 		s.free--
+		s.running[best]++
+		i := slices.IndexFunc(s.waiting, func(sw *slotWaiter) bool { return sw.r == best })
+		if i < 0 {
+			s.kept[best]++
+			continue
+		}
+		sw := s.waiting[i]
+		sw.got++
 		if sw.got == sw.want {
-			s.waiting = slices.Delete(s.waiting, best, best+1)
+			s.waiting = slices.Delete(s.waiting, i, i+1)
 			close(sw.ready)
 		}
 	}
@@ -93,4 +122,20 @@ func (s *slots) hand() {
 		}
 		return false
 	})
+}
+
+// before reports whether a should be dealt a slot ahead of b.
+func (s *slots) before(a, b *registration) bool {
+	if x, y := s.running[a]*b.weight, s.running[b]*a.weight; x != y {
+		return x < y
+	}
+	ia := slices.IndexFunc(s.waiting, func(sw *slotWaiter) bool { return sw.r == a })
+	ib := slices.IndexFunc(s.waiting, func(sw *slotWaiter) bool { return sw.r == b })
+	switch {
+	case ia < 0:
+		return false
+	case ib < 0:
+		return true
+	}
+	return ia < ib
 }

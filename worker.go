@@ -42,8 +42,9 @@ type WorkerConfig struct {
 	// Concurrency bounds how many handlers run at once across all the worker's queues, each
 	// still bounded by its own Concurrency option. Queues with jobs waiting share it by
 	// their Weight. A slot is held from the fetch that claims a job until the job settles;
-	// a fetch that finds less than it asked for gives the rest back at once. Default no
-	// bound beyond each queue's own.
+	// a fetch that finds less than it asked for gives the rest back at once. A queue with a
+	// backlog wins its share of slots freed while it fetches, which wait for it until that
+	// fetch returns. Default no bound beyond each queue's own.
 	Concurrency int
 
 	// PollInterval is the wait after a fetch that found nothing, doubling with each empty
@@ -360,6 +361,10 @@ func (w *Worker) attempts() []*attempt {
 func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *registration, handlers *sync.WaitGroup) {
 	finished := make(chan struct{}, r.concurrency)
 	free, empty := r.concurrency, 0
+	if w.slots != nil {
+		// Slots kept for the queue's backlog go back to the others once it stops.
+		defer w.slots.release(r, 0, true)
+	}
 	for stop.Err() == nil {
 		for drained := false; !drained; {
 			select {
@@ -388,6 +393,10 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 			if ask = w.slots.acquire(stop, r, ask); ask == 0 {
 				continue
 			}
+			if stop.Err() != nil {
+				w.slots.release(r, ask, true)
+				continue
+			}
 			waited = time.Since(start)
 		}
 		// The fetch is not cancelled by stop: jobs claimed by a fetch whose answer went
@@ -413,14 +422,14 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 			jobs = jobs[:ask]
 		}
 		if w.slots != nil {
-			w.slots.release(r, ask-len(jobs))
+			w.slots.release(r, ask-len(jobs), err != nil || len(jobs) < ask)
 		}
 		for _, job := range jobs {
 			free--
 			handlers.Go(func() {
 				defer func() {
 					if w.slots != nil {
-						w.slots.release(r, 1)
+						w.slots.release(r, 1, false)
 					}
 					finished <- struct{}{}
 				}()
