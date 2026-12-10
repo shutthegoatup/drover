@@ -13,8 +13,9 @@ import (
 )
 
 // seqScanAllowed names the statements that may read the whole job table: deleting a queue
-// reads all its jobs, which no index narrows across every state.
-var seqScanAllowed = map[string]bool{"DeleteQueueJobs": true}
+// reads all its jobs, which no index narrows across every state, and first those of them
+// others still wait for.
+var seqScanAllowed = map[string]bool{"DeleteQueueJobs": true, "FinishedDependenciesOfQueue": true}
 
 // TestPlans loads a million jobs and checks that no statement plans a sequential scan of
 // the job table. It is slow, so it runs only with DROVER_TEST_PLANS set.
@@ -32,7 +33,7 @@ func TestPlans(t *testing.T) {
 		INSERT INTO %[1]s.queue (name, max_attempts, retry_delay, retry_backoff, lease, created_at, updated_at)
 		SELECT 'q' || n, 5, '10s', true, '1m', now(), now() FROM generate_series(0, 999) AS n;
 		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at, attempt,
-			attempted_at, lease_expires_at, finished_at, key, unique_scope, unique_slot)
+			attempted_at, lease_expires_at, finished_at, key, unique_scope, unique_slot, waiting)
 		SELECT
 			gen_random_uuid(),
 			CASE WHEN n %% 10 < 6 THEN 'q0' ELSE 'q' || (n %% 999 + 1) END,
@@ -41,13 +42,14 @@ func TestPlans(t *testing.T) {
 			'{}',
 			now() + CASE WHEN st = 'scheduled' THEN interval '1 hour' ELSE interval '0' END,
 			now(),
-			CASE WHEN st IN ('scheduled', 'available') THEN 0 ELSE 1 END,
-			CASE WHEN st IN ('scheduled', 'available') THEN NULL ELSE now() END,
+			CASE WHEN st IN ('pending', 'scheduled', 'available') THEN 0 ELSE 1 END,
+			CASE WHEN st IN ('pending', 'scheduled', 'available') THEN NULL ELSE now() END,
 			CASE WHEN st = 'running' THEN now() + interval '1 minute' END,
 			CASE WHEN st IN ('completed', 'failed', 'cancelled') THEN now() - (n %% 1000) * interval '1 minute' END,
-			CASE WHEN n %% 5 = 0 THEN 'k' || n END,
-			CASE WHEN n %% 5 = 0 THEN 'period'::%[1]s.unique_scope END,
-			CASE WHEN n %% 5 = 0 THEN now() END
+			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN 'k' || n END,
+			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN 'period'::%[1]s.unique_scope END,
+			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN now() END,
+			CASE WHEN st = 'pending' THEN 1 ELSE 0 END
 		FROM generate_series(1, 1000000) AS n
 		CROSS JOIN LATERAL (SELECT (CASE
 			WHEN n %% 100 < 70 THEN 'completed'
@@ -55,9 +57,17 @@ func TestPlans(t *testing.T) {
 			WHEN n %% 100 < 90 THEN 'scheduled'
 			WHEN n %% 100 < 91 THEN 'running'
 			WHEN n %% 100 < 96 THEN 'failed'
-			ELSE 'cancelled'
+			WHEN n %% 100 < 98 THEN 'cancelled'
+			ELSE 'pending'
 		END)::%[1]s.job_state AS st) AS s;
+		-- Every waiting job waits for one that has not finished, as most do, so that nothing
+		-- cuts short a statement that has to look at each of them.
+		INSERT INTO %[1]s.job_dependency (depends_on_id, job_id, required)
+		SELECT p.id, w.id, true
+		FROM (SELECT id, row_number() OVER () AS n FROM %[1]s.job WHERE state = 'pending') AS w
+		JOIN (SELECT id, row_number() OVER () AS n FROM %[1]s.job WHERE state = 'available') AS p USING (n);
 		ANALYZE %[1]s.job;
+		ANALYZE %[1]s.job_dependency;
 		ANALYZE %[1]s.queue;`, s)
 	if _, err := p.Exec(ctx, load); err != nil {
 		t.Fatal(err)

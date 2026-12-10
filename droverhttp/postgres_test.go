@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"uuid"
 
@@ -44,6 +46,34 @@ func TestProtocolOnPostgres(t *testing.T) {
 	if err := c.DeclareQueue(t.Context(), "q", drover.QueueConfig{}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("a job's dependencies cross the wire", func(t *testing.T) {
+		if err := c.DeclareQueue(t.Context(), "deps", drover.QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		parent, err := c.Send(t.Context(), "deps", "parent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Send(t.Context(), "deps", "child", drover.AfterFinished(parent.ID)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.CancelJob(t.Context(), parent.ID); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}))
+		defer srv.Close()
+		hc, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, err := hc.Fetch(t.Context(), "deps", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(jobs) != 1 || !slices.Equal(jobs[0].DependsOn, []uuid.UUID{parent.ID}) {
+			t.Fatalf("fetched %+v, want the child depending on %s", jobs, parent.ID)
+		}
+	})
 	droverhttptest.TestProtocol(t, droverhttptest.Protocol{
 		Handler:      droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}),
 		Queue:        "q",

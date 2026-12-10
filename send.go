@@ -26,6 +26,46 @@ type sendOptions struct {
 	scope       dbsqlc.UniqueScope
 	period      time.Duration
 	debounce    bool
+	deps        []dependency
+}
+
+type dependency struct {
+	id       uuid.UUID
+	required bool
+}
+
+// DependsOn makes the job wait, in StatePending, until each of the jobs with the ids has
+// completed. Its run time still counts from the send: a job sent with After(time.Hour) runs
+// an hour after it was sent or once released, whichever is later. If one of them fails for
+// good or is cancelled instead, the job is cancelled, and so are the jobs that depend on it.
+// Retrying a failed job does not bring back the jobs it cancelled.
+//
+// Each id must be of a job that exists, or of one sent earlier or later in the same
+// SendMany; a job deleted by its queue's Retention no longer exists. Sending fails with
+// ErrJobNotFound otherwise. A job that depends on others cannot hold a dedupe key.
+//
+// Sending locks the jobs depended on against settling until the send commits, so in a
+// transaction of your own (Client.With) commit soon after: a worker settling one of them,
+// or extending its lease, waits for you.
+//
+// Depending on many jobs gives fan-in: send the parts, then a job that depends on them all.
+func DependsOn(ids ...uuid.UUID) SendOption {
+	return depend(ids, true)
+}
+
+// AfterFinished makes the job wait, in StatePending, until each of the jobs with the ids
+// has finished, however it ended: the job to send when a batch is done, whether or not all
+// of it succeeded. Otherwise it is like DependsOn.
+func AfterFinished(ids ...uuid.UUID) SendOption {
+	return depend(ids, false)
+}
+
+func depend(ids []uuid.UUID, required bool) SendOption {
+	return func(o *sendOptions) {
+		for _, id := range ids {
+			o.deps = append(o.deps, dependency{id, required})
+		}
+	}
 }
 
 // ID gives the job an id chosen up front, so the sender can record it first. Sending a job
@@ -113,14 +153,15 @@ func (c *Client) Send(ctx context.Context, queue string, data any, opts ...SendO
 	return sent[0], nil
 }
 
-// SendMany sends the jobs in one statement: all of them, or none if a queue is missing.
-// Debounce is not supported here; use Send.
+// SendMany sends the jobs in one statement: all of them, or none if a queue or a job
+// depended on is missing. A job may depend on another in the batch, given its ID. Debounce
+// is not supported here; use Send.
 func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) {
 	if len(msgs) == 0 {
 		return nil, nil
 	}
 	batch := make([]prepared, len(msgs))
-	seen := make(map[uuid.UUID]bool, len(msgs))
+	byID := make(map[uuid.UUID]*prepared, len(msgs))
 	for i, msg := range msgs {
 		m, err := c.message(msg)
 		if err != nil {
@@ -129,13 +170,59 @@ func (c *Client) SendMany(ctx context.Context, msgs ...Message) ([]Sent, error) 
 		if m.opts.debounce {
 			return nil, errors.New("drover: SendMany cannot debounce; use Send")
 		}
-		if seen[m.opts.id] {
+		if byID[m.opts.id] != nil {
 			return nil, fmt.Errorf("drover: id %s is sent twice", m.opts.id)
 		}
-		seen[m.opts.id] = true
 		batch[i] = m
+		byID[m.opts.id] = &batch[i]
+	}
+	if err := checkBatchDeps(batch, byID); err != nil {
+		return nil, err
 	}
 	return c.insert(ctx, batch, c.traceOf(ctx))
+}
+
+// checkBatchDeps refuses dependencies within a batch that could never be met: on a job
+// that may turn out to be a duplicate, or in a cycle.
+func checkBatchDeps(batch []prepared, byID map[uuid.UUID]*prepared) error {
+	for _, m := range batch {
+		for _, d := range m.opts.deps {
+			if p := byID[d.id]; p != nil && p.opts.key != "" {
+				return fmt.Errorf("drover: job %s depends on job %s in the same batch, which holds a dedupe key", m.opts.id, d.id)
+			}
+		}
+	}
+	const (
+		unvisited = iota
+		visiting
+		done
+	)
+	mark := make(map[uuid.UUID]int, len(batch))
+	var visit func(id uuid.UUID) error
+	visit = func(id uuid.UUID) error {
+		switch mark[id] {
+		case visiting:
+			return fmt.Errorf("drover: job %s depends on itself through jobs in the same batch", id)
+		case done:
+			return nil
+		}
+		mark[id] = visiting
+		for _, d := range byID[id].opts.deps {
+			if byID[d.id] != nil {
+				if err := visit(d.id); err != nil {
+					return err
+				}
+			}
+		}
+		mark[id] = done
+		return nil
+	}
+	for _, m := range batch {
+		if err := visit(m.opts.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type prepared struct {
@@ -161,15 +248,42 @@ func (c *Client) message(msg Message) (prepared, error) {
 		return prepared{}, errors.New("drover: empty dedupe key")
 	case o.scope == dbsqlc.UniqueScopePeriod && o.period <= 0:
 		return prepared{}, errors.New("drover: UniqueFor needs a positive period")
+	case len(o.deps) > 0 && o.key != "":
+		return prepared{}, errors.New("drover: a job that depends on others cannot hold a dedupe key")
 	}
 	if o.id == (uuid.UUID{}) {
 		o.id = uuid.NewV7()
 	}
+	deps, err := mergeDeps(o.id, o.deps)
+	if err != nil {
+		return prepared{}, err
+	}
+	o.deps = deps
 	data, err := encode(msg.Data)
 	if err != nil {
 		return prepared{}, fmt.Errorf("drover: encoding data for %q: %w", msg.Queue, err)
 	}
 	return prepared{queue: msg.Queue, data: data, opts: o}, nil
+}
+
+// mergeDeps folds repeated ids into one dependency, required if any of them was.
+func mergeDeps(self uuid.UUID, deps []dependency) ([]dependency, error) {
+	var out []dependency
+	at := make(map[uuid.UUID]int, len(deps))
+	for _, d := range deps {
+		switch i, seen := at[d.id]; {
+		case d.id == self:
+			return nil, fmt.Errorf("drover: job %s depends on itself", self)
+		case d.id == (uuid.UUID{}):
+			return nil, errors.New("drover: depends on the zero id")
+		case seen:
+			out[i].required = out[i].required || d.required
+		default:
+			at[d.id] = len(out)
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }
 
 func encode(v any) ([]byte, error) {
@@ -193,7 +307,7 @@ func (c *Client) traceOf(ctx context.Context) []byte {
 }
 
 func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]Sent, error) {
-	arg := dbsqlc.InsertJobsParams{Now: c.clock()}
+	arg := dbsqlc.InsertDependentJobsParams{Now: c.clock()}
 	for _, m := range batch {
 		o := m.opts
 		arg.ID = append(arg.ID, o.id)
@@ -208,17 +322,50 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 		arg.UniqueScope = append(arg.UniqueScope, string(o.scope))
 		arg.UniquePeriod = append(arg.UniquePeriod, o.period)
 		arg.Trace = append(arg.Trace, trace)
+		for _, d := range o.deps {
+			arg.DepOrd = append(arg.DepOrd, int32(len(arg.DepOrd)))
+			arg.DepJob = append(arg.DepJob, o.id)
+			arg.DepOn = append(arg.DepOn, d.id)
+			arg.DepRequired = append(arg.DepRequired, d.required)
+		}
 	}
-	rows, err := c.queries.InsertJobs(ctx, c.conn(), arg)
-	if err != nil {
-		return nil, err
+	var rows []dbsqlc.InsertDependentJobsRow
+	if !dependsWithin(batch) {
+		var err error
+		if rows, err = c.insertRows(ctx, c.conn(), arg); err != nil {
+			return nil, err
+		}
+	} else {
+		// A job the batch inserts cancelled, because a job it needs already failed, leaves
+		// those of the batch waiting for it to be released by a later statement.
+		err := c.inTx(ctx, func(tx templated) error {
+			var err error
+			if rows, err = c.insertRows(ctx, tx, arg); err != nil {
+				return err
+			}
+			var cancelled []uuid.UUID
+			for _, r := range rows {
+				if r.Cancelled {
+					cancelled = append(cancelled, r.ID)
+				}
+			}
+			return c.releaseDependents(ctx, tx, cancelled)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
-	byID := make(map[uuid.UUID]dbsqlc.InsertJobsRow, len(rows))
+	byID := make(map[uuid.UUID]dbsqlc.InsertDependentJobsRow, len(rows))
 	for _, r := range rows {
 		if !r.QueueExists {
 			return nil, fmt.Errorf("%w: %q", ErrQueueNotFound, queueOf(batch, r.ID))
 		}
 		byID[r.ID] = r
+	}
+	for _, r := range rows {
+		if r.MissingDependency != (uuid.UUID{}) {
+			return nil, fmt.Errorf("%w: job %s depends on %s", ErrJobNotFound, r.ID, r.MissingDependency)
+		}
 	}
 	sent := make([]Sent, len(batch))
 	for i, m := range batch {
@@ -229,6 +376,42 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 		}
 	}
 	return sent, nil
+}
+
+// insertRows inserts the batch with InsertJobs, unless a job in it depends on others.
+func (c *Client) insertRows(ctx context.Context, db templated, arg dbsqlc.InsertDependentJobsParams) ([]dbsqlc.InsertDependentJobsRow, error) {
+	if len(arg.DepJob) > 0 {
+		return c.queries.InsertDependentJobs(ctx, db, arg)
+	}
+	rows, err := c.queries.InsertJobs(ctx, db, dbsqlc.InsertJobsParams{
+		Now: arg.Now, ID: arg.ID, Queue: arg.Queue, Priority: arg.Priority, Data: arg.Data,
+		RunAt: arg.RunAt, Absolute: arg.Absolute, Delay: arg.Delay, MaxAttempts: arg.MaxAttempts,
+		Key: arg.Key, UniqueScope: arg.UniqueScope, UniquePeriod: arg.UniquePeriod, Trace: arg.Trace,
+	})
+	out := make([]dbsqlc.InsertDependentJobsRow, len(rows))
+	for i, r := range rows {
+		out[i] = dbsqlc.InsertDependentJobsRow{ID: r.ID, QueueExists: r.QueueExists, Inserted: r.Inserted}
+	}
+	return out, err
+}
+
+// dependsWithin reports whether a job of the batch depends on another of it.
+func dependsWithin(batch []prepared) bool {
+	if len(batch) < 2 {
+		return false
+	}
+	ids := make(map[uuid.UUID]bool, len(batch))
+	for _, m := range batch {
+		ids[m.opts.id] = true
+	}
+	for _, m := range batch {
+		for _, d := range m.opts.deps {
+			if ids[d.id] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func queueOf(batch []prepared, id uuid.UUID) string {
