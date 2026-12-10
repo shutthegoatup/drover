@@ -10,6 +10,7 @@ var JobQueries = map[string]string{
 	"DebounceJob":                 debounceJob,
 	"DeleteFinished":              deleteFinished,
 	"DeleteQueueJobs":             deleteQueueJobs,
+	"FindDuplicates":              findDuplicates,
 	"DependencySlice":             dependencySlice,
 	"Depth":                       depth,
 	"ExpiredLeases":               expiredLeases,

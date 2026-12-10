@@ -51,8 +51,8 @@ func TestSend(t *testing.T) {
 	if j := getJob(t, c, at.ID); j.MaxAttempts != 9 {
 		t.Errorf("MaxAttempts = %d, want 9", j.MaxAttempts)
 	}
-	if again := send(t, c, "q", 5, ID(chosen)); !again.Duplicate {
-		t.Error("a second job with the same id was sent")
+	if again := send(t, c, "q", 5, ID(chosen)); !again.Duplicate || again.ID != chosen {
+		t.Errorf("a second job with the same id = %+v, want a duplicate of %s", again, chosen)
 	}
 }
 
@@ -93,8 +93,8 @@ func TestSendManyIsAllOrNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sent[0].Duplicate || !sent[1].Duplicate {
-		t.Fatalf("sent = %+v, want the second a duplicate", sent)
+	if sent[0].Duplicate || !sent[1].Duplicate || sent[1].ID != sent[0].ID {
+		t.Fatalf("sent = %+v, want the second a duplicate of the first", sent)
 	}
 }
 
@@ -124,8 +124,12 @@ func TestUniqueScopes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer tx.Rollback(ctx)
-				if dup := send(t, c.With(tx), "q", 2, tt.opt).Duplicate; dup != held {
-					t.Errorf("%s: duplicate = %v, want %v", step, dup, held)
+				dup := send(t, c.With(tx), "q", 2, tt.opt)
+				if dup.Duplicate != held {
+					t.Errorf("%s: duplicate = %v, want %v", step, dup.Duplicate, held)
+				}
+				if held && dup.ID != first.ID {
+					t.Errorf("%s: duplicate of %s, want of %s", step, dup.ID, first.ID)
 				}
 			}
 			check("queued", tt.queued)
@@ -147,12 +151,13 @@ func TestUniqueForSlots(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	// The clock starts on the hour, so ten-minute slots start at :00, :10, ...
-	if first := send(t, c, "q", 1, UniqueFor("k", 10*time.Minute)); first.Duplicate {
+	first := send(t, c, "q", 1, UniqueFor("k", 10*time.Minute))
+	if first.Duplicate {
 		t.Fatal("first send was a duplicate")
 	}
 	clock.Advance(9 * time.Minute)
-	if !send(t, c, "q", 2, UniqueFor("k", 10*time.Minute)).Duplicate {
-		t.Fatal("a send in the same slot was not a duplicate")
+	if dup := send(t, c, "q", 2, UniqueFor("k", 10*time.Minute)); !dup.Duplicate || dup.ID != first.ID {
+		t.Fatalf("a send in the same slot = %+v, want a duplicate of %s", dup, first.ID)
 	}
 	clock.Advance(time.Minute)
 	if send(t, c, "q", 3, UniqueFor("k", 10*time.Minute)).Duplicate {
@@ -292,8 +297,61 @@ func TestDebounceWithExistingID(t *testing.T) {
 	declare(t, c, "q", QueueConfig{})
 	first := send(t, c, "q", 1)
 	again := send(t, c, "q", 2, ID(first.ID), Debounce("k"))
-	if !again.Duplicate {
-		t.Fatalf("a debounced send with a taken id = %+v, want a duplicate", again)
+	if !again.Duplicate || again.ID != first.ID {
+		t.Fatalf("a debounced send with a taken id = %+v, want a duplicate of %s", again, first.ID)
+	}
+}
+
+// The failed insert aborts the caller's transaction, so the debounce cannot ask which job
+// holds the id; it must still report a duplicate rather than an error.
+func TestDebounceWithExistingIDInTransaction(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	first := send(t, c, "q", 1)
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	again, err := c.With(tx).Send(ctx, "q", 2, ID(first.ID), Debounce("k"))
+	if err != nil || !again.Duplicate || again.ID != (uuid.UUID{}) {
+		t.Fatalf("a debounce on a taken id in a transaction = %+v, %v; want a duplicate of none", again, err)
+	}
+}
+
+func TestDuplicateReportsWhatTookItsPlace(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	for _, q := range []string{"retried", "other", "debounced", "dependent"} {
+		declare(t, c, q, QueueConfig{})
+	}
+
+	// A send repeated after its job was claimed, while another job holds the key it held,
+	// is a duplicate of its own job: so a sender retrying a send it never heard back from
+	// learns that it was sent.
+	mine := send(t, c, "retried", 1, UniqueWhileQueued("k"))
+	fetchOne(t, c, "retried")
+	holder := send(t, c, "retried", 2, UniqueWhileQueued("k"))
+	if again := send(t, c, "retried", 1, ID(mine.ID), UniqueWhileQueued("k")); !again.Duplicate || again.ID != mine.ID {
+		t.Errorf("repeated send = %+v, want a duplicate of %s, not of %s", again, mine.ID, holder.ID)
+	}
+
+	if dup := send(t, c, "other", 1, ID(mine.ID)); !dup.Duplicate || dup.ID != (uuid.UUID{}) {
+		t.Errorf("a send taking an id of another queue's job = %+v, want a duplicate of none", dup)
+	}
+
+	running := send(t, c, "debounced", 1, UniqueWhileUnfinished("k"))
+	fetchOne(t, c, "debounced")
+	if dup := send(t, c, "debounced", 2, Debounce("k")); !dup.Duplicate || dup.ID != running.ID {
+		t.Errorf("a debounce on a key held by a running job = %+v, want a duplicate of %s", dup, running.ID)
+	}
+
+	parent := send(t, c, "dependent", 1)
+	child := send(t, c, "dependent", 2, DependsOn(parent.ID))
+	if dup := send(t, c, "dependent", 2, ID(child.ID), DependsOn(parent.ID)); !dup.Duplicate || dup.ID != child.ID {
+		t.Errorf("a dependent send with a taken id = %+v, want a duplicate of %s", dup, child.ID)
 	}
 }
 
