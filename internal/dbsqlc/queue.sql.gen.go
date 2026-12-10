@@ -8,6 +8,8 @@ package dbsqlc
 import (
 	"context"
 	"time"
+
+	"uuid"
 )
 
 const declareQueue = `-- name: DeclareQueue :exec
@@ -97,17 +99,36 @@ func (q *Queries) DeleteQueue(ctx context.Context, db DBTX, name string) (int64,
 	return result.RowsAffected(), nil
 }
 
-const deleteQueueJobs = `-- name: DeleteQueueJobs :execrows
-DELETE FROM /* TEMPLATE: schema */job
-WHERE queue = $1
+const deleteQueueJobs = `-- name: DeleteQueueJobs :many
+WITH deleted AS (
+    DELETE FROM /* TEMPLATE: schema */job
+    WHERE queue = $1
+    RETURNING id, state
+)
+SELECT d.id
+FROM deleted AS d
+WHERE d.state NOT IN ('completed', 'failed', 'cancelled')
 `
 
-func (q *Queries) DeleteQueueJobs(ctx context.Context, db DBTX, queue string) (int64, error) {
-	result, err := db.Exec(ctx, deleteQueueJobs, queue)
+// Returns the unfinished jobs it deleted, whose dependents are then released.
+func (q *Queries) DeleteQueueJobs(ctx context.Context, db DBTX, queue string) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, deleteQueueJobs, queue)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getQueue = `-- name: GetQueue :one

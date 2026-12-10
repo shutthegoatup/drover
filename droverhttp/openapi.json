@@ -448,6 +448,14 @@
           },
           "origin": {
             "$ref": "#/components/schemas/Origin"
+          },
+          "depends_on": {
+            "type": "array",
+            "description": "The jobs this one was sent to wait for.",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         }
       },
