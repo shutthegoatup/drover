@@ -18,7 +18,7 @@ import (
 // Pass it to Client.With, so that a job sent or a lease settled takes effect only if tx
 // commits:
 //
-//	err := c.With(drover.SQLTx(tx)).Send(ctx, "thumbnails", Thumbnail{Photo: 42})
+//	_, err := c.With(drover.SQLTx(tx)).Send(ctx, "thumbnails", Thumbnail{Photo: 42})
 //
 // It serves drover's statements only, and is not safe for concurrent use. Prefer a pgx.Tx
 // where there is one: values cross database/sql as text and are decoded again.
