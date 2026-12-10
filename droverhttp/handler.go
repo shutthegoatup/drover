@@ -20,7 +20,7 @@ import (
 	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
 )
 
-// Backend is what a Handler serves: *drover.Client, or drovertest.Memory in tests.
+// Backend is what a Handler serves: a *drover.Client, or a *drovertest.Memory in tests.
 type Backend interface {
 	drover.Transport
 	Depth(ctx context.Context, queue string) (drover.Depth, error)
@@ -144,20 +144,20 @@ func (h *handler) authorize(next wire.StrictHandlerFunc, operationID string) wir
 		if h.cfg.Authorize == nil {
 			return next(ctx, w, r, req)
 		}
-		queues := []string{r.PathValue("queue")}
-		if ext, ok := req.(wire.ExtendLeasesRequestObject); ok {
-			queues = queues[:0]
-			for _, l := range ext.Body.Leases {
-				queues = append(queues, l.Queue)
+		ext, ok := req.(wire.ExtendLeasesRequestObject)
+		if !ok {
+			if err := h.cfg.Authorize(r, r.PathValue("queue"), op); err != nil {
+				return nil, &problem{http.StatusForbidden, wire.Forbidden, err.Error()}
 			}
+			return next(ctx, w, r, req)
 		}
 		seen := map[string]bool{}
-		for _, q := range queues {
-			if seen[q] {
+		for _, l := range ext.Body.Leases {
+			if seen[l.Queue] {
 				continue
 			}
-			seen[q] = true
-			if err := h.cfg.Authorize(r, q, op); err != nil {
+			seen[l.Queue] = true
+			if err := h.cfg.Authorize(r, l.Queue, op); err != nil {
 				return nil, &problem{http.StatusForbidden, wire.Forbidden, err.Error()}
 			}
 		}
@@ -166,6 +166,9 @@ func (h *handler) authorize(next wire.StrictHandlerFunc, operationID string) wir
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		return
+	}
 	var p *problem
 	switch {
 	case errors.As(err, &p):
@@ -225,7 +228,7 @@ var validationOptions = &openapi3filter.Options{
 
 // specRoutes are the spec's operations by ServeMux pattern, whose path syntax OpenAPI shares.
 var specRoutes = sync.OnceValue(func() map[string]specRoute {
-	doc, err := openapi3.NewLoader().LoadFromData(Spec)
+	doc, err := openapi3.NewLoader().LoadFromData(spec)
 	if err != nil {
 		panic("droverhttp: loading Spec: " + err.Error())
 	}
@@ -249,15 +252,8 @@ func validate(r *http.Request, rt specRoute) error {
 	if err != nil {
 		return err
 	}
-	if len(body) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(body))
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return fmt.Errorf("invalid body: %w", err)
-		}
-		if _, err := dec.Token(); err != io.EOF {
-			return errors.New("invalid body: more than one JSON value")
-		}
+	if len(body) > 0 && !json.Valid(body) {
+		return errors.New("the body is not one JSON value")
 	}
 	params := make(map[string]string, len(rt.pathParams))
 	for _, name := range rt.pathParams {

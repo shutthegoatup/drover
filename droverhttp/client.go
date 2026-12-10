@@ -24,10 +24,15 @@ type ClientConfig struct {
 
 	// Retry is the wait before each retry of a request that may safely repeat, after a
 	// network error, a 5xx or a 429. Every request may but fetch, which is retried only when
-	// the server reports it overloaded, before it claimed anything. Each wait is shortened by
-	// up to a quarter at random. A Retry-After header waits longer if it says so. Default
+	// the server answers 503 overloaded, before it claimed anything. Each wait is shortened
+	// by up to a quarter at random. A Retry-After header is honoured, lengthened by up to a
+	// quarter at random so that the clients it held back do not return together. Default
 	// 100ms, 500ms, 2s. Use an empty non-nil slice to disable retries.
 	Retry []time.Duration
+
+	// MaxRetryAfter is the longest Retry-After the client waits out; a longer one ends the
+	// retries. Default 30s.
+	MaxRetryAfter time.Duration
 }
 
 // Client speaks the lease protocol to a Handler. It is a drover.Transport, so a
@@ -53,18 +58,40 @@ func NewClient(baseURL string, cfg ClientConfig) (*Client, error) {
 	if cfg.Retry == nil {
 		cfg.Retry = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
 	}
-	api, err := wire.NewClientWithResponses(baseURL, wire.WithHTTPClient(retrier{cfg.HTTPClient, cfg.Retry}))
+	if cfg.MaxRetryAfter <= 0 {
+		cfg.MaxRetryAfter = 30 * time.Second
+	}
+	for _, d := range cfg.Retry {
+		if d < 0 {
+			return nil, fmt.Errorf("droverhttp: negative retry wait %v", d)
+		}
+	}
+	api, err := wire.NewClientWithResponses(baseURL, wire.WithHTTPClient(retrier{cfg.HTTPClient, cfg.Retry, cfg.MaxRetryAfter}))
 	if err != nil {
 		return nil, fmt.Errorf("droverhttp: %w", err)
 	}
 	return &Client{api}, nil
 }
 
-// Error is a problem the server reported that has no drover sentinel. errors.Is matches
-// drover.ErrQueueNotFound and drover.ErrLeaseLost for those problems.
+// Code names a problem the server answered.
+type Code string
+
+const (
+	CodeBadRequest    Code = Code(wire.BadRequest)
+	CodeNotFound      Code = Code(wire.NotFound)
+	CodeTooLarge      Code = Code(wire.TooLarge)
+	CodeForbidden     Code = Code(wire.Forbidden)
+	CodeQueueNotFound Code = Code(wire.QueueNotFound)
+	CodeLeaseLost     Code = Code(wire.LeaseLost)
+	CodeOverloaded    Code = Code(wire.Overloaded)
+	CodeInternal      Code = Code(wire.Internal)
+)
+
+// Error is a problem the server answered. errors.Is reports drover.ErrQueueNotFound and
+// drover.ErrLeaseLost for their codes.
 type Error struct {
 	Status int
-	Code   string
+	Code   Code
 	Detail string
 }
 
@@ -77,20 +104,25 @@ func (e *Error) Error() string {
 
 // Is matches the drover sentinel for the problem's code.
 func (e *Error) Is(target error) bool {
-	switch wire.ProblemCode(e.Code) {
-	case wire.QueueNotFound:
+	switch e.Code {
+	case CodeQueueNotFound:
 		return target == drover.ErrQueueNotFound
-	case wire.LeaseLost:
+	case CodeLeaseLost:
 		return target == drover.ErrLeaseLost
 	}
 	return false
 }
 
-func problemError(resp *http.Response, body []byte) *Error {
+// answerError is the error of an answer the generated client did not decode as a success.
+func answerError(resp *http.Response, body []byte) error {
+	if resp.StatusCode < 400 {
+		return fmt.Errorf("droverhttp: the server answered %d with a %q body the client could not decode",
+			resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
 	e := &Error{Status: resp.StatusCode}
 	var p wire.Problem
 	if json.Unmarshal(body, &p) == nil {
-		e.Code, e.Detail = string(p.Code), p.Detail
+		e.Code, e.Detail = Code(p.Code), p.Detail
 	}
 	return e
 }
@@ -104,7 +136,7 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*drover.
 		return nil, err
 	}
 	if resp.JSON200 == nil {
-		return nil, problemError(resp.HTTPResponse, resp.Body)
+		return nil, answerError(resp.HTTPResponse, resp.Body)
 	}
 	if len(resp.JSON200.Jobs) > limit {
 		return nil, fmt.Errorf("droverhttp: fetch answered %d jobs, asked for %d", len(resp.JSON200.Jobs), limit)
@@ -133,7 +165,7 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 		return nil, err
 	}
 	if resp.JSON200 == nil {
-		return nil, problemError(resp.HTTPResponse, resp.Body)
+		return nil, answerError(resp.HTTPResponse, resp.Body)
 	}
 	if len(resp.JSON200.Leases) != len(beats) {
 		return nil, fmt.Errorf("droverhttp: extend answered %d leases, sent %d", len(resp.JSON200.Leases), len(beats))
@@ -154,7 +186,7 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 // settled is a settle's error: none if the server answered 204.
 func settled(resp *http.Response, body []byte) error {
 	if resp.StatusCode != http.StatusNoContent {
-		return problemError(resp, body)
+		return answerError(resp, body)
 	}
 	return nil
 }
@@ -202,7 +234,7 @@ func (c *Client) Depth(ctx context.Context, queue string) (drover.Depth, error) 
 		return drover.Depth{}, err
 	}
 	if resp.JSON200 == nil {
-		return drover.Depth{}, problemError(resp.HTTPResponse, resp.Body)
+		return drover.Depth{}, answerError(resp.HTTPResponse, resp.Body)
 	}
 	return drover.Depth{Available: resp.JSON200.Available, Running: resp.JSON200.Running}, nil
 }
@@ -212,8 +244,9 @@ type notRepeatable struct{}
 
 // retrier sends requests, retrying them after a network error, a 5xx or a 429.
 type retrier struct {
-	http  *http.Client
-	waits []time.Duration
+	http     *http.Client
+	waits    []time.Duration
+	maxAfter time.Duration
 }
 
 func (r retrier) Do(req *http.Request) (*http.Response, error) {
@@ -229,14 +262,17 @@ func (r retrier) Do(req *http.Request) (*http.Response, error) {
 		}
 		resp, err := r.http.Do(req)
 		wait, again := retryable(resp, err, once)
-		if !again || try == len(r.waits) || ctx.Err() != nil {
+		if !again || try == len(r.waits) || wait > r.maxAfter || ctx.Err() != nil {
 			return resp, err
 		}
 		if resp != nil {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 		}
-		d := r.waits[try]
-		d = max(d-rand.N(d/4+1), wait)
+		d := r.waits[try] - rand.N(r.waits[try]/4+1)
+		if wait > 0 {
+			d = max(d, wait+rand.N(wait/4+1))
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -258,6 +294,9 @@ func retryable(resp *http.Response, err error, once bool) (time.Duration, bool) 
 	wait := time.Duration(max(secs, 0)) * time.Second
 	if !once {
 		return wait, true
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		return 0, false
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()

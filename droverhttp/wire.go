@@ -1,12 +1,14 @@
 // Package droverhttp serves drover's lease protocol over HTTP, and is a client of it, so
 // that workers can lease jobs without a database connection.
 //
-// The protocol is specified by [Spec], an OpenAPI 3.1 document. Durations on the wire are
+// The protocol is specified by [Spec], an OpenAPI 3.1 document. A Handler validates every
+// request against it with kin-openapi, and Client is generated from it by oapi-codegen. Durations on the wire are
 // whole milliseconds, which a client counts from when it sent the request, so its clock
 // never has to agree with the server's.
 package droverhttp
 
 import (
+	"bytes"
 	_ "embed"
 	"time"
 
@@ -14,10 +16,12 @@ import (
 	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
 )
 
-// Spec is the protocol's OpenAPI 3.1 document.
-//
 //go:embed openapi.json
-var Spec []byte
+var spec []byte
+
+// Spec returns the protocol's OpenAPI 3.1 document, for a host to republish or generate
+// from.
+func Spec() []byte { return bytes.Clone(spec) }
 
 func millis(d time.Duration) int64 { return d.Milliseconds() }
 

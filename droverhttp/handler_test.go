@@ -32,7 +32,7 @@ func TestProtocolOnMemory(t *testing.T) {
 }
 
 func TestSpecIsValid(t *testing.T) {
-	doc, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec)
+	doc, err := openapi3.NewLoader().LoadFromData(droverhttp.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,4 +237,74 @@ func TestWorkerOverHTTP(t *testing.T) {
 			t.Errorf("%d heartbeats over a 55s job renewed every 10s, want 5", n)
 		}
 	})
+}
+
+// A fetch is retried only on a 503 overloaded, and a Retry-After past the longest retry
+// wait ends the retries.
+func TestClientRetryLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		var status atomic.Int32
+		retryAfter := "1"
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(int(status.Load()))
+			w.Write([]byte(`{"title":"x","status":0,"code":"overloaded"}`))
+		})
+		c, err := droverhttp.NewClient("http://drover.test", droverhttp.ClientConfig{
+			HTTPClient:    &http.Client{Transport: handlerTransport{h}},
+			Retry:         []time.Duration{time.Second, 2 * time.Second},
+			MaxRetryAfter: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name       string
+			status     int
+			retryAfter string
+			want       int32
+		}{
+			{"fetch, 503 overloaded", 503, "1", 3},
+			{"fetch, 500 overloaded", 500, "1", 1},
+			{"fetch, Retry-After past the longest wait", 503, "60", 1},
+		} {
+			calls.Store(0)
+			status.Store(int32(tc.status))
+			retryAfter = tc.retryAfter
+			_, err := c.Fetch(t.Context(), "q", 1)
+			var herr *droverhttp.Error
+			if !errors.As(err, &herr) || herr.Code != droverhttp.CodeOverloaded {
+				t.Errorf("%s: err = %v", tc.name, err)
+			}
+			if n := calls.Load(); n != tc.want {
+				t.Errorf("%s: %d requests, want %d", tc.name, n, tc.want)
+			}
+		}
+	})
+}
+
+func TestClientRejectsNegativeRetry(t *testing.T) {
+	if _, err := droverhttp.NewClient("http://x", droverhttp.ClientConfig{Retry: []time.Duration{-time.Second}}); err == nil {
+		t.Fatal("NewClient accepted a negative retry wait")
+	}
+}
+
+// A success the client cannot decode is a decode error, not a problem with status 200.
+func TestClientUndecodableSuccess(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html>proxy</html>"))
+	})
+	c, err := droverhttp.NewClient("http://drover.test", droverhttp.ClientConfig{HTTPClient: &http.Client{Transport: handlerTransport{h}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Fetch(t.Context(), "q", 1)
+	var herr *droverhttp.Error
+	if err == nil || errors.As(err, &herr) || !strings.Contains(err.Error(), "text/html") {
+		t.Fatalf("err = %v, want a decode error naming the content type", err)
+	}
 }
