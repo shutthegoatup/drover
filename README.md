@@ -129,7 +129,10 @@ schedule: a job sent to run later stays scheduled.
 
 ## Observability
 
-- Logs go to the `slog.Logger` in each config.
+- Logs go to the `slog.Logger` in each config. A handler logs through `drover.Logger(ctx)`,
+  which tags each line with its job's id, queue and attempt and the worker's `ID` under
+  `job`, so your log store can show one job's run, attempt by attempt. Handlers' logs go to
+  `WorkerConfig.JobLogger` if set, so they can be routed apart from the worker's own.
 - `WorkerConfig.Middleware` wraps every handler: time it there, and continue the trace that
   `Config.Trace` stored on the job (`Job.Trace`) when it was sent.
 - `WorkerConfig.Hooks` reports fetches, heartbeats and how each attempt was settled;
