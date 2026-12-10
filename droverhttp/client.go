@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 	"uuid"
 
@@ -166,9 +167,18 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 	}
 	req := wire.ExtendRequest{Leases: make([]wire.LeaseBeat, len(beats))}
 	for i, hb := range beats {
-		req.Leases[i] = wire.LeaseBeat{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress}
+		// The handler refuses a NUL anywhere in a body, as Postgres would.
+		log := strings.ReplaceAll(hb.Log, "\x00", "\uFFFD")
+		req.Leases[i] = wire.LeaseBeat{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress, Log: log, LogSeq: hb.LogSeq}
 	}
-	resp, err := c.api.ExtendLeasesWithResponse(ctx, req)
+	// HTML escaping would make a log of <, > and & six times its size on the wire.
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req); err != nil {
+		return nil, err
+	}
+	resp, err := c.api.ExtendLeasesWithBodyWithResponse(ctx, "application/json", &body)
 	if err != nil {
 		return nil, err
 	}

@@ -32,7 +32,7 @@ func toWire(j *drover.RawJob) wire.Job {
 		ID: j.ID, Queue: j.Queue, Attempt: j.Attempt, Failures: j.Failures,
 		MaxAttempts: j.MaxAttempts, Priority: j.Priority, Key: j.Key, Data: j.Data,
 		Trace: j.Trace, CreatedAt: j.CreatedAt, DependsOn: j.DependsOn,
-		LeaseMS: millis(j.LeaseExpiresAt.Sub(j.AttemptedAt)), Errors: errorsToWire(j.Errors),
+		LeaseMS: millis(j.LeaseExpiresAt.Sub(j.AttemptedAt)), Errors: errorsToWire(j.Errors), History: j.History,
 	}
 	if !j.DeadlineAt.IsZero() {
 		w.DeadlineMS = max(millis(j.DeadlineAt.Sub(j.AttemptedAt)), 1)
@@ -65,7 +65,7 @@ func fromWire(w wire.Job, sent time.Time) *drover.RawJob {
 		ID: w.ID, Queue: w.Queue, State: drover.StateRunning, Data: w.Data, Priority: w.Priority,
 		Attempt: w.Attempt, Failures: w.Failures, MaxAttempts: w.MaxAttempts, Key: w.Key,
 		CreatedAt: w.CreatedAt, AttemptedAt: sent, LeaseExpiresAt: sent.Add(duration(w.LeaseMS)),
-		Trace: w.Trace, DependsOn: w.DependsOn, Errors: errorsFromWire(w.Errors),
+		Trace: w.Trace, DependsOn: w.DependsOn, Errors: errorsFromWire(w.Errors), History: w.History,
 	}
 	if w.DeadlineMS > 0 {
 		j.DeadlineAt = sent.Add(duration(w.DeadlineMS))

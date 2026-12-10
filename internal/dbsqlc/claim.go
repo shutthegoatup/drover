@@ -12,7 +12,7 @@ func QueueClaim(b *pgx.Batch, rewrite func(string) string, arg ClaimJobsParams) 
 // ReadClaim reads the results of the statements QueueClaim added.
 func ReadClaim(br pgx.BatchResults) (GateQueueRow, []Job, error) {
 	var gate GateQueueRow
-	if err := br.QueryRow().Scan(&gate.QueueExists, &gate.Limited); err != nil {
+	if err := br.QueryRow().Scan(&gate.QueueExists, &gate.Limited, &gate.History); err != nil {
 		return gate, nil, err
 	}
 	rows, err := br.Query()

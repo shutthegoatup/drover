@@ -188,9 +188,12 @@ type Job struct {
 	// Errors The error of each failed attempt, oldest first. Servers before 0.4.0 leave it out.
 	Errors   []AttemptError `json:"errors,omitempty,omitzero"`
 	Failures int            `json:"failures"`
-	ID       uuid.UUID      `json:"id"`
-	Key      string         `json:"key,omitempty,omitzero"`
-	LeaseMS  Millis         `json:"lease_ms"`
+
+	// History The job's queue keeps history, so the worker sends what its handler logs with its heartbeats.
+	History bool      `json:"history,omitempty,omitzero"`
+	ID      uuid.UUID `json:"id"`
+	Key     string    `json:"key,omitempty,omitzero"`
+	LeaseMS Millis    `json:"lease_ms"`
 
 	// MaxAttempts The job's own retry budget, when it overrides its queue's.
 	MaxAttempts int `json:"max_attempts,omitempty,omitzero"`
@@ -209,6 +212,12 @@ type LeaseBeat struct {
 	// Attempt Which claim of the job this lease is.
 	Attempt Attempt   `json:"attempt"`
 	ID      uuid.UUID `json:"id"`
+
+	// Log The next chunk of what the attempt logged, kept once for each log_seq if the queue keeps history.
+	Log string `json:"log,omitempty,omitzero"`
+
+	// LogSeq The chunk's number, from 0 for each attempt.
+	LogSeq int `json:"log_seq,omitempty,omitzero"`
 
 	// Progress Any JSON value.
 	Progress AnyJSON `json:"progress,omitzero"`

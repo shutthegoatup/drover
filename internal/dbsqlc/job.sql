@@ -290,7 +290,10 @@ SELECT
     EXISTS (
         SELECT 1 FROM /* TEMPLATE: schema */queue AS e WHERE e.name = @queue::text
     )::boolean AS queue_exists,
-    EXISTS (SELECT 1 FROM locked)::boolean AS limited;
+    EXISTS (SELECT 1 FROM locked)::boolean AS limited,
+    EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */queue AS h WHERE h.name = @queue::text AND h.history
+    )::boolean AS history;
 
 -- name: ClaimJobs :many
 WITH clock AS (
@@ -343,24 +346,42 @@ input AS (
         unnest(@id::uuid[]) AS id,
         unnest(@queue::text[]) AS queue,
         unnest(@attempt::integer[]) AS attempt,
-        unnest(@progress::jsonb[]) AS progress
+        unnest(@progress::jsonb[]) AS progress,
+        unnest(@log::text[]) AS log,
+        unnest(@log_seq::integer[]) AS log_seq
+),
+extended AS (
+    UPDATE /* TEMPLATE: schema */job AS j
+    SET
+        lease_expires_at = least(c.now + q.lease, j.deadline_at),
+        progress = coalesce(i.progress, j.progress)
+    FROM input AS i, /* TEMPLATE: schema */queue AS q, clock AS c
+    WHERE j.id = i.id
+        AND j.queue = i.queue
+        AND j.attempt = i.attempt
+        AND j.state = 'running'
+        AND q.name = j.queue
+    RETURNING
+        j.id,
+        j.attempt,
+        (j.lease_expires_at - c.now)::interval AS lease_left,
+        (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
+        coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left,
+        q.history,
+        i.log,
+        i.log_seq,
+        c.now
+),
+-- Logged only by a lease still held, and once for each chunk however often it is resent.
+logged AS (
+    INSERT INTO /* TEMPLATE: schema */job_log (job_id, attempt, seq, at, log)
+    SELECT e.id, e.attempt, e.log_seq, e.now, e.log
+    FROM extended AS e
+    WHERE e.history AND e.log <> ''
+    ON CONFLICT DO NOTHING
 )
-UPDATE /* TEMPLATE: schema */job AS j
-SET
-    lease_expires_at = least(c.now + q.lease, j.deadline_at),
-    progress = coalesce(i.progress, j.progress)
-FROM input AS i, /* TEMPLATE: schema */queue AS q, clock AS c
-WHERE j.id = i.id
-    AND j.queue = i.queue
-    AND j.attempt = i.attempt
-    AND j.state = 'running'
-    AND q.name = j.queue
-RETURNING
-    j.id,
-    j.attempt,
-    (j.lease_expires_at - c.now)::interval AS lease_left,
-    (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
-    coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left;
+SELECT e.id, e.attempt, e.lease_left, e.has_deadline, e.deadline_left
+FROM extended AS e;
 
 -- name: CompleteJob :execrows
 WITH clock AS (
@@ -731,10 +752,21 @@ WHERE j.id = @id AND j.state IN ('pending', 'scheduled', 'available', 'running')
 RETURNING j.*;
 
 -- name: JobAttempts :many
-SELECT *
-FROM /* TEMPLATE: schema */job_attempt
-WHERE job_id = @job_id
-ORDER BY attempt;
+SELECT
+    a.job_id, a.attempt, a.started_at, a.ended_at, a.outcome, a.worker, a.error,
+    coalesce((
+        SELECT string_agg(l.log, '' ORDER BY l.seq)
+        FROM /* TEMPLATE: schema */job_log AS l
+        WHERE l.job_id = a.job_id AND l.attempt = a.attempt
+    ), '')::text AS log
+FROM /* TEMPLATE: schema */job_attempt AS a
+WHERE a.job_id = @job_id
+ORDER BY a.attempt;
+
+-- name: AttemptLog :one
+SELECT coalesce(string_agg(l.log, '' ORDER BY l.seq), '')::text AS log
+FROM /* TEMPLATE: schema */job_log AS l
+WHERE l.job_id = @job_id AND l.attempt = @attempt;
 
 -- name: GetJob :one
 SELECT *

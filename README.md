@@ -136,7 +136,11 @@ schedule: a job sent to run later stays scheduled.
 - Every job keeps each failed attempt's error (`Job.Errors`) and which worker ran it last
   (`Job.AttemptedBy`). For the whole run, as a CI system shows it, set `QueueConfig.History`:
   `Client.Attempts` then lists each attempt with when it started and ended, how, on which
-  worker, and its error. It costs a row written as each attempt ends, deleted with its job.
+  worker, its error and its log: what its handler logged through `drover.Logger(ctx)` at Info
+  and above, up to `WorkerConfig.MaxLog` (64 KiB). The worker sends the log with its
+  heartbeats, so `Client.AttemptLog` shows a running attempt's log as of its last one, and
+  the rest just before it settles. It costs a row written as each attempt ends and one each
+  heartbeat that carries log, all deleted with the job.
 - `WorkerConfig.Middleware` wraps every handler: time it there, and continue the trace that
   `Config.Trace` stored on the job (`Job.Trace`) when it was sent.
 - `WorkerConfig.Hooks` reports fetches, heartbeats and how each attempt was settled;

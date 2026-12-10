@@ -12,6 +12,24 @@ import (
 	"uuid"
 )
 
+const attemptLog = `-- name: AttemptLog :one
+SELECT coalesce(string_agg(l.log, '' ORDER BY l.seq), '')::text AS log
+FROM /* TEMPLATE: schema */job_log AS l
+WHERE l.job_id = $1 AND l.attempt = $2
+`
+
+type AttemptLogParams struct {
+	JobID   uuid.UUID
+	Attempt int32
+}
+
+func (q *Queries) AttemptLog(ctx context.Context, db DBTX, arg AttemptLogParams) (string, error) {
+	row := db.QueryRow(ctx, attemptLog, arg.JobID, arg.Attempt)
+	var log string
+	err := row.Scan(&log)
+	return log, err
+}
+
 const cancelJob = `-- name: CancelJob :one
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
@@ -679,24 +697,41 @@ input AS (
         unnest($2::uuid[]) AS id,
         unnest($3::text[]) AS queue,
         unnest($4::integer[]) AS attempt,
-        unnest($5::jsonb[]) AS progress
+        unnest($5::jsonb[]) AS progress,
+        unnest($6::text[]) AS log,
+        unnest($7::integer[]) AS log_seq
+),
+extended AS (
+    UPDATE /* TEMPLATE: schema */job AS j
+    SET
+        lease_expires_at = least(c.now + q.lease, j.deadline_at),
+        progress = coalesce(i.progress, j.progress)
+    FROM input AS i, /* TEMPLATE: schema */queue AS q, clock AS c
+    WHERE j.id = i.id
+        AND j.queue = i.queue
+        AND j.attempt = i.attempt
+        AND j.state = 'running'
+        AND q.name = j.queue
+    RETURNING
+        j.id,
+        j.attempt,
+        (j.lease_expires_at - c.now)::interval AS lease_left,
+        (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
+        coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left,
+        q.history,
+        i.log,
+        i.log_seq,
+        c.now
+),
+logged AS (
+    INSERT INTO /* TEMPLATE: schema */job_log (job_id, attempt, seq, at, log)
+    SELECT e.id, e.attempt, e.log_seq, e.now, e.log
+    FROM extended AS e
+    WHERE e.history AND e.log <> ''
+    ON CONFLICT DO NOTHING
 )
-UPDATE /* TEMPLATE: schema */job AS j
-SET
-    lease_expires_at = least(c.now + q.lease, j.deadline_at),
-    progress = coalesce(i.progress, j.progress)
-FROM input AS i, /* TEMPLATE: schema */queue AS q, clock AS c
-WHERE j.id = i.id
-    AND j.queue = i.queue
-    AND j.attempt = i.attempt
-    AND j.state = 'running'
-    AND q.name = j.queue
-RETURNING
-    j.id,
-    j.attempt,
-    (j.lease_expires_at - c.now)::interval AS lease_left,
-    (j.deadline_at IS NOT NULL)::boolean AS has_deadline,
-    coalesce(j.deadline_at - c.now, '0')::interval AS deadline_left
+SELECT e.id, e.attempt, e.lease_left, e.has_deadline, e.deadline_left
+FROM extended AS e
 `
 
 type ExtendLeasesParams struct {
@@ -705,6 +740,8 @@ type ExtendLeasesParams struct {
 	Queue    []string
 	Attempt  []int32
 	Progress [][]byte
+	Log      []string
+	LogSeq   []int32
 }
 
 type ExtendLeasesRow struct {
@@ -715,6 +752,7 @@ type ExtendLeasesRow struct {
 	DeadlineLeft time.Duration
 }
 
+// Logged only by a lease still held, and once for each chunk however often it is resent.
 func (q *Queries) ExtendLeases(ctx context.Context, db DBTX, arg ExtendLeasesParams) ([]ExtendLeasesRow, error) {
 	rows, err := db.Query(ctx, extendLeases,
 		arg.Now,
@@ -722,6 +760,8 @@ func (q *Queries) ExtendLeases(ctx context.Context, db DBTX, arg ExtendLeasesPar
 		arg.Queue,
 		arg.Attempt,
 		arg.Progress,
+		arg.Log,
+		arg.LogSeq,
 	)
 	if err != nil {
 		return nil, err
@@ -1015,12 +1055,16 @@ SELECT
     EXISTS (
         SELECT 1 FROM /* TEMPLATE: schema */queue AS e WHERE e.name = $1::text
     )::boolean AS queue_exists,
-    EXISTS (SELECT 1 FROM locked)::boolean AS limited
+    EXISTS (SELECT 1 FROM locked)::boolean AS limited,
+    EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */queue AS h WHERE h.name = $1::text AND h.history
+    )::boolean AS history
 `
 
 type GateQueueRow struct {
 	QueueExists bool
 	Limited     bool
+	History     bool
 }
 
 // Runs before ClaimJobs in the same transaction. On a queue with max_running it takes the
@@ -1028,7 +1072,7 @@ type GateQueueRow struct {
 func (q *Queries) GateQueue(ctx context.Context, db DBTX, queue string) (GateQueueRow, error) {
 	row := db.QueryRow(ctx, gateQueue, queue)
 	var i GateQueueRow
-	err := row.Scan(&i.QueueExists, &i.Limited)
+	err := row.Scan(&i.QueueExists, &i.Limited, &i.History)
 	return i, err
 }
 
@@ -1410,21 +1454,38 @@ func (q *Queries) InsertJobs(ctx context.Context, db DBTX, arg InsertJobsParams)
 }
 
 const jobAttempts = `-- name: JobAttempts :many
-SELECT job_id, attempt, started_at, ended_at, outcome, worker, error
-FROM /* TEMPLATE: schema */job_attempt
-WHERE job_id = $1
-ORDER BY attempt
+SELECT
+    a.job_id, a.attempt, a.started_at, a.ended_at, a.outcome, a.worker, a.error,
+    coalesce((
+        SELECT string_agg(l.log, '' ORDER BY l.seq)
+        FROM /* TEMPLATE: schema */job_log AS l
+        WHERE l.job_id = a.job_id AND l.attempt = a.attempt
+    ), '')::text AS log
+FROM /* TEMPLATE: schema */job_attempt AS a
+WHERE a.job_id = $1
+ORDER BY a.attempt
 `
 
-func (q *Queries) JobAttempts(ctx context.Context, db DBTX, jobID uuid.UUID) ([]JobAttempt, error) {
+type JobAttemptsRow struct {
+	JobID     uuid.UUID
+	Attempt   int32
+	StartedAt time.Time
+	EndedAt   time.Time
+	Outcome   AttemptOutcome
+	Worker    *string
+	Error     []byte
+	Log       string
+}
+
+func (q *Queries) JobAttempts(ctx context.Context, db DBTX, jobID uuid.UUID) ([]JobAttemptsRow, error) {
 	rows, err := db.Query(ctx, jobAttempts, jobID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []JobAttempt
+	var items []JobAttemptsRow
 	for rows.Next() {
-		var i JobAttempt
+		var i JobAttemptsRow
 		if err := rows.Scan(
 			&i.JobID,
 			&i.Attempt,
@@ -1433,6 +1494,7 @@ func (q *Queries) JobAttempts(ctx context.Context, db DBTX, jobID uuid.UUID) ([]
 			&i.Outcome,
 			&i.Worker,
 			&i.Error,
+			&i.Log,
 		); err != nil {
 			return nil, err
 		}

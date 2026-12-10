@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -58,6 +60,9 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 		return nil, fmt.Errorf("%w: %q", ErrQueueNotFound, queue)
 	}
 	jobs := rawJobs(rows)
+	for _, j := range jobs {
+		j.History = gate.History
+	}
 	slices.SortFunc(jobs, fetchOrder)
 	return jobs, nil
 }
@@ -95,6 +100,36 @@ func checkJSON(what string, raw json.RawMessage) error {
 type Heartbeat struct {
 	Lease    Lease
 	Progress json.RawMessage
+	// Log is the next chunk of what the attempt logged, numbered LogSeq from 0. It is kept
+	// if the lease is still held and the job's queue keeps history, and kept once however
+	// often a chunk is resent with its number. Invalid UTF-8 and NULs are replaced, and a
+	// chunk is cut at MaxLogChunk bytes.
+	Log    string
+	LogSeq int
+}
+
+// MaxLogChunk is the most of a Heartbeat's Log that is kept.
+const MaxLogChunk = 1 << 20
+
+// cleanLog makes s storable as Postgres text, which refuses NUL and invalid UTF-8, and
+// cuts it at MaxLogChunk.
+func cleanLog(s string) string {
+	return cutRunes(storable(s), MaxLogChunk)
+}
+
+func storable(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", "\uFFFD"), "\uFFFD")
+}
+
+// cutRunes returns at most n bytes of s, cut between runes.
+func cutRunes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // Extension is the outcome of a heartbeat.
@@ -124,6 +159,8 @@ func (c *Client) Extend(ctx context.Context, beats ...Heartbeat) ([]Extension, e
 		arg.Queue = append(arg.Queue, hb.Lease.Queue)
 		arg.Attempt = append(arg.Attempt, int32(hb.Lease.Attempt))
 		arg.Progress = append(arg.Progress, []byte(hb.Progress))
+		arg.Log = append(arg.Log, cleanLog(hb.Log))
+		arg.LogSeq = append(arg.LogSeq, int32(hb.LogSeq))
 	}
 	rows, err := c.queries.ExtendLeases(ctx, c.conn(), arg)
 	if err != nil {
