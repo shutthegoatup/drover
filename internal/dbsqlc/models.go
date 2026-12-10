@@ -174,6 +174,12 @@ type Job struct {
 	Trace          []byte
 }
 
+type Migration struct {
+	Version   int32
+	AppliedAt time.Time
+	Requires  int32
+}
+
 type Queue struct {
 	Name          string
 	MaxAttempts   int32

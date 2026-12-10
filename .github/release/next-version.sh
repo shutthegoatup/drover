@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Prints the version to release for a commit on main, or nothing if a release already
-# contains it or it changes only .github, which the published module does not contain.
+# contains it or it changes only what the published module leaves out.
 # The bump is the largest that any pull request merged since the last release asks for, by
-# its Conventional Commits title: feat is a minor version, a breaking change (type!:) a minor
-# one before v1, anything else a patch. From v1 a breaking change needs a new module path,
+# its Conventional Commits title: feat is a minor version, a breaking change (type!:, or a new
+# migration that older drovers refuse) a minor one before v1, anything else a patch. From v1 a breaking change needs a new module path,
 # so it is refused rather than tagged.
 set -euo pipefail
 
@@ -19,7 +19,12 @@ last=$(git tag --merged "$target" | grep -E "$semver" | sort -V | tail -n 1 || t
 range=$target
 if [ -n "$last" ]; then
   range=$last..$target
-  if git diff --quiet "$last" "$target" -- . ':!.github'; then
+  # The published module leaves out .github and every directory that is a module of its own.
+  outside=(':!.github')
+  while IFS= read -r mod; do
+    outside+=(":!$(dirname "$mod")")
+  done < <(git ls-tree -r --name-only "$target" | grep '/go\.mod$' || true)
+  if git diff --quiet "$last" "$target" -- . "${outside[@]}"; then
     exit 0
   fi
 fi
@@ -43,6 +48,18 @@ while IFS= read -r -d '' commit; do
     bump=minor
   fi
 done < <(git log --first-parent --format='%s%n%b%x00' "$range")
+
+# A migration that the last release cannot run against breaks a deploy that runs it beside
+# this one. One that only shuts out older releases does not.
+if [ "$bump" != breaking ] && [ "$range" != "$target" ]; then
+  known=$("$(dirname "$0")/known-versions.sh" "${range%%..*}")
+  while IFS= read -r file; do
+    first=$(git show "$target:$file" | sed -n 1p)
+    if [[ $first =~ ^--\ drover:requires\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt "$known" ]; then
+      bump=breaking
+    fi
+  done < <(git diff --no-renames --name-only --diff-filter=A "$range" -- 'migrations/*.up.sql')
+fi
 
 IFS=. read -r major minor patch <<<"${last#v}"
 case $bump in

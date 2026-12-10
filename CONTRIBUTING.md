@@ -21,8 +21,16 @@ go test -race -shuffle=on ./...
   own schema, so they run in parallel against one database.
 - A new query must not scan the job table: `DROVER_TEST_PLANS=1 go test -run TestPlans .`
   checks every query's plan at a million rows.
-- A schema change is a new file in `migrations/`, never an edit to one that has been
-  released.
+- A schema change is a new pair of files in `migrations/`, `NNN_name.up.sql` and
+  `NNN_name.down.sql`, never an edit to one that has been released. The previous release
+  must keep working against it (add first, remove in a later release once nothing reads
+  it), and CI runs that release against it to check. A migration that some older drovers
+  cannot run against, such as one that drops what they still read, opens its up file with
+  `-- drover:requires N`, where N is the oldest schema version whose drover can: those
+  before it then refuse the schema, and the release notes say so. N names a schema
+  version, not a release, so a change that stops reading something must ship with a
+  migration of its own, even an empty one, for N to tell the releases apart. CI runs only
+  the last release, so it cannot catch an N set too low: check it by hand.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
   `droverhttptest.TestProtocol` must cover it.
 - Title the pull request as a [Conventional Commits](https://www.conventionalcommits.org/)

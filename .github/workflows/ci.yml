@@ -39,6 +39,8 @@ jobs:
       DROVER_TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -55,6 +57,14 @@ jobs:
         run: DROVER_TEST_PLANS=1 go test -run TestPlans -count=1 .
       - name: benchmarks run
         run: go test -run '^$' -bench . -benchtime 100x .
+      - name: the last release keeps working beside this one
+        shell: bash
+        run: |
+          go -C internal/previous vet .
+          go -C internal/previous mod tidy -diff
+          last=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          go -C internal/previous get "github.com/shutthegoatup/drover@$last"
+          DROVER_TEST_PREVIOUS=1 go test -run TestPreviousRelease -count=1 -v .
 
   lint:
     runs-on: ubuntu-latest
