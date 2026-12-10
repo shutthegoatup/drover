@@ -60,6 +60,7 @@ func (ns NullAttemptOutcome) Value() (driver.Value, error) {
 type JobState string
 
 const (
+	JobStatePending   JobState = "pending"
 	JobStateScheduled JobState = "scheduled"
 	JobStateAvailable JobState = "available"
 	JobStateRunning   JobState = "running"
@@ -172,6 +173,14 @@ type Job struct {
 	Error          []byte
 	OriginError    []byte
 	Trace          []byte
+	DependsOn      []uuid.UUID
+	Waiting        int32
+}
+
+type JobDependency struct {
+	DependsOnID uuid.UUID
+	JobID       uuid.UUID
+	Required    bool
 }
 
 type Migration struct {

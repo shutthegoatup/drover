@@ -31,7 +31,7 @@ func toWire(j *drover.RawJob) wire.Job {
 	w := wire.Job{
 		ID: j.ID, Queue: j.Queue, Attempt: j.Attempt, Failures: j.Failures,
 		MaxAttempts: j.MaxAttempts, Priority: j.Priority, Key: j.Key, Data: j.Data,
-		Trace: j.Trace, CreatedAt: j.CreatedAt,
+		Trace: j.Trace, CreatedAt: j.CreatedAt, DependsOn: j.DependsOn,
 		LeaseMS: millis(j.LeaseExpiresAt.Sub(j.AttemptedAt)),
 	}
 	if !j.DeadlineAt.IsZero() {
@@ -49,7 +49,7 @@ func fromWire(w wire.Job, sent time.Time) *drover.RawJob {
 		ID: w.ID, Queue: w.Queue, State: drover.StateRunning, Data: w.Data, Priority: w.Priority,
 		Attempt: w.Attempt, Failures: w.Failures, MaxAttempts: w.MaxAttempts, Key: w.Key,
 		CreatedAt: w.CreatedAt, AttemptedAt: sent, LeaseExpiresAt: sent.Add(duration(w.LeaseMS)),
-		Trace: w.Trace,
+		Trace: w.Trace, DependsOn: w.DependsOn,
 	}
 	if w.DeadlineMS > 0 {
 		j.DeadlineAt = sent.Add(duration(w.DeadlineMS))

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -90,6 +91,27 @@ func ExampleClient_Send_options() {
 	}
 	if sent.Duplicate {
 		log.Print("already queued")
+	}
+}
+
+// Fan-in: one job waits for several, and another reports on them whatever happens. In one
+// SendMany, jobs given their ids up front can be depended on before they exist.
+func ExampleDependsOn() {
+	ctx := context.Background()
+	var c *drover.Client
+
+	a, b := uuid.NewV7(), uuid.NewV7()
+	_, err := c.SendMany(ctx,
+		drover.Message{Queue: "extract", Data: "a", Options: []drover.SendOption{drover.ID(a)}},
+		drover.Message{Queue: "extract", Data: "b", Options: []drover.SendOption{drover.ID(b)}},
+		drover.Message{Queue: "merge", Options: []drover.SendOption{drover.DependsOn(a, b)}},
+		drover.Message{Queue: "report", Options: []drover.SendOption{drover.AfterFinished(a, b)}},
+	)
+	if errors.Is(err, drover.ErrJobNotFound) {
+		log.Fatal("a job depended on does not exist")
+	}
+	if err != nil {
+		log.Fatal(err)
 	}
 }
 
