@@ -288,9 +288,10 @@ const (
 )
 
 // Send sends the jobs as drover.Client.SendMany does: all of them, or none. A duplicate
-// of a job that already had the id sent reports that id, where drover reports none; but a
-// job found under its id by a retry of this call, made by an earlier try whose answer was
-// lost, is reported sent.
+// of a job that already had the id sent reports that id, where drover reports none. Once
+// the client has retried the request, though, it cannot tell such a job from one its own
+// earlier try made, and reports it sent. A server older than sending answers 404 with
+// CodeNotFound; one that does not accept sends, with CodeUnsupported.
 func (c *Client) Send(ctx context.Context, msgs ...Message) ([]drover.Sent, error) {
 	if len(msgs) == 0 {
 		return nil, nil

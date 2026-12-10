@@ -223,22 +223,22 @@ type ReleaseRequest struct {
 	DelayMS Millis  `json:"delay_ms,omitempty,omitzero"`
 }
 
-// SendJob A job to send. run_at and delay_ms exclude each other, as do unique and debounce.
+// SendJob A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job.
 type SendJob struct {
-	// AfterFinished Jobs that must finish, however they end, before this one is ready.
+	// AfterFinished Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it.
 	AfterFinished []uuid.UUID `json:"after_finished,omitempty,omitzero"`
 
 	// Data Any JSON value.
 	Data AnyJSON `json:"data,omitzero"`
 
-	// Debounce A key: the send replaces the payload, priority and run time of the queue's unclaimed job with the key, or adds a new one. Only in a send of one job.
+	// Debounce A key: the send replaces the payload, priority and run time of the queue's unclaimed job with the key, or adds a new one.
 	Debounce string `json:"debounce,omitempty,omitzero"`
 	DelayMS  Millis `json:"delay_ms,omitempty,omitzero"`
 
-	// DependsOn Jobs that must complete before this one is ready.
+	// DependsOn Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it.
 	DependsOn []uuid.UUID `json:"depends_on,omitempty,omitzero"`
 
-	// ID Chosen by the client. A job whose id exists already is a duplicate.
+	// ID Chosen by the client; not the nil UUID. A job whose id exists already is a duplicate.
 	ID uuid.UUID `json:"id"`
 
 	// MaxAttempts Overrides the queue's.
@@ -276,7 +276,9 @@ type Sent struct {
 
 // Unique Makes the job a duplicate of another holding the key: one sent in the same period, one not yet claimed, or one not yet finished.
 type Unique struct {
-	Key      string      `json:"key"`
+	Key string `json:"key"`
+
+	// PeriodMS Required for scope period, and only for it: the length of the fixed slots, counted from the Unix epoch, that a key holds for.
 	PeriodMS Millis      `json:"period_ms,omitempty,omitzero"`
 	Scope    UniqueScope `json:"scope"`
 }

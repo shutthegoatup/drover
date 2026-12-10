@@ -30,8 +30,8 @@ type Protocol struct {
 	MissingQueue string
 	// Add sends a ready job with the payload to the queue and returns its id.
 	Add func(t *testing.T, queue string, data any) uuid.UUID
-	// Sends reports that the server accepts sendJobs; one that does not must answer it 404
-	// with code unsupported.
+	// Sends reports that the server accepts sendJobs; one that does not must answer it 404,
+	// with code unsupported or, as servers older than sendJobs do, not_found.
 	Sends bool
 }
 
@@ -141,7 +141,11 @@ func TestProtocol(t *testing.T, p Protocol) {
 	}
 	if !p.Sends {
 		t.Run("send unsupported", func(t *testing.T) {
-			c.call(t, "sendJobs", "POST", "/jobs", sendOne(uuid.NewV7(), "")).problem(t, 404, "unsupported")
+			resp := c.call(t, "sendJobs", "POST", "/jobs", sendOne(uuid.NewV7(), ""))
+			resp.status(t, 404)
+			if code := resp.body["code"]; code != "unsupported" && code != "not_found" {
+				t.Fatalf("problem code %v, want unsupported or not_found: %s", code, resp.raw)
+			}
 		})
 		return
 	}
@@ -168,6 +172,7 @@ func TestProtocol(t *testing.T, p Protocol) {
 		for _, body := range []string{
 			`{"jobs":[]}`,
 			fmt.Sprintf(`{"jobs":[{"queue":%q}]}`, p.Queue),
+			sendOne(uuid.UUID{}, ""),
 			sendOne(x, `,"run_at":"2030-01-01T00:00:00Z","delay_ms":1000`),
 			sendOne(x, `,"unique":{"key":"k","scope":"queued"},"debounce":"k"`),
 			sendOne(x, `,"unique":{"key":"k","scope":"period"}`),

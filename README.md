@@ -105,7 +105,7 @@ sent, err := hc.Send(ctx, droverhttp.Message{Queue: "emails", Data: email, Delay
 
 The client picks each job's id before the first try, so a send it retries after losing the
 answer cannot add a job twice. `HandlerConfig.Authorize` sees each queue a send names, with
-`OpSend`.
+`OpSend`, but not the queues of the jobs it depends on.
 
 The protocol is specified in [`droverhttp/openapi.json`](droverhttp/openapi.json), which
 also documents the lease lifecycle for clients in other languages. A server that implements

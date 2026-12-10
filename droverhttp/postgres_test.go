@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,6 +82,32 @@ func TestProtocolOnPostgres(t *testing.T) {
 	})
 	t.Run("send over the wire", func(t *testing.T) {
 		testSend(t, c)
+	})
+	t.Run("NUL is a bad request", func(t *testing.T) {
+		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
+		id := uuid.NewV7().String()
+		for _, r := range []struct{ path, body string }{
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","data":"\u0000"}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q\u0000","id":"` + id + `"}]}`},
+			{"/jobs", `{"jobs":[{"queue":"q","id":"` + id + `","unique":{"key":"\u0000","scope":"queued"}}]}`},
+			{"/queues/q%00/fetch", `{"limit":1}`},
+			{"/leases/extend", `{"leases":[{"queue":"q\u0000","id":"` + id + `","attempt":1}]}`},
+		} {
+			req := httptest.NewRequest("POST", r.path, strings.NewReader(r.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("POST %s %s: %d %s", r.path, r.body, rec.Code, rec.Body)
+			}
+		}
+		req := httptest.NewRequest("POST", "/jobs", strings.NewReader(`{"jobs":[{"queue":"send","id":"`+id+`","data":"\\u0000"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("an escaped backslash before u0000: %d %s", rec.Code, rec.Body)
+		}
 	})
 	droverhttptest.TestProtocol(t, droverhttptest.Protocol{
 		Sends:        true,

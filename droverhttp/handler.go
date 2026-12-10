@@ -292,9 +292,15 @@ func validate(r *http.Request, rt specRoute) error {
 	if len(body) > 0 && !json.Valid(body) {
 		return errors.New("the body is not one JSON value")
 	}
+	if hasNUL(body) {
+		return errNUL
+	}
 	params := make(map[string]string, len(rt.pathParams))
 	for _, name := range rt.pathParams {
 		params[name] = r.PathValue(name)
+		if strings.IndexByte(params[name], 0) >= 0 {
+			return errNUL
+		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	err = openapi3filter.ValidateRequest(r.Context(), &openapi3filter.RequestValidationInput{
@@ -306,6 +312,25 @@ func validate(r *http.Request, rt specRoute) error {
 		return fmt.Errorf("/%s: %s", strings.Join(se.JSONPointer(), "/"), se.Reason)
 	}
 	return err
+}
+
+var errNUL = errors.New("a string holds U+0000, which Postgres cannot store")
+
+// hasNUL reports whether a string in the JSON value holds U+0000.
+func hasNUL(body []byte) bool {
+	if !bytes.Contains(body, []byte(`\u0000`)) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if s, ok := tok.(string); ok && strings.IndexByte(s, 0) >= 0 {
+			return true
+		}
+	}
 }
 
 // server implements the generated strict server over the backend.
@@ -445,6 +470,9 @@ func (s server) SendJobs(ctx context.Context, req wire.SendJobsRequestObject) (w
 }
 
 func sendOptions(j wire.SendJob) ([]drover.SendOption, error) {
+	if j.ID == (uuid.UUID{}) {
+		return nil, errors.New("the id is the nil UUID")
+	}
 	opts := []drover.SendOption{drover.ID(j.ID), drover.Priority(j.Priority)}
 	switch {
 	case !j.RunAt.IsZero() && j.DelayMS > 0:
