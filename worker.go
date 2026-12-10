@@ -1,6 +1,7 @@
 package drover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -499,9 +500,9 @@ func (w *Worker) call(ctx context.Context, r *registration, job *RawJob) (err er
 
 func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, output json.RawMessage) (Outcome, error) {
 	var (
-		snooze  *snoozeError
-		discard *discardError
-		retry   *retryError
+		snooze  *SnoozeError
+		discard *DiscardError
+		retry   *RetryAfterError
 	)
 	switch {
 	case err == nil:
@@ -509,11 +510,11 @@ func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, outp
 	case errors.Is(cause, ErrShutdown):
 		return OutcomeReleased, w.t.Release(ctx, lease, 0)
 	case errors.As(err, &snooze):
-		return OutcomeReleased, w.t.Release(ctx, lease, snooze.delay)
+		return OutcomeReleased, w.t.Release(ctx, lease, snooze.Delay)
 	case errors.As(err, &discard):
-		return OutcomeCancelled, w.t.Cancel(ctx, lease, ErrorJSON(discard.err))
+		return OutcomeCancelled, w.t.Cancel(ctx, lease, ErrorJSON(cmp.Or(discard.Err, error(discard))))
 	case errors.As(err, &retry):
-		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(retry.err), RetryAfter: retry.delay})
+		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cmp.Or(retry.Err, error(retry))), RetryAfter: retry.Delay})
 	case errors.Is(cause, ErrTimeLimit):
 		return OutcomeFailed, w.t.Fail(ctx, lease, Failure{Error: ErrorJSON(cause)})
 	default:
@@ -633,30 +634,55 @@ func renewal(now time.Time, left, lease time.Duration) time.Time {
 	return now.Add(min(left, max(left/3, lease/10)))
 }
 
-type snoozeError struct{ delay time.Duration }
+// SnoozeError is the error Snooze returns.
+type SnoozeError struct {
+	// Delay is how long the job waits before it is ready again.
+	Delay time.Duration
+}
 
-func (e *snoozeError) Error() string { return fmt.Sprintf("drover: snooze for %v", e.delay) }
+func (e *SnoozeError) Error() string { return fmt.Sprintf("drover: snooze for %v", e.Delay) }
 
 // Snooze, returned by a handler, gives the job back to run again after delay. The attempt
 // does not count against the job's retries.
-func Snooze(delay time.Duration) error { return &snoozeError{delay} }
+func Snooze(delay time.Duration) error { return &SnoozeError{Delay: delay} }
 
-type discardError struct{ err error }
-
-func (e *discardError) Error() string { return "drover: discard: " + e.err.Error() }
-func (e *discardError) Unwrap() error { return e.err }
-
-// Discard, returned by a handler, cancels the job for good, recording err as its error.
-func Discard(err error) error { return &discardError{err} }
-
-type retryError struct {
-	delay time.Duration
-	err   error
+// DiscardError is the error Discard returns.
+type DiscardError struct {
+	// Err is why the job was discarded, recorded as its error. It may be nil.
+	Err error
 }
 
-func (e *retryError) Error() string { return e.err.Error() }
-func (e *retryError) Unwrap() error { return e.err }
+func (e *DiscardError) Error() string {
+	if e.Err == nil {
+		return "drover: discard"
+	}
+	return "drover: discard: " + e.Err.Error()
+}
+
+func (e *DiscardError) Unwrap() error { return e.Err }
+
+// Discard, returned by a handler, cancels the job for good, recording err as its error.
+func Discard(err error) error { return &DiscardError{Err: err} }
+
+// RetryAfterError is the error RetryAfter returns.
+type RetryAfterError struct {
+	// Delay replaces the queue's retry delay for this failure.
+	Delay time.Duration
+	// Err is why the attempt failed, recorded as the job's error. It may be nil.
+	Err error
+}
+
+func (e *RetryAfterError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("drover: retry after %v", e.Delay)
+	}
+	return e.Err.Error()
+}
+
+func (e *RetryAfterError) Unwrap() error { return e.Err }
 
 // RetryAfter, returned by a handler, fails the attempt with err and retries after delay
 // instead of the queue's backoff.
-func RetryAfter(delay time.Duration, err error) error { return &retryError{delay, err} }
+func RetryAfter(delay time.Duration, err error) error {
+	return &RetryAfterError{Delay: delay, Err: err}
+}

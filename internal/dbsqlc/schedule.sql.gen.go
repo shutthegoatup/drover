@@ -43,7 +43,7 @@ func (q *Queries) DeleteSchedule(ctx context.Context, db DBTX, name string) (int
 }
 
 const listSchedules = `-- name: ListSchedules :many
-SELECT name, queue, cron, time_zone, priority, data, next_run_at, created_at, updated_at
+SELECT name, queue, cron, time_zone, priority, data, next_run_at, created_at, updated_at, run_on_start, max_attempts, unique_while_unfinished
 FROM /* TEMPLATE: schema */schedule
 ORDER BY name
 `
@@ -67,6 +67,9 @@ func (q *Queries) ListSchedules(ctx context.Context, db DBTX) ([]Schedule, error
 			&i.NextRunAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.RunOnStart,
+			&i.MaxAttempts,
+			&i.UniqueWhileUnfinished,
 		); err != nil {
 			return nil, err
 		}
@@ -82,7 +85,9 @@ const lockDueSchedules = `-- name: LockDueSchedules :many
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
-SELECT s.name, s.queue, s.cron, s.time_zone, s.priority, s.data, s.next_run_at, c.now::timestamptz AS now
+SELECT
+    s.name, s.queue, s.cron, s.time_zone, s.priority, s.data, s.next_run_at, s.run_on_start,
+    s.max_attempts, s.unique_while_unfinished, c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */schedule AS s
 CROSS JOIN clock AS c
 WHERE s.next_run_at IS NULL OR s.next_run_at <= c.now
@@ -97,14 +102,17 @@ type LockDueSchedulesParams struct {
 }
 
 type LockDueSchedulesRow struct {
-	Name      string
-	Queue     string
-	Cron      string
-	TimeZone  string
-	Priority  int32
-	Data      []byte
-	NextRunAt *time.Time
-	Now       time.Time
+	Name                  string
+	Queue                 string
+	Cron                  string
+	TimeZone              string
+	Priority              int32
+	Data                  []byte
+	NextRunAt             *time.Time
+	RunOnStart            bool
+	MaxAttempts           *int32
+	UniqueWhileUnfinished bool
+	Now                   time.Time
 }
 
 func (q *Queries) LockDueSchedules(ctx context.Context, db DBTX, arg LockDueSchedulesParams) ([]LockDueSchedulesRow, error) {
@@ -124,6 +132,9 @@ func (q *Queries) LockDueSchedules(ctx context.Context, db DBTX, arg LockDueSche
 			&i.Priority,
 			&i.Data,
 			&i.NextRunAt,
+			&i.RunOnStart,
+			&i.MaxAttempts,
+			&i.UniqueWhileUnfinished,
 			&i.Now,
 		); err != nil {
 			return nil, err
@@ -138,10 +149,11 @@ func (q *Queries) LockDueSchedules(ctx context.Context, db DBTX, arg LockDueSche
 
 const putSchedule = `-- name: PutSchedule :exec
 WITH clock AS (
-    SELECT coalesce($7::timestamptz, statement_timestamp()) AS now
+    SELECT coalesce($10::timestamptz, statement_timestamp()) AS now
 )
 INSERT INTO /* TEMPLATE: schema */schedule AS s (
-    name, queue, cron, time_zone, priority, data, created_at, updated_at
+    name, queue, cron, time_zone, priority, data, run_on_start, max_attempts,
+    unique_while_unfinished, created_at, updated_at
 )
 SELECT
     $1::text,
@@ -150,6 +162,9 @@ SELECT
     $4::text,
     $5::integer,
     $6::jsonb,
+    $7::boolean,
+    $8::integer,
+    $9::boolean,
     c.now,
     c.now
 FROM clock AS c
@@ -159,22 +174,33 @@ ON CONFLICT (name) DO UPDATE SET
     time_zone = excluded.time_zone,
     priority = excluded.priority,
     data = excluded.data,
+    run_on_start = excluded.run_on_start,
+    max_attempts = excluded.max_attempts,
+    unique_while_unfinished = excluded.unique_while_unfinished,
     next_run_at = CASE
         WHEN s.cron = excluded.cron AND s.time_zone = excluded.time_zone THEN s.next_run_at
     END,
     updated_at = excluded.updated_at
-WHERE (s.queue, s.cron, s.time_zone, s.priority, s.data)
-    IS DISTINCT FROM (excluded.queue, excluded.cron, excluded.time_zone, excluded.priority, excluded.data)
+WHERE (
+    s.queue, s.cron, s.time_zone, s.priority, s.data, s.run_on_start, s.max_attempts,
+    s.unique_while_unfinished
+) IS DISTINCT FROM (
+    excluded.queue, excluded.cron, excluded.time_zone, excluded.priority, excluded.data,
+    excluded.run_on_start, excluded.max_attempts, excluded.unique_while_unfinished
+)
 `
 
 type PutScheduleParams struct {
-	Name     string
-	Queue    string
-	Cron     string
-	TimeZone string
-	Priority int32
-	Data     []byte
-	Now      *time.Time
+	Name                  string
+	Queue                 string
+	Cron                  string
+	TimeZone              string
+	Priority              int32
+	Data                  []byte
+	RunOnStart            bool
+	MaxAttempts           *int32
+	UniqueWhileUnfinished bool
+	Now                   *time.Time
 }
 
 // A schedule keeps its next run unless its cron or time zone changes; then the supervisor
@@ -187,6 +213,9 @@ func (q *Queries) PutSchedule(ctx context.Context, db DBTX, arg PutScheduleParam
 		arg.TimeZone,
 		arg.Priority,
 		arg.Data,
+		arg.RunOnStart,
+		arg.MaxAttempts,
+		arg.UniqueWhileUnfinished,
 		arg.Now,
 	)
 	return err

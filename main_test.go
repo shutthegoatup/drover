@@ -6,11 +6,13 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -37,6 +39,18 @@ func pool(t testing.TB) *pgxpool.Pool {
 		t.Skip("DROVER_TEST_DATABASE_URL is not set")
 	}
 	return p
+}
+
+// skipOnYugabyte skips a test that needs what YugabyteDB lacks, saying why.
+func skipOnYugabyte(t testing.TB, why string) {
+	t.Helper()
+	var version string
+	if err := pool(t).QueryRow(t.Context(), "SELECT version()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(version, "-YB-") {
+		t.Skip("YugabyteDB " + why)
+	}
 }
 
 // testClock is a clock a test moves by hand.
@@ -92,16 +106,22 @@ func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
 }
 
 // awaitLockWait returns once a session is waiting on a lock in a statement that names the
-// client's schema.
+// client's schema. It watches on a connection of its own: the sessions it waits for hold
+// pool connections until it returns, and on a small pool they can hold them all.
 func awaitLockWait(t testing.TB, c *Client) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	conn, err := pgx.ConnectConfig(ctx, pool(t).Config().ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		var waiting bool
-		err := pool(t).QueryRow(ctx, `SELECT EXISTS (
+		err := conn.QueryRow(ctx, `SELECT EXISTS (
 			SELECT FROM pg_stat_activity
 			WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0
 		)`, c.Schema()).Scan(&waiting)

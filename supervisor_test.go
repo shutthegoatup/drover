@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -199,6 +200,142 @@ func TestPutScheduleKeepsNextRunUnlessTimingChanges(t *testing.T) {
 	}
 }
 
+func TestScheduleRunOnStart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	supervisors := []*Supervisor{NewSupervisor(c, SupervisorConfig{}), NewSupervisor(c, SupervisorConfig{})}
+	put := func(cron string) {
+		t.Helper()
+		if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: cron, RunOnStart: true}); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for _, s := range supervisors {
+			wg.Go(func() {
+				if err := s.RunOnce(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	put("0 * * * *")
+	if n := ready(t, c, "q"); n != 1 {
+		t.Fatalf("a new schedule that runs on start sent %d jobs, want 1", n)
+	}
+	put("0 * * * *")
+	if n := ready(t, c, "q"); n != 1 {
+		t.Fatalf("putting it again unchanged sent %d more jobs", n-1)
+	}
+	put("30 * * * *")
+	if n := ready(t, c, "q"); n != 2 {
+		t.Fatalf("changing its expression sent %d more jobs, want 1", n-1)
+	}
+	clock.Advance(time.Hour)
+	put("30 * * * *")
+	if n := ready(t, c, "q"); n != 3 {
+		t.Fatalf("its next time sent %d more jobs, want 1", n-2)
+	}
+}
+
+func ready(t *testing.T, c *Client, queue string) int {
+	t.Helper()
+	d, err := c.Depth(t.Context(), queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d.Available
+}
+
+func TestScheduleMaxAttempts(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	s := NewSupervisor(c, SupervisorConfig{})
+	if err := c.PutSchedule(t.Context(), Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: 2}); err != nil {
+		t.Fatal(err)
+	}
+	runOnce(t, s)
+	clock.Advance(time.Minute)
+	runOnce(t, s)
+	if j := fetchOne(t, c, "q"); j.MaxAttempts != 2 || j.Key != "" {
+		t.Fatalf("scheduled job: MaxAttempts %d, key %q; want 2 and none", j.MaxAttempts, j.Key)
+	}
+}
+
+func TestScheduleUniqueWhileUnfinished(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{Lease: time.Hour})
+	var fired []int
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+		if p.Pass == PassCron {
+			fired = append(fired, p.Rows)
+		}
+	}})
+	if err := c.PutSchedule(ctx, Schedule{Name: "s", Queue: "q", Cron: "* * * * *", UniqueWhileUnfinished: true}); err != nil {
+		t.Fatal(err)
+	}
+	runOnce(t, s)
+	tick := func() {
+		t.Helper()
+		clock.Advance(time.Minute)
+		fired = fired[:0]
+		runOnce(t, s)
+	}
+
+	tick()
+	j := fetchOne(t, c, "q")
+	if j.MaxAttempts != 0 {
+		t.Errorf("scheduled job's MaxAttempts = %d, want the queue's", j.MaxAttempts)
+	}
+	tick()
+	if n := ready(t, c, "q"); n != 0 || !slices.Equal(fired, []int{0}) {
+		t.Fatalf("fired while its last job ran: %d jobs ready, cron pass counted %v", n, fired)
+	}
+	if err := c.Complete(ctx, j.Lease(), nil); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	if n := ready(t, c, "q"); n != 1 || !slices.Equal(fired, []int{1}) {
+		t.Fatalf("once its last job finished: %d jobs ready, cron pass counted %v; want 1", n, fired)
+	}
+}
+
+// Changing any one option of a schedule is stored.
+func TestPutScheduleStoresEachOption(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	base := Schedule{Name: "s", Queue: "q", Cron: "* * * * *"}
+	for _, change := range []func(*Schedule){
+		func(s *Schedule) { s.RunOnStart = true },
+		func(s *Schedule) { s.MaxAttempts = 3 },
+		func(s *Schedule) { s.UniqueWhileUnfinished = true },
+	} {
+		want := base
+		change(&want)
+		for _, s := range []Schedule{base, want} {
+			if err := c.PutSchedule(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		scheds, err := c.Schedules(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := scheds[0]
+		if got.RunOnStart != want.RunOnStart || got.MaxAttempts != want.MaxAttempts ||
+			got.UniqueWhileUnfinished != want.UniqueWhileUnfinished {
+			t.Errorf("put %+v, stored %+v", want, got)
+		}
+	}
+}
+
 func TestPutScheduleRejects(t *testing.T) {
 	t.Parallel()
 	c, _ := newClient(t, Config{})
@@ -212,6 +349,7 @@ func TestPutScheduleRejects(t *testing.T) {
 		{"unknown zone", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", TimeZone: "Mars/Olympus", Data: data}},
 		{"never runs", Schedule{Name: "s", Queue: "q", Cron: "0 0 30 2 *", Data: data}},
 		{"bad data", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Data: json.RawMessage(`{`)}},
+		{"negative max attempts", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: -1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -246,6 +384,33 @@ func TestHealth(t *testing.T) {
 		if got[pass] != time.Minute {
 			t.Errorf("%s: age %v, want 1m", pass, got[pass])
 		}
+	}
+}
+
+// A round cut short by shutdown still records the passes that finished before it.
+func TestHealthRecordsPassesFinishedBeforeShutdown(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+		if p.Pass == PassExpire {
+			cancel()
+		}
+	}})
+	if err := s.RunOnce(ctx); err == nil {
+		t.Fatal("a round cancelled before its cron pass did not report it")
+	}
+	h, err := c.Health(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Pass
+	for _, p := range h {
+		got = append(got, p.Pass)
+	}
+	if want := []Pass{PassExpire, PassPromote}; !slices.Equal(got, want) {
+		t.Fatalf("recorded %v, want %v", got, want)
 	}
 }
 
