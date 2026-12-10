@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Prints the version to release for a commit on main, or nothing if it is already released
-# or changes only .github, which the published module does not contain.
+# Prints the version to release for a commit on main, or nothing if a release already
+# contains it or it changes only .github, which the published module does not contain.
 # The bump is the largest that any pull request merged since the last release asks for, by
-# its Conventional Commits title: feat is a minor version, a breaking change (type! or a
-# BREAKING CHANGE footer) is a major one from v1 and a minor one before, anything else a patch.
+# its Conventional Commits title: feat is a minor version, a breaking change (type!:) a minor
+# one before v1, anything else a patch. From v1 a breaking change needs a new module path,
+# so it is refused rather than tagged.
 set -euo pipefail
 
 target=${1:-HEAD}
 semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
 
-if git tag --points-at "$target" | grep -Eq "$semver"; then
+# An older commit's run can finish after a newer one has released it.
+if [ -n "$(git tag --contains "$target" | grep -E "$semver" || true)" ]; then
   exit 0
 fi
 
@@ -33,7 +35,7 @@ while IFS= read -r -d '' commit; do
   if [[ $subject == "Merge pull request #"* ]]; then
     title=${body%%$'\n'*}
   fi
-  if [[ $title =~ ^[a-z]+(\([^\)]*\))?!: ]] || grep -q '^BREAKING[ -]CHANGE:' <<<"$body"; then
+  if [[ $title =~ ^[a-z]+(\([^\)]*\))?!: ]]; then
     bump=breaking
     break
   fi
@@ -46,10 +48,10 @@ IFS=. read -r major minor patch <<<"${last#v}"
 case $bump in
   breaking)
     if [ "$major" -ge 1 ]; then
-      major=$((major + 1)) minor=0 patch=0
-    else
-      minor=$((minor + 1)) patch=0
+      echo "a breaking change after $last needs the module path to end in /v$((major + 1))" >&2
+      exit 1
     fi
+    minor=$((minor + 1)) patch=0
     ;;
   minor) minor=$((minor + 1)) patch=0 ;;
   patch) patch=$((patch + 1)) ;;

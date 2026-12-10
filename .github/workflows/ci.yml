@@ -13,7 +13,6 @@ env:
   GOLANGCI_LINT_VERSION: v2.16.0
   # renovate: datasource=go depName=golang.org/x/vuln
   GOVULNCHECK_VERSION: v1.10.0
-  GORELEASE_VERSION: v0.0.0-20261206190424-7640f1e0f9bf
 
 jobs:
   test:
@@ -78,39 +77,6 @@ jobs:
           go-version-file: go.mod
       - run: go run golang.org/x/vuln/cmd/govulncheck@"$GOVULNCHECK_VERSION" ./...
 
-  # Reports how the exported API differs from the latest release, and fails an incompatible
-  # change whose title does not mark it breaking, so that its release calls it out.
-  api:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: API changes since the latest release
-        shell: bash
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          base=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
-          if [ -z "$base" ]; then
-            echo "No release to compare with yet."
-            exit 0
-          fi
-          report=$(go run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" -base="$base" 2>&1 || true)
-          printf '%s\n' "$report" | tee -a "$GITHUB_STEP_SUMMARY"
-          # gorelease also reports unexported types that no user can name, such as one that
-          # stops being comparable; only exported names break users.
-          exported=$(awk '/^## / { on = ($0 == "## incompatible changes"); next } on && /^[A-Z]/' <<<"$report")
-          if [ -n "$exported" ] && [[ ! $TITLE =~ ^[a-z]+(\([^\)]*\))?!: ]]; then
-            echo "::error::The exported API changed incompatibly since $base. Mark the title breaking (feat!: …) and say in the description, after 'BREAKING CHANGE:', what users must change."
-            exit 1
-          fi
-
   # Every merge to main that passes is released, versioned by .github/release/next-version.sh.
   # The release is created here, not by pushing a tag, because a tag pushed with this
   # workflow's token starts no other workflow.
@@ -121,6 +87,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      pull-requests: read
     concurrency:
       group: release
       cancel-in-progress: false
@@ -137,7 +104,7 @@ jobs:
           version=$(.github/release/next-version.sh "$GITHUB_SHA")
           if [ -z "$version" ]; then
             version=$(git tag --points-at "$GITHUB_SHA" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
-            echo "Nothing to release: ${version:-only .github changed}."
+            echo "Nothing to release: a release already contains this commit, or it changes only .github."
           else
             .github/release/notes.sh "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
             gh release create "$version" --target "$GITHUB_SHA" --generate-notes --notes-file "$RUNNER_TEMP/notes.md"

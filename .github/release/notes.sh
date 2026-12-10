@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Prints the top of the release notes for a commit on main: the breaking changes merged since
-# the last release, each with the "BREAKING CHANGE:" paragraph of its pull request's
-# description, and whether the schema changed. GitHub's generated list of pull requests
-# follows it. Reading descriptions needs gh and GH_TOKEN; without them only titles are listed.
+# Prints the top of the release notes for a commit on main: the breaking changes (type!:)
+# merged since the last release, each with the "BREAKING CHANGE:" paragraph of its pull
+# request's description, and whether the schema changed. GitHub's generated list of pull
+# requests follows it. Reading descriptions needs gh and GH_TOKEN; without them only titles
+# are listed.
 set -euo pipefail
 
 target=${1:-HEAD}
@@ -15,11 +16,11 @@ fi
 
 # The paragraph that starts with "BREAKING CHANGE:", without the marker.
 breaking_paragraph() {
-  awk '
+  tr -d '\r' | awk '
     /^BREAKING[ -]CHANGE:/ { on = 1; sub(/^BREAKING[ -]CHANGE:[ \t]*/, "") }
     on && /^[ \t]*$/ { exit }
     on { print }
-  ' | tr -d '\r'
+  '
 }
 
 breaking=
@@ -35,16 +36,16 @@ while IFS= read -r -d '' commit; do
     number=${BASH_REMATCH[1]}
     title=${subject% (#*}
   fi
-  detail=$(breaking_paragraph <<<"$body")
-  if [ -n "$number" ] && [ -n "${GH_TOKEN:-}" ]; then
-    description=$(gh pr view "$number" --json body --jq .body 2>/dev/null || true)
-    detail=${detail:-$(breaking_paragraph <<<"$description")}
+  if [[ ! $title =~ ^[a-z]+(\([^\)]*\))?!: ]]; then
+    continue
   fi
-  if [[ $title =~ ^[a-z]+(\([^\)]*\))?!: ]] || [ -n "$detail" ]; then
-    breaking+="- ${title}${number:+ (#$number)}"$'\n'
-    if [ -n "$detail" ]; then
-      breaking+=$(sed 's/^/  /' <<<"$detail")$'\n'
-    fi
+  detail=$(breaking_paragraph <<<"$body")
+  if [ -z "$detail" ] && [ -n "$number" ] && [ -n "${GH_TOKEN:-}" ]; then
+    detail=$(gh pr view "$number" --json body --jq .body | breaking_paragraph)
+  fi
+  breaking+="- ${title}${number:+ (#$number)}"$'\n'
+  if [ -n "$detail" ]; then
+    breaking+=$(sed 's/^/  /' <<<"$detail")$'\n'
   fi
 done < <(git log --first-parent --format='%s%n%b%x00' "$range")
 
