@@ -274,7 +274,7 @@ func TestExtend(t *testing.T) {
 
 func TestHeartbeatIsHOTUpdate(t *testing.T) {
 	t.Parallel()
-	skipOnYugabyte(t, "HOT updates")
+	skipOnYugabyte(t, "does not report HOT updates")
 	ctx := t.Context()
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
@@ -542,7 +542,7 @@ func TestNoDoubleDeliveryUnderConcurrentFetchers(t *testing.T) {
 // uncommitted: the second must see the first's claim and take nothing.
 func TestMaxRunningInterleaved(t *testing.T) {
 	t.Parallel()
-	skipOnYugabyte(t, "lock waits in pg_stat_activity")
+	skipOnYugabyte(t, "does not report lock waits in pg_stat_activity")
 	ctx := t.Context()
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{MaxRunning: 1})

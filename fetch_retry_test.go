@@ -166,6 +166,7 @@ func TestFetchStopsRetryingWhenCancelled(t *testing.T) {
 // trigger raises the same error at commit here, for the claim's first attempts.
 func TestFetchRetriesARaceAtCommit(t *testing.T) {
 	t.Parallel()
+	skipOnYugabyte(t, "has no constraint triggers")
 	ctx := t.Context()
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
