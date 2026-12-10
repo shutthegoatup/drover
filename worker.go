@@ -84,7 +84,8 @@ type WorkerHooks struct {
 
 	// Settled is called once per attempt, after its handler returned and the job was
 	// settled. Ran is how long the handler ran; err is the settle's error, not the
-	// handler's.
+	// handler's. With an err other than ErrLeaseLost, outcome is what the worker tried
+	// to record, and the job stays leased until its lease runs out.
 	Settled func(job *RawJob, outcome Outcome, ran time.Duration, err error)
 }
 
@@ -445,6 +446,9 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 		w.cfg.Logger.WarnContext(base, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
 	} else if outcome, settleErr = w.settle(base, job.Lease(), err, cause, output); settleErr != nil {
 		w.cfg.Logger.ErrorContext(base, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
+		if errors.Is(settleErr, ErrLeaseLost) {
+			outcome = OutcomeLeaseLost
+		}
 	}
 	if hook := w.cfg.Hooks.Settled; hook != nil {
 		hook(job, outcome, ran, settleErr)

@@ -506,6 +506,34 @@ func TestWorkerHooks(t *testing.T) {
 	})
 }
 
+func TestWorkerHooksSettleLosesLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{})
+		id := m.Add("q", 1)
+		var (
+			outcome drover.Outcome
+			settled error
+		)
+		cfg := quietConfig()
+		cfg.Hooks.Settled = func(_ *drover.RawJob, o drover.Outcome, _ time.Duration, err error) {
+			outcome, settled = o, err
+		}
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(context.Context, *drover.RawJob) error {
+			m.LoseLease(id)
+			return nil
+		})
+		stop := runWorker(t, w)
+		synctest.Wait()
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if outcome != drover.OutcomeLeaseLost || !errors.Is(settled, drover.ErrLeaseLost) {
+			t.Fatalf("Settled(%s, %v), want lease_lost with ErrLeaseLost", outcome, settled)
+		}
+	})
+}
+
 func TestSetProgressOutsideHandler(t *testing.T) {
 	if err := drover.SetProgress(context.Background(), 1); err == nil {
 		t.Fatal("SetProgress outside a handler succeeded")

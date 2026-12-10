@@ -92,6 +92,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: API changes since the latest release
+        shell: bash
         run: |
           base=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
           if [ -z "$base" ]; then
