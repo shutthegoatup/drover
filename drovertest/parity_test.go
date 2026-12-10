@@ -148,7 +148,12 @@ func scenario(t *testing.T, b backend, ids []uuid.UUID) []string {
 			out = append(out, fmt.Sprintf("job %s: %v", id, err != nil))
 			continue
 		}
-		out = append(out, fmt.Sprintf("job %s %s %s error %s", id, j.Queue, j.State, j.Error))
+		var attempts []int
+		for _, e := range j.Errors {
+			attempts = append(attempts, e.Attempt)
+			out = append(out, fmt.Sprintf("job %s attempt %d failed with %s", id, e.Attempt, e.Error))
+		}
+		out = append(out, fmt.Sprintf("job %s %s %s error %s failed attempts %v", id, j.Queue, j.State, j.Error, attempts))
 	}
 	return out
 }

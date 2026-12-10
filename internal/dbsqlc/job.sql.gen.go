@@ -24,7 +24,7 @@ SET
     waiting = 0
 FROM clock AS c
 WHERE j.id = $1 AND j.state IN ('pending', 'scheduled', 'available', 'running')
-RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors
 `
 
 type CancelJobParams struct {
@@ -63,6 +63,8 @@ func (q *Queries) CancelJob(ctx context.Context, db DBTX, arg CancelJobParams) (
 		&i.Trace,
 		&i.DependsOn,
 		&i.Waiting,
+		&i.Errors,
+		&i.OriginErrors,
 	)
 	return i, err
 }
@@ -143,7 +145,7 @@ SET
     progress = NULL
 FROM picked AS p, settings AS s, clock AS c
 WHERE j.id = p.id
-RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors
 `
 
 type ClaimJobsParams struct {
@@ -189,6 +191,8 @@ func (q *Queries) ClaimJobs(ctx context.Context, db DBTX, arg ClaimJobsParams) (
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -250,7 +254,7 @@ SET
     output = $1::jsonb
 FROM clock AS c
 WHERE j.id = $2 AND j.state IN ('pending', 'scheduled', 'available', 'running')
-RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors
 `
 
 type CompleteJobByIDParams struct {
@@ -290,6 +294,8 @@ func (q *Queries) CompleteJobByID(ctx context.Context, db DBTX, arg CompleteJobB
 		&i.Trace,
 		&i.DependsOn,
 		&i.Waiting,
+		&i.Errors,
+		&i.OriginErrors,
 	)
 	return i, err
 }
@@ -709,6 +715,9 @@ failed AS (
     SET
         failures = j.failures + 1,
         error = t.error,
+        errors = coalesce(j.errors, '[]') || jsonb_build_array(
+            jsonb_build_object('attempt', j.attempt, 'at', c.now, 'error', t.error)
+        ),
         lease_expires_at = NULL,
         outcome = CASE WHEN $9::boolean THEN 'expired' ELSE 'failed' END::/* TEMPLATE: schema */attempt_outcome,
         state = CASE
@@ -724,17 +733,17 @@ failed AS (
         AND j.state = 'running'
         AND (NOT $9::boolean OR j.lease_expires_at <= c.now)
     RETURNING
-        j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.trace,
-        t.exhausted, t.dead_letter, t.dead_letter_id
+        j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.errors,
+        j.trace, t.exhausted, t.dead_letter, t.dead_letter_id
 ),
 dead AS (
     INSERT INTO /* TEMPLATE: schema */job (
         id, queue, state, priority, data, run_at, trace, origin_id, origin_queue, origin_error,
-        created_at
+        origin_errors, created_at
     )
     SELECT
         f.dead_letter_id, f.dead_letter, 'available', f.priority, f.data, c.now, f.trace, f.id,
-        f.queue, f.error, c.now
+        f.queue, f.error, f.errors, c.now
     FROM failed AS f
     CROSS JOIN clock AS c
     WHERE f.exhausted AND f.dead_letter IS NOT NULL
@@ -940,7 +949,7 @@ func (q *Queries) GateQueue(ctx context.Context, db DBTX, queue string) (GateQue
 }
 
 const getJob = `-- name: GetJob :one
-SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting
+SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors
 FROM /* TEMPLATE: schema */job
 WHERE id = $1
 `
@@ -976,6 +985,8 @@ func (q *Queries) GetJob(ctx context.Context, db DBTX, id uuid.UUID) (Job, error
 		&i.Trace,
 		&i.DependsOn,
 		&i.Waiting,
+		&i.Errors,
+		&i.OriginErrors,
 	)
 	return i, err
 }
@@ -1314,7 +1325,7 @@ func (q *Queries) InsertJobs(ctx context.Context, db DBTX, arg InsertJobsParams)
 }
 
 const jobsByKey = `-- name: JobsByKey :many
-SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting
+SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors
 FROM /* TEMPLATE: schema */job
 WHERE queue = $1
     AND key = $2::text
@@ -1369,6 +1380,8 @@ func (q *Queries) JobsByKey(ctx context.Context, db DBTX, arg JobsByKeyParams) (
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -1401,7 +1414,7 @@ func (q *Queries) LeaseOutcome(ctx context.Context, db DBTX, id uuid.UUID) (Leas
 
 const listAvailable = `-- name: ListAvailable :many
 (
-    SELECT a.id, a.run_at, a.created_at, a.attempted_at, a.deadline_at, a.lease_expires_at, a.finished_at, a.unique_slot, a.origin_id, a.priority, a.attempt, a.failures, a.max_attempts, a.state, a.outcome, a.unique_scope, a.queue, a.key, a.origin_queue, a.data, a.progress, a.output, a.error, a.origin_error, a.trace, a.depends_on, a.waiting
+    SELECT a.id, a.run_at, a.created_at, a.attempted_at, a.deadline_at, a.lease_expires_at, a.finished_at, a.unique_slot, a.origin_id, a.priority, a.attempt, a.failures, a.max_attempts, a.state, a.outcome, a.unique_scope, a.queue, a.key, a.origin_queue, a.data, a.progress, a.output, a.error, a.origin_error, a.trace, a.depends_on, a.waiting, a.errors, a.origin_errors
     FROM /* TEMPLATE: schema */job AS a
     WHERE a.queue = $2::text
         AND a.state = 'available'
@@ -1412,7 +1425,7 @@ const listAvailable = `-- name: ListAvailable :many
 )
 UNION ALL
 (
-    SELECT b.id, b.run_at, b.created_at, b.attempted_at, b.deadline_at, b.lease_expires_at, b.finished_at, b.unique_slot, b.origin_id, b.priority, b.attempt, b.failures, b.max_attempts, b.state, b.outcome, b.unique_scope, b.queue, b.key, b.origin_queue, b.data, b.progress, b.output, b.error, b.origin_error, b.trace, b.depends_on, b.waiting
+    SELECT b.id, b.run_at, b.created_at, b.attempted_at, b.deadline_at, b.lease_expires_at, b.finished_at, b.unique_slot, b.origin_id, b.priority, b.attempt, b.failures, b.max_attempts, b.state, b.outcome, b.unique_scope, b.queue, b.key, b.origin_queue, b.data, b.progress, b.output, b.error, b.origin_error, b.trace, b.depends_on, b.waiting, b.errors, b.origin_errors
     FROM /* TEMPLATE: schema */job AS b
     WHERE b.queue = $2::text AND b.state = 'available' AND b.priority < $3::integer
     ORDER BY b.priority DESC, b.run_at, b.id
@@ -1475,6 +1488,8 @@ func (q *Queries) ListAvailable(ctx context.Context, db DBTX, arg ListAvailableP
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -1487,7 +1502,7 @@ func (q *Queries) ListAvailable(ctx context.Context, db DBTX, arg ListAvailableP
 }
 
 const listFinished = `-- name: ListFinished :many
-SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting
+SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors
 FROM /* TEMPLATE: schema */job
 WHERE queue = $1
     AND state = $2
@@ -1548,6 +1563,8 @@ func (q *Queries) ListFinished(ctx context.Context, db DBTX, arg ListFinishedPar
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -1560,7 +1577,7 @@ func (q *Queries) ListFinished(ctx context.Context, db DBTX, arg ListFinishedPar
 }
 
 const listPending = `-- name: ListPending :many
-SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting
+SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors
 FROM /* TEMPLATE: schema */job
 WHERE queue = $1 AND state = 'pending' AND id > $2
 ORDER BY id
@@ -1610,6 +1627,8 @@ func (q *Queries) ListPending(ctx context.Context, db DBTX, arg ListPendingParam
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -1622,7 +1641,7 @@ func (q *Queries) ListPending(ctx context.Context, db DBTX, arg ListPendingParam
 }
 
 const listRunning = `-- name: ListRunning :many
-SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting
+SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors
 FROM /* TEMPLATE: schema */job
 WHERE queue = $1 AND state = 'running' AND id > $2
 ORDER BY id
@@ -1672,6 +1691,8 @@ func (q *Queries) ListRunning(ctx context.Context, db DBTX, arg ListRunningParam
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -1684,7 +1705,7 @@ func (q *Queries) ListRunning(ctx context.Context, db DBTX, arg ListRunningParam
 }
 
 const listScheduled = `-- name: ListScheduled :many
-SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting
+SELECT id, run_at, created_at, attempted_at, deadline_at, lease_expires_at, finished_at, unique_slot, origin_id, priority, attempt, failures, max_attempts, state, outcome, unique_scope, queue, key, origin_queue, data, progress, output, error, origin_error, trace, depends_on, waiting, errors, origin_errors
 FROM /* TEMPLATE: schema */job
 WHERE state = 'scheduled'
     AND queue = $1
@@ -1743,6 +1764,8 @@ func (q *Queries) ListScheduled(ctx context.Context, db DBTX, arg ListScheduledP
 			&i.Trace,
 			&i.DependsOn,
 			&i.Waiting,
+			&i.Errors,
+			&i.OriginErrors,
 		); err != nil {
 			return nil, err
 		}
@@ -1916,7 +1939,7 @@ SET
     END
 FROM /* TEMPLATE: schema */queue AS q, clock AS c
 WHERE j.id = $1 AND j.state IN ('failed', 'cancelled') AND q.name = j.queue
-RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors
 `
 
 type RetryJobParams struct {
@@ -1955,6 +1978,8 @@ func (q *Queries) RetryJob(ctx context.Context, db DBTX, arg RetryJobParams) (Jo
 		&i.Trace,
 		&i.DependsOn,
 		&i.Waiting,
+		&i.Errors,
+		&i.OriginErrors,
 	)
 	return i, err
 }
@@ -1963,7 +1988,7 @@ const setJobPriority = `-- name: SetJobPriority :one
 UPDATE /* TEMPLATE: schema */job AS j
 SET priority = $1::integer
 WHERE j.id = $2 AND j.state IN ('pending', 'scheduled', 'available', 'running')
-RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting
+RETURNING j.id, j.run_at, j.created_at, j.attempted_at, j.deadline_at, j.lease_expires_at, j.finished_at, j.unique_slot, j.origin_id, j.priority, j.attempt, j.failures, j.max_attempts, j.state, j.outcome, j.unique_scope, j.queue, j.key, j.origin_queue, j.data, j.progress, j.output, j.error, j.origin_error, j.trace, j.depends_on, j.waiting, j.errors, j.origin_errors
 `
 
 type SetJobPriorityParams struct {
@@ -2002,6 +2027,8 @@ func (q *Queries) SetJobPriority(ctx context.Context, db DBTX, arg SetJobPriorit
 		&i.Trace,
 		&i.DependsOn,
 		&i.Waiting,
+		&i.Errors,
+		&i.OriginErrors,
 	)
 	return i, err
 }

@@ -89,6 +89,18 @@ type AnyJSON = json.RawMessage
 // Attempt Which claim of the job this lease is.
 type Attempt = int
 
+// AttemptError The error of one failed attempt: one its handler failed, or whose lease or time limit ran out.
+type AttemptError struct {
+	// At When the attempt failed, by the server's clock.
+	At time.Time `json:"at"`
+
+	// Attempt Which claim of the job this lease is.
+	Attempt Attempt `json:"attempt"`
+
+	// Error Any JSON value.
+	Error AnyJSON `json:"error,omitzero"`
+}
+
 // CancelRequest defines model for CancelRequest.
 type CancelRequest struct {
 	// Attempt Which claim of the job this lease is.
@@ -166,10 +178,13 @@ type Job struct {
 
 	// DependsOn The jobs this one was sent to wait for.
 	DependsOn []uuid.UUID `json:"depends_on,omitempty,omitzero"`
-	Failures  int         `json:"failures"`
-	ID        uuid.UUID   `json:"id"`
-	Key       string      `json:"key,omitempty,omitzero"`
-	LeaseMS   Millis      `json:"lease_ms"`
+
+	// Errors The error of each failed attempt, oldest first. Servers before 0.4.0 leave it out.
+	Errors   []AttemptError `json:"errors,omitempty,omitzero"`
+	Failures int            `json:"failures"`
+	ID       uuid.UUID      `json:"id"`
+	Key      string         `json:"key,omitempty,omitzero"`
+	LeaseMS  Millis         `json:"lease_ms"`
 
 	// MaxAttempts The job's own retry budget, when it overrides its queue's.
 	MaxAttempts int `json:"max_attempts,omitempty,omitzero"`
@@ -200,9 +215,12 @@ type Millis = int64
 // Origin On a job in a dead-letter queue: the job whose attempts ran out.
 type Origin struct {
 	// Error Any JSON value.
-	Error AnyJSON   `json:"error,omitzero"`
-	ID    uuid.UUID `json:"id"`
-	Queue string    `json:"queue"`
+	Error AnyJSON `json:"error,omitzero"`
+
+	// Errors The error of each of the origin's failed attempts, oldest first. Servers before 0.4.0 leave it out.
+	Errors []AttemptError `json:"errors,omitempty,omitzero"`
+	ID     uuid.UUID      `json:"id"`
+	Queue  string         `json:"queue"`
 }
 
 // Problem defines model for Problem.

@@ -68,8 +68,11 @@ type Job[T any] struct {
 	FinishedAt     time.Time
 	Progress       json.RawMessage
 	Output         json.RawMessage
-	Error          json.RawMessage
-	Trace          json.RawMessage
+	// Error is the latest failed attempt's error, or why the job was cancelled.
+	Error json.RawMessage
+	// Errors is the error of each failed attempt, oldest first.
+	Errors []AttemptError
+	Trace  json.RawMessage
 	// Origin is set on a job in a dead-letter queue.
 	Origin *Origin
 }
@@ -83,6 +86,16 @@ type Origin struct {
 	Queue string
 	// Error is the error of the origin's last attempt.
 	Error json.RawMessage
+	// Errors is the error of each of the origin's failed attempts, oldest first.
+	Errors []AttemptError
+}
+
+// AttemptError is the error of one failed attempt: one its handler failed, or whose lease
+// or time limit ran out.
+type AttemptError struct {
+	Attempt int             `json:"attempt"`
+	At      time.Time       `json:"at"`
+	Error   json.RawMessage `json:"error"`
 }
 
 // Lease identifies an attempt: the job, and which claim of it. Every settle names one, and
@@ -107,7 +120,7 @@ func Decode[T any](j *RawJob) (*Job[T], error) {
 		RunAt: j.RunAt, Attempt: j.Attempt, Failures: j.Failures, MaxAttempts: j.MaxAttempts,
 		Key: j.Key, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, DeadlineAt: j.DeadlineAt,
 		LeaseExpiresAt: j.LeaseExpiresAt, FinishedAt: j.FinishedAt, Progress: j.Progress,
-		Output: j.Output, Error: j.Error, Trace: j.Trace, Origin: j.Origin,
+		Output: j.Output, Error: j.Error, Errors: j.Errors, Trace: j.Trace, Origin: j.Origin,
 	}, nil
 }
 
@@ -132,12 +145,29 @@ func rawJob(r dbsqlc.Job) *RawJob {
 		Progress:       json.RawMessage(r.Progress),
 		Output:         json.RawMessage(r.Output),
 		Error:          json.RawMessage(r.Error),
+		Errors:         attemptErrors(r.Errors),
 		Trace:          json.RawMessage(r.Trace),
 	}
 	if r.OriginID != nil {
-		j.Origin = &Origin{ID: *r.OriginID, Queue: deref(r.OriginQueue), Error: json.RawMessage(r.OriginError)}
+		j.Origin = &Origin{
+			ID: *r.OriginID, Queue: deref(r.OriginQueue), Error: json.RawMessage(r.OriginError),
+			Errors: attemptErrors(r.OriginErrors),
+		}
 	}
 	return j
+}
+
+// attemptErrors decodes what only FailJobs writes, so it cannot fail but on a corrupt row.
+// A failure without an error is stored as null, which reads back as none, as Job.Error does.
+func attemptErrors(raw []byte) []AttemptError {
+	var errs []AttemptError
+	_ = json.Unmarshal(raw, &errs)
+	for i := range errs {
+		if string(errs[i].Error) == "null" {
+			errs[i].Error = nil
+		}
+	}
+	return errs
 }
 
 func rawJobs(rows []dbsqlc.Job) []*RawJob {

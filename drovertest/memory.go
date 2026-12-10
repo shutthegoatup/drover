@@ -110,6 +110,7 @@ func (m *Memory) Job(id uuid.UUID) *drover.RawJob {
 		return nil
 	}
 	c := *j
+	c.Errors = slices.Clone(j.Errors)
 	return &c
 }
 
@@ -179,6 +180,7 @@ func (m *Memory) Fetch(_ context.Context, queue string, limit int) ([]*drover.Ra
 			j.LeaseExpiresAt = earlier(j.LeaseExpiresAt, j.DeadlineAt)
 		}
 		c := *j
+		c.Errors = slices.Clone(j.Errors)
 		out = append(out, &c)
 	}
 	return out, nil
@@ -259,6 +261,7 @@ func (m *Memory) Complete(_ context.Context, l drover.Lease, output json.RawMess
 func (m *Memory) Fail(_ context.Context, l drover.Lease, f drover.Failure) error {
 	return m.settle(l, "fail", func(j *drover.RawJob) {
 		j.State, j.Error, j.Failures, j.FinishedAt = drover.StateFailed, f.Error, j.Failures+1, time.Now()
+		j.Errors = append(j.Errors, drover.AttemptError{Attempt: j.Attempt, At: j.FinishedAt, Error: f.Error})
 		j.RunAt = time.Now().Add(f.RetryAfter)
 	})
 }
