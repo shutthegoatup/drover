@@ -17,6 +17,7 @@ var JobQueries = map[string]string{
 	"ExtendLeases":                extendLeases,
 	"FailJobs":                    failJobs,
 	"FinishedDependenciesOfQueue": finishedDependenciesOfQueue,
+	"SetJobPriority":              setJobPriority,
 	"GetJob":                      getJob,
 	"InsertDependentJobs":         insertDependentJobs,
 	"InsertJobs":                  insertJobs,
