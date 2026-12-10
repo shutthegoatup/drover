@@ -126,8 +126,9 @@ type Sent struct {
 	// ID is the job's id. For a duplicate it is the id of the job in the same queue that
 	// took its place: the one with the id sent, the one holding its key, or the waiting job
 	// a debounce replaced. It is the zero UUID if that job is gone, or finished and no longer
-	// holds the key, by the time drover looks, or if a debounce failed in the caller's
-	// transaction on an id already taken.
+	// holds the key, by the time drover looks, or if drover could not look: a debounce on
+	// an id already taken in the caller's transaction, or a lookup that failed after the
+	// send committed.
 	ID uuid.UUID
 	// Duplicate reports that no new job was created.
 	Duplicate bool
@@ -397,6 +398,8 @@ type duplicate struct {
 
 // findDuplicates sets the ID of each duplicate to that of the job that took its place, in a
 // statement of its own: the insert's snapshot cannot see a job committed while it ran.
+// Outside the caller's transaction the insert has committed by then, so a failed lookup
+// leaves the IDs zero rather than report a send that took effect as failed.
 func (c *Client) findDuplicates(ctx context.Context, dups []duplicate, sent []Sent) error {
 	if len(dups) == 0 {
 		return nil
@@ -411,7 +414,11 @@ func (c *Client) findDuplicates(ctx context.Context, dups []duplicate, sent []Se
 	}
 	rows, err := c.queries.FindDuplicates(ctx, c.conn(), arg)
 	if err != nil {
-		return err
+		if _, inTx := c.db.(pgx.Tx); inTx {
+			return err
+		}
+		c.logger.WarnContext(ctx, "drover: finding the jobs duplicates were sent as", "err", err)
+		return nil
 	}
 	for _, r := range rows {
 		sent[dups[r.Ord-1].index].ID = r.Holder

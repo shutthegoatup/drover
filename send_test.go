@@ -302,6 +302,25 @@ func TestDebounceWithExistingID(t *testing.T) {
 	}
 }
 
+// The failed insert aborts the caller's transaction, so the debounce cannot ask which job
+// holds the id; it must still report a duplicate rather than an error.
+func TestDebounceWithExistingIDInTransaction(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	first := send(t, c, "q", 1)
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	again, err := c.With(tx).Send(ctx, "q", 2, ID(first.ID), Debounce("k"))
+	if err != nil || !again.Duplicate || again.ID != (uuid.UUID{}) {
+		t.Fatalf("a debounce on a taken id in a transaction = %+v, %v; want a duplicate of none", again, err)
+	}
+}
+
 func TestDuplicateReportsWhatTookItsPlace(t *testing.T) {
 	t.Parallel()
 	c, _ := newClient(t, Config{})
