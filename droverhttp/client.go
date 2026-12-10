@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/shutthegoatup/drover"
@@ -35,9 +33,7 @@ type ClientConfig struct {
 // Client speaks the lease protocol to a Handler. It is a drover.Transport, so a
 // drover.Worker can run on it.
 type Client struct {
-	base  *url.URL
-	http  *http.Client
-	retry []time.Duration
+	api *wire.ClientWithResponses
 }
 
 var _ drover.Transport = (*Client)(nil)
@@ -51,14 +47,17 @@ func NewClient(baseURL string, cfg ClientConfig) (*Client, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("droverhttp: base URL %q is not http or https", baseURL)
 	}
-	u.Path = strings.TrimSuffix(u.Path, "/")
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
 	if cfg.Retry == nil {
 		cfg.Retry = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
 	}
-	return &Client{base: u, http: cfg.HTTPClient, retry: cfg.Retry}, nil
+	api, err := wire.NewClientWithResponses(baseURL, wire.WithHTTPClient(retrier{cfg.HTTPClient, cfg.Retry}))
+	if err != nil {
+		return nil, fmt.Errorf("droverhttp: %w", err)
+	}
+	return &Client{api}, nil
 }
 
 // Error is a problem the server reported that has no drover sentinel. errors.Is matches
@@ -87,19 +86,31 @@ func (e *Error) Is(target error) bool {
 	return false
 }
 
+func problemError(resp *http.Response, body []byte) *Error {
+	e := &Error{Status: resp.StatusCode}
+	var p wire.Problem
+	if json.Unmarshal(body, &p) == nil {
+		e.Code, e.Detail = string(p.Code), p.Detail
+	}
+	return e
+}
+
 // Fetch implements drover.Transport. The jobs' lease and deadline count from when the
 // request was sent.
 func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
 	sent := time.Now()
-	var resp wire.FetchResponse
-	if err := c.do(ctx, http.MethodPost, c.queuePath(queue, "fetch"), wire.FetchRequest{Limit: limit}, &resp, false); err != nil {
+	resp, err := c.api.FetchJobsWithResponse(context.WithValue(ctx, notRepeatable{}, true), queue, wire.FetchRequest{Limit: limit})
+	if err != nil {
 		return nil, err
 	}
-	if len(resp.Jobs) > limit {
-		return nil, fmt.Errorf("droverhttp: fetch answered %d jobs, asked for %d", len(resp.Jobs), limit)
+	if resp.JSON200 == nil {
+		return nil, problemError(resp.HTTPResponse, resp.Body)
 	}
-	jobs := make([]*drover.RawJob, len(resp.Jobs))
-	for i, w := range resp.Jobs {
+	if len(resp.JSON200.Jobs) > limit {
+		return nil, fmt.Errorf("droverhttp: fetch answered %d jobs, asked for %d", len(resp.JSON200.Jobs), limit)
+	}
+	jobs := make([]*drover.RawJob, len(resp.JSON200.Jobs))
+	for i, w := range resp.JSON200.Jobs {
 		if w.LeaseMS <= 0 {
 			return nil, fmt.Errorf("droverhttp: fetch answered job %s with no lease", w.ID)
 		}
@@ -117,15 +128,18 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 	for i, hb := range beats {
 		req.Leases[i] = wire.LeaseBeat{Queue: hb.Lease.Queue, ID: hb.Lease.ID, Attempt: hb.Lease.Attempt, Progress: hb.Progress}
 	}
-	var resp wire.ExtendResponse
-	if err := c.do(ctx, http.MethodPost, "/leases/extend", req, &resp, true); err != nil {
+	resp, err := c.api.ExtendLeasesWithResponse(ctx, req)
+	if err != nil {
 		return nil, err
 	}
-	if len(resp.Leases) != len(beats) {
-		return nil, fmt.Errorf("droverhttp: extend answered %d leases, sent %d", len(resp.Leases), len(beats))
+	if resp.JSON200 == nil {
+		return nil, problemError(resp.HTTPResponse, resp.Body)
+	}
+	if len(resp.JSON200.Leases) != len(beats) {
+		return nil, fmt.Errorf("droverhttp: extend answered %d leases, sent %d", len(resp.JSON200.Leases), len(beats))
 	}
 	out := make([]drover.Extension, len(beats))
-	for i, e := range resp.Leases {
+	for i, e := range resp.JSON200.Leases {
 		if l := beats[i].Lease; e.Queue != l.Queue || e.ID != l.ID || e.Attempt != l.Attempt {
 			return nil, fmt.Errorf("droverhttp: extend answer %d is for %s attempt %d, not %s attempt %d", i, e.ID, e.Attempt, l.ID, l.Attempt)
 		}
@@ -137,115 +151,117 @@ func (c *Client) Extend(ctx context.Context, beats ...drover.Heartbeat) ([]drove
 	return out, nil
 }
 
+// settled is a settle's error: none if the server answered 204.
+func settled(resp *http.Response, body []byte) error {
+	if resp.StatusCode != http.StatusNoContent {
+		return problemError(resp, body)
+	}
+	return nil
+}
+
 // Complete implements drover.Transport.
 func (c *Client) Complete(ctx context.Context, l drover.Lease, output json.RawMessage) error {
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "complete"), wire.CompleteRequest{Attempt: l.Attempt, Output: output}, nil, true)
+	resp, err := c.api.CompleteJobWithResponse(ctx, l.Queue, l.ID, wire.CompleteRequest{Attempt: l.Attempt, Output: output})
+	if err != nil {
+		return err
+	}
+	return settled(resp.HTTPResponse, resp.Body)
 }
 
 // Fail implements drover.Transport.
 func (c *Client) Fail(ctx context.Context, l drover.Lease, f drover.Failure) error {
-	body := wire.FailRequest{Attempt: l.Attempt, Error: f.Error, RetryAfterMS: millis(f.RetryAfter)}
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "fail"), body, nil, true)
+	resp, err := c.api.FailJobWithResponse(ctx, l.Queue, l.ID, wire.FailRequest{Attempt: l.Attempt, Error: f.Error, RetryAfterMS: millis(f.RetryAfter)})
+	if err != nil {
+		return err
+	}
+	return settled(resp.HTTPResponse, resp.Body)
 }
 
 // Release implements drover.Transport.
 func (c *Client) Release(ctx context.Context, l drover.Lease, delay time.Duration) error {
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "release"), wire.ReleaseRequest{Attempt: l.Attempt, DelayMS: millis(delay)}, nil, true)
+	resp, err := c.api.ReleaseJobWithResponse(ctx, l.Queue, l.ID, wire.ReleaseRequest{Attempt: l.Attempt, DelayMS: millis(delay)})
+	if err != nil {
+		return err
+	}
+	return settled(resp.HTTPResponse, resp.Body)
 }
 
 // Cancel implements drover.Transport.
 func (c *Client) Cancel(ctx context.Context, l drover.Lease, reason json.RawMessage) error {
-	return c.do(ctx, http.MethodPost, c.jobPath(l, "cancel"), wire.CancelRequest{Attempt: l.Attempt, Reason: reason}, nil, true)
+	resp, err := c.api.CancelJobWithResponse(ctx, l.Queue, l.ID, wire.CancelRequest{Attempt: l.Attempt, Reason: reason})
+	if err != nil {
+		return err
+	}
+	return settled(resp.HTTPResponse, resp.Body)
 }
 
 // Depth counts the queue's ready and running jobs.
 func (c *Client) Depth(ctx context.Context, queue string) (drover.Depth, error) {
-	var resp wire.Depth
-	if err := c.do(ctx, http.MethodGet, c.queuePath(queue, "depth"), nil, &resp, true); err != nil {
+	resp, err := c.api.QueueDepthWithResponse(ctx, queue)
+	if err != nil {
 		return drover.Depth{}, err
 	}
-	return drover.Depth{Available: resp.Available, Running: resp.Running}, nil
-}
-
-func (c *Client) queuePath(queue, action string) string {
-	return "/queues/" + url.PathEscape(queue) + "/" + action
-}
-
-func (c *Client) jobPath(l drover.Lease, action string) string {
-	return "/queues/" + url.PathEscape(l.Queue) + "/jobs/" + l.ID.String() + "/" + action
-}
-
-// do sends the request, retrying it if it may repeat, and decodes a 2xx answer into out.
-func (c *Client) do(ctx context.Context, method, path string, in, out any, repeatable bool) error {
-	var body []byte
-	if in != nil {
-		var err error
-		if body, err = json.Marshal(in); err != nil {
-			return err
-		}
+	if resp.JSON200 == nil {
+		return drover.Depth{}, problemError(resp.HTTPResponse, resp.Body)
 	}
+	return drover.Depth{Available: resp.JSON200.Available, Running: resp.JSON200.Running}, nil
+}
+
+// notRepeatable marks the context of a request that must not be sent twice.
+type notRepeatable struct{}
+
+// retrier sends requests, retrying them after a network error, a 5xx or a 429.
+type retrier struct {
+	http  *http.Client
+	waits []time.Duration
+}
+
+func (r retrier) Do(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	once := ctx.Value(notRepeatable{}) != nil
 	for try := 0; ; try++ {
-		wait, err := c.once(ctx, method, path, body, out)
-		var herr *Error
-		overloaded := errors.As(err, &herr) && wire.ProblemCode(herr.Code) == wire.Overloaded
-		if wait < 0 || !(repeatable || overloaded) || try == len(c.retry) {
-			return err
+		if try > 0 && req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			req.Body = body
 		}
-		d := c.retry[try]
+		resp, err := r.http.Do(req)
+		wait, again := retryable(resp, err, once)
+		if !again || try == len(r.waits) || ctx.Err() != nil {
+			return resp, err
+		}
+		if resp != nil {
+			resp.Body.Close()
+		}
+		d := r.waits[try]
 		d = max(d-rand.N(d/4+1), wait)
 		select {
 		case <-ctx.Done():
-			return errors.Join(err, ctx.Err())
+			return nil, ctx.Err()
 		case <-time.After(d):
 		}
 	}
 }
 
-// once sends the request once. It returns a negative wait if the error is final, or how
-// long the server asked to wait before a retry.
-func (c *Client) once(ctx context.Context, method, path string, body []byte, out any) (time.Duration, error) {
-	// path is escaped already; JoinPath would also clean it, which a queue named ".." breaks.
-	u := *c.base
-	u.RawPath = c.base.EscapedPath() + path
-	unescaped, err := url.PathUnescape(u.RawPath)
+// retryable reports whether to try again, and the least wait the server asked for. A
+// request that must not repeat is retried only when the server refused it unseen.
+func retryable(resp *http.Response, err error, once bool) (time.Duration, bool) {
 	if err != nil {
-		return -1, err
+		return 0, !once
 	}
-	u.Path = unescaped
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return -1, err
+	if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+		return 0, false
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	secs, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+	wait := time.Duration(max(secs, 0)) * time.Second
+	if !once {
+		return wait, true
 	}
-	req.Header.Set("Accept", "application/json, application/problem+json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return -1, err
-		}
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 == 2 {
-		if out == nil {
-			io.Copy(io.Discard, resp.Body)
-			return -1, nil
-		}
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-			return -1, fmt.Errorf("droverhttp: decoding %s %s: %w", method, path, err)
-		}
-		return -1, nil
-	}
-	e := &Error{Status: resp.StatusCode}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	var p wire.Problem
-	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&p) == nil {
-		e.Code, e.Detail = string(p.Code), p.Detail
-	}
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-		secs, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
-		return time.Duration(max(secs, 0)) * time.Second, e
-	}
-	return -1, e
+	return wait, json.Unmarshal(body, &p) == nil && p.Code == wire.Overloaded
 }
