@@ -60,7 +60,9 @@ type WorkerConfig struct {
 
 	// ShutdownTimeout is how long running handlers may finish once Run's context is done,
 	// before their contexts are cancelled with cause ErrShutdown. A job that a fetch still in
-	// flight delivers after then is given back without running. Default 30s.
+	// flight delivers after then is given back without running: neither its handler nor
+	// Middleware sees it, and Hooks.Settled reports it released with HandlerErr
+	// ErrShutdown. Default 30s.
 	ShutdownTimeout time.Duration
 
 	// FetchTimeout bounds one fetch. Default 30s.
@@ -68,7 +70,7 @@ type WorkerConfig struct {
 
 	// StuckTimeout is how long a cancelled handler may take to return before Run gives up
 	// on it and reports it to OnStuck. Run then still waits for the jobs whose handlers did
-	// return to be settled, which takes at most 35s more. Default 10s.
+	// return to be settled, within the time limits each settle has. Default 10s.
 	StuckTimeout time.Duration
 
 	// OnStuck is called for each handler that did not return after cancellation, with Run's
@@ -409,10 +411,16 @@ func (w *Worker) awaitSettles(ctx context.Context, limit time.Duration) int {
 		case <-settled:
 			delete(pending, a)
 		case <-timer.C:
-			for a := range pending {
-				w.cfg.Logger.ErrorContext(ctx, "drover: settle did not finish", "queue", a.job.Queue, "job", a.job.ID)
+			hung := 0
+			for a, settled := range pending {
+				select {
+				case <-settled:
+				default:
+					hung++
+					w.cfg.Logger.ErrorContext(ctx, "drover: settle did not finish", "queue", a.job.Queue, "job", a.job.ID)
+				}
 			}
-			return len(pending)
+			return hung
 		}
 	}
 	return 0
@@ -646,8 +654,10 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	started := time.Now()
 	handlerCtx := context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, w.jobLogger(a)})
 	var seen atomic.Pointer[context.Context]
-	err := context.Cause(ctx)
-	if err == nil {
+	var err error
+	if cause := context.Cause(ctx); errors.Is(cause, ErrShutdown) {
+		err = cause
+	} else {
 		err = w.call(handlerCtx, r, job, &seen)
 	}
 	ran := time.Since(started)
