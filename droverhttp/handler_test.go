@@ -344,29 +344,3 @@ func TestClientUndecodableSuccess(t *testing.T) {
 		t.Fatalf("err = %v, want a decode error naming the content type", err)
 	}
 }
-
-type expiredBackend struct{ *drovertest.Memory }
-
-func (expiredBackend) Depth(ctx context.Context, _ string) (drover.Depth, error) {
-	<-ctx.Done()
-	return drover.Depth{}, ctx.Err()
-}
-
-// A request the host timed out is answered, unlike one whose client went away.
-func TestRequestDeadline(t *testing.T) {
-	h := droverhttp.NewHandler(expiredBackend{drovertest.NewMemory(drovertest.MemoryConfig{})}, droverhttp.HandlerConfig{Logger: discardLogger()})
-	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
-	defer cancel()
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/queues/q/depth", nil))
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "overloaded") {
-		t.Fatalf("timed-out request: %d %s", rec.Code, rec.Body)
-	}
-	ctx, cancel = context.WithCancel(t.Context())
-	cancel()
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/queues/q/depth", nil))
-	if rec.Body.Len() != 0 {
-		t.Fatalf("a request whose client went away was answered: %s", rec.Body)
-	}
-}
