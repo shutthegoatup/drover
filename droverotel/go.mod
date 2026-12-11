@@ -3,7 +3,7 @@ module github.com/shutthegoatup/drover/droverotel
 go 1.27
 
 require (
-	github.com/shutthegoatup/drover v0.22.1
+	github.com/shutthegoatup/drover v0.22.3
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
