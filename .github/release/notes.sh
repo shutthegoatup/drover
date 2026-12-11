@@ -3,8 +3,9 @@
 # Prints the top of a module's release notes for a commit on main: the breaking changes
 # (type!:) merged since its last release and touching it, each with the "BREAKING CHANGE:"
 # paragraph of its pull request's description, and, for the root module, whether the schema
-# changed. GitHub's generated list of pull requests follows it. Reading descriptions needs gh
-# and GH_TOKEN; without them only titles are listed.
+# changed; then every pull request merged since that release that touched it. GitHub's
+# generated notes would list the other module's pull requests too. Reading descriptions needs
+# gh and GH_TOKEN; without them breaking changes are listed by title only.
 set -euo pipefail
 
 target=${1:-HEAD}
@@ -25,7 +26,7 @@ breaking_paragraph() {
   '
 }
 
-breaking=
+breaking= changes=
 while IFS= read -r -d '' commit; do
   commit=${commit#$'\n'}
   subject=${commit%%$'\n'*}
@@ -38,6 +39,7 @@ while IFS= read -r -d '' commit; do
     number=${BASH_REMATCH[1]}
     title=${subject% (#*}
   fi
+  changes+="- ${title}${number:+ (#$number)}"$'\n'
   if [[ ! $title =~ ^[a-z]+(\([^\)]*\))?!: ]]; then
     continue
   fi
@@ -49,7 +51,7 @@ while IFS= read -r -d '' commit; do
   if [ -n "$detail" ]; then
     breaking+=$(sed 's/^/  /' <<<"$detail")$'\n'
   fi
-done < <(git log --first-parent --format='%s%n%b%x00' "$range" -- "${paths[@]}")
+done < <(git log --first-parent --reverse --format='%s%n%b%x00' "$range" -- "${paths[@]}")
 
 schema=
 if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
@@ -75,4 +77,7 @@ if [ -n "$breaking" ]; then
 fi
 if [ -n "$schema" ]; then
   printf '## Schema\n\n%s\n\n' "$schema"
+fi
+if [ -n "$changes" ]; then
+  printf "## What's changed\n\n%s" "$changes"
 fi

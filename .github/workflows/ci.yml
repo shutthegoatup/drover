@@ -179,15 +179,14 @@ jobs:
             suggested=$(go -C "${module:-.}" run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" ${last:+-base="${last#"$prefix"}"} | sed -n 's/^Suggested version: \(v[^ ]*\).*/\1/p')
             version=$(printf '%s\n%s\n' "$version" "${suggested:+$prefix$suggested}" | grep -E "$semver" | sort -V | tail -n 1)
             .github/release/notes.sh "$GITHUB_SHA" "$module" > "$RUNNER_TEMP/notes.md"
-            # Each module's notes start at its own last release, not whichever module released last.
-            flags=()
             if [ -n "$last" ]; then
-              flags+=(--notes-start-tag "$last")
+              printf '\n**Full changelog**: %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$last" "$version" >> "$RUNNER_TEMP/notes.md"
             fi
+            flags=()
             if [ -n "$module" ]; then
               # The repository's latest release stays the root module's.
               flags+=(--latest=false)
             fi
-            gh release create "$version" --target "$GITHUB_SHA" --generate-notes --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+            gh release create "$version" --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
             index "$version"
           done
