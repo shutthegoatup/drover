@@ -33,9 +33,9 @@ type SupervisorConfig struct {
 	// the supervisor tries again, as when its time zone is missing from this host. Default 1h.
 	ScheduleRetry time.Duration
 
-	// OnPass, if set, is called after each pass, for metrics. A pass that shutdown cut
-	// short is not reported.
-	OnPass func(PassInfo)
+	// OnPass, if set, is called after each pass, for metrics, with Run's context's values. A
+	// pass that shutdown cut short is not reported.
+	OnPass func(context.Context, PassInfo)
 
 	// Logger receives the supervisor's logs. Default: the client's.
 	Logger *slog.Logger
@@ -150,7 +150,7 @@ func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
 			break
 		}
 		if s.cfg.OnPass != nil {
-			s.cfg.OnPass(PassInfo{Pass: p.name, Rows: n, Took: time.Since(started), Err: err})
+			s.cfg.OnPass(context.WithoutCancel(ctx), PassInfo{Pass: p.name, Rows: n, Took: time.Since(started), Err: err})
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("drover: %s pass: %w", p.name, err))

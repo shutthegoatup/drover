@@ -587,7 +587,7 @@ func TestWorkerStuckHandler(t *testing.T) {
 		var stuck []uuid.UUID
 		cfg := quietConfig()
 		cfg.ShutdownTimeout, cfg.StuckTimeout = time.Second, time.Second
-		cfg.OnStuck = func(j *drover.RawJob) { stuck = append(stuck, j.ID) }
+		cfg.OnStuck = func(_ context.Context, j *drover.RawJob) { stuck = append(stuck, j.ID) }
 		w := drover.NewWorker(m, cfg)
 		w.Handle("q", func(context.Context, *drover.RawJob) error {
 			<-unblock
@@ -646,27 +646,39 @@ func TestWorkerHooks(t *testing.T) {
 			beats    int
 			outcomes = map[uuid.UUID]drover.Outcome{}
 		)
+		// Every hook gets Run's context's values, not cancelled even when shutdown is.
+		hookCtx := func(name string, ctx context.Context) {
+			if ctx.Value(ctxKey{}) != "run" || ctx.Err() != nil {
+				t.Errorf("%s context: value %v, err %v", name, ctx.Value(ctxKey{}), ctx.Err())
+			}
+		}
 		cfg := quietConfig()
 		cfg.Hooks = drover.WorkerHooks{
-			Fetched: func(f drover.FetchInfo) {
+			Fetched: func(ctx context.Context, f drover.FetchInfo) {
 				mu.Lock()
 				defer mu.Unlock()
+				hookCtx("Fetched", ctx)
+				if drover.WorkerID(ctx) == "" {
+					t.Error("Fetched context has no worker ID")
+				}
 				if f.Queue != "q" || f.Err != nil {
 					t.Errorf("Fetched(%q, err %v)", f.Queue, f.Err)
 				}
 				fetched += f.Jobs
 			},
-			Heartbeat: func(h drover.HeartbeatInfo) {
+			Heartbeat: func(ctx context.Context, h drover.HeartbeatInfo) {
 				mu.Lock()
 				defer mu.Unlock()
+				hookCtx("Heartbeat", ctx)
 				if h.Err != nil {
 					t.Errorf("Heartbeat: %v", h.Err)
 				}
 				beats += h.Leases
 			},
-			Settled: func(s drover.SettleInfo) {
+			Settled: func(ctx context.Context, s drover.SettleInfo) {
 				mu.Lock()
 				defer mu.Unlock()
+				hookCtx("Settled", ctx)
 				if s.Err != nil {
 					t.Errorf("Settled(%s): %v", s.Job.ID, s.Err)
 				}
@@ -686,7 +698,10 @@ func TestWorkerHooks(t *testing.T) {
 			}
 			return nil
 		}, drover.Concurrency(3))
-		stop := runWorker(t, w)
+		ctx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "run"))
+		ran := make(chan error, 1)
+		go func() { ran <- w.Run(ctx) }()
+		stop := func() error { cancel(); return <-ran }
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
 		m.LoseLease(lost)
@@ -721,7 +736,7 @@ func TestWorkerHooksSettleLosesLease(t *testing.T) {
 			settled error
 		)
 		cfg := quietConfig()
-		cfg.Hooks.Settled = func(s drover.SettleInfo) { outcome, settled = s.Outcome, s.Err }
+		cfg.Hooks.Settled = func(_ context.Context, s drover.SettleInfo) { outcome, settled = s.Outcome, s.Err }
 		w := drover.NewWorker(m, cfg)
 		w.Handle("q", func(context.Context, *drover.RawJob) error {
 			m.LoseLease(id)
@@ -837,7 +852,7 @@ func TestWorkerGivesUpOnAHungSettle(t *testing.T) {
 		m.Add("q", 1)
 		var settled drover.SettleInfo
 		cfg := quietConfig()
-		cfg.Hooks.Settled = func(s drover.SettleInfo) { settled = s }
+		cfg.Hooks.Settled = func(_ context.Context, s drover.SettleInfo) { settled = s }
 		w := drover.NewWorker(m, cfg)
 		w.Handle("q", func(context.Context, *drover.RawJob) error { return nil })
 		stop := runWorker(t, w)
@@ -886,7 +901,7 @@ func TestWorkerSettlesOnTheHandlersContext(t *testing.T) {
 				return next(context.WithValue(ctx, ctxKey{}, "span"), j)
 			}
 		}}
-		cfg.Hooks.Settled = func(s drover.SettleInfo) { hooked = s.Context }
+		cfg.Hooks.Settled = func(ctx context.Context, _ drover.SettleInfo) { hooked = ctx }
 		w := drover.NewWorker(m, cfg)
 		w.Handle("q", func(ctx context.Context, _ *drover.RawJob) error {
 			<-ctx.Done()

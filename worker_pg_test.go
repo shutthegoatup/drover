@@ -29,7 +29,7 @@ func TestWorkerOnPostgres(t *testing.T) {
 	w := NewWorker(c, WorkerConfig{
 		Logger:       c.logger,
 		PollInterval: 10 * time.Millisecond,
-		Supervisor: SupervisorConfig{OnPass: func(p PassInfo) {
+		Supervisor: SupervisorConfig{OnPass: func(_ context.Context, p PassInfo) {
 			if p.Err == nil {
 				once.Do(func() { close(passed) })
 			}

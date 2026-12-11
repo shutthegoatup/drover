@@ -243,7 +243,7 @@ func ExampleWorkerHooks() {
 
 	ctx, stop := context.WithCancel(context.Background())
 	w := drover.NewWorker(m, drover.WorkerConfig{Hooks: drover.WorkerHooks{
-		Settled: func(s drover.SettleInfo) {
+		Settled: func(_ context.Context, s drover.SettleInfo) {
 			// Count by s.Job.Queue and s.Outcome; observe s.Ran in a histogram.
 			fmt.Println(s.Job.Queue, s.Outcome)
 			stop()
@@ -287,7 +287,7 @@ func ExampleSupervisor() {
 	var c *drover.Client
 
 	s := drover.NewSupervisor(c, drover.SupervisorConfig{
-		OnPass: func(p drover.PassInfo) {
+		OnPass: func(_ context.Context, p drover.PassInfo) {
 			// Count p.Rows by p.Pass; alert on p.Err.
 		},
 	})
