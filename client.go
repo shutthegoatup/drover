@@ -17,7 +17,9 @@ import (
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
 
-// DB is what a Client runs statements on: a *pgxpool.Pool, a *pgx.Conn or a pgx.Tx.
+// DB is what a Client runs statements on: a *pgxpool.Pool, a *pgx.Conn, a *pgxpool.Conn or
+// a pgx.Tx. A connection on which the caller sent BEGIN works as a pgx.Tx does: drover's
+// statements join the caller's transaction, and none of them ends it.
 type DB interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -149,11 +151,48 @@ func (c *Client) clock() *time.Time {
 	return &t
 }
 
-// inTx runs fn in a transaction, or in a savepoint when the client is bound to one.
+// inTx runs fn in a transaction, or in a savepoint when the client is bound to one: a
+// pgx.Tx, or a connection on which the caller sent BEGIN, where a BEGIN of its own would
+// only warn and its COMMIT or ROLLBACK would end the caller's transaction.
 func (c *Client) inTx(ctx context.Context, fn func(templated) error) error {
-	return pgx.BeginFunc(ctx, c.db, func(tx pgx.Tx) error {
-		return fn(templated{db: tx, sql: c.sql})
-	})
+	if !c.handBegun() {
+		return pgx.BeginFunc(ctx, c.db, func(tx pgx.Tx) error {
+			return fn(templated{db: tx, sql: c.sql})
+		})
+	}
+	if _, err := c.db.Exec(ctx, "SAVEPOINT drover_tx"); err != nil {
+		return err
+	}
+	if err := fn(templated{db: c.db, sql: c.sql}); err != nil {
+		_, _ = c.db.Exec(context.WithoutCancel(ctx), "ROLLBACK TO SAVEPOINT drover_tx; RELEASE SAVEPOINT drover_tx")
+		return err
+	}
+	_, err := c.db.Exec(ctx, "RELEASE SAVEPOINT drover_tx")
+	return err
+}
+
+// inCallersTx reports whether the client's statements run in a transaction the caller
+// began.
+func (c *Client) inCallersTx() bool {
+	_, isTx := c.db.(pgx.Tx)
+	return isTx || c.handBegun()
+}
+
+// handBegun reports whether the client is bound to a connection, not a pgx.Tx, that is in
+// a transaction: one the caller began by sending BEGIN.
+func (c *Client) handBegun() bool {
+	var conn *pgconn.PgConn
+	switch db := c.db.(type) {
+	case pgx.Tx:
+		return false
+	case interface{ PgConn() *pgconn.PgConn }:
+		conn = db.PgConn()
+	case interface{ Conn() *pgx.Conn }:
+		conn = db.Conn().PgConn()
+	default:
+		return false
+	}
+	return conn.TxStatus() != 'I'
 }
 
 // schemaSQL rewrites the schema marker in sqlc's queries, once per query.
