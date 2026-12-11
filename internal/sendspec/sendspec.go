@@ -34,5 +34,6 @@ type Dep struct {
 }
 
 // Prepare validates msgs, a []drover.Message, as drover's Send does for one message when
-// many is false, or as SendMany does. Package drover sets it.
-var Prepare func(msgs any, many bool) ([]Message, error)
+// many is false, or as SendMany does. Package drover sets it in init: drover imports this
+// package, so this package cannot import drover or name its types.
+var Prepare func(msgs any, many bool) ([]Message, error) // msgs is a []drover.Message
