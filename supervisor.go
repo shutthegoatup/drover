@@ -166,10 +166,14 @@ func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
 		for i, p := range ran {
 			names[i] = string(p)
 		}
-		// Passes that finished before shutdown cut the round short are recorded all the same,
-		// within an interval so that a stalled database cannot hold shutdown up.
-		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.Interval)
-		defer cancel()
+		markCtx := ctx
+		if ctx.Err() != nil {
+			// Passes that finished before shutdown cut the round short are recorded all the
+			// same, within an interval so that a stalled database cannot hold shutdown up.
+			var cancel context.CancelFunc
+			markCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), s.cfg.Interval)
+			defer cancel()
+		}
 		if err := s.c.queries.MarkPasses(markCtx, s.c.conn(), dbsqlc.MarkPassesParams{Pass: names, Now: s.c.clock()}); err != nil {
 			errs = append(errs, err)
 		}
