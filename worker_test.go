@@ -773,6 +773,20 @@ func TestWorkerRejectsBadSetup(t *testing.T) {
 	w.Handle("q", func(context.Context, *drover.RawJob) error { return nil })
 }
 
+func TestWorkerRunsOnce(t *testing.T) {
+	w := drover.NewWorker(drovertest.NewMemory(drovertest.MemoryConfig{}), quietConfig())
+	w.Handle("q", func(context.Context, *drover.RawJob) error { return nil })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() { errs <- w.Run(ctx) }()
+	}
+	if err1, err2 := <-errs, <-errs; (err1 == nil) == (err2 == nil) {
+		t.Fatalf("two Runs returned %v and %v, want exactly one error", err1, err2)
+	}
+}
+
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // timedExtends records when each heartbeat call was made, and what progress it carried.

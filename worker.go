@@ -176,7 +176,7 @@ type Worker struct {
 	t       Transport
 	cfg     WorkerConfig
 	queues  []*registration
-	started bool
+	started atomic.Bool
 
 	slots *slots
 
@@ -250,7 +250,7 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 
 // Handle registers h for the queue. It panics if called after Run, or twice for a queue.
 func (w *Worker) Handle(queue string, h Handler, opts ...WorkOption) {
-	if w.started {
+	if w.started.Load() {
 		panic("drover: Handle after Run")
 	}
 	for _, r := range w.queues {
@@ -287,13 +287,12 @@ func Work[T any](w *Worker, queue string, h func(ctx context.Context, job *Job[T
 // handlers finish for ShutdownTimeout, cancels the rest with cause ErrShutdown and gives
 // their jobs back. It returns an error only if a handler never returned.
 func (w *Worker) Run(ctx context.Context) error {
-	if w.started {
-		return errors.New("drover: worker already run")
-	}
 	if len(w.queues) == 0 {
 		return errors.New("drover: worker has no handlers")
 	}
-	w.started = true
+	if !w.started.CompareAndSwap(false, true) {
+		return errors.New("drover: worker already run")
+	}
 
 	// Handlers and settles outlive ctx: shutdown cancels them one by one.
 	base := context.WithoutCancel(ctx)
