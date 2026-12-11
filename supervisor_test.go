@@ -48,7 +48,7 @@ func TestOnPass(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	rows := map[Pass]int{}
-	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(_ context.Context, p PassInfo) {
 		if p.Err != nil {
 			t.Errorf("%s pass: %v", p.Pass, p.Err)
 		}
@@ -272,7 +272,7 @@ func TestScheduleUniqueWhileUnfinished(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{Lease: time.Hour})
 	var fired []int
-	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(_ context.Context, p PassInfo) {
 		if p.Pass == PassCron {
 			fired = append(fired, p.Rows)
 		}
@@ -393,7 +393,7 @@ func TestHealthRecordsPassesFinishedBeforeShutdown(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	s := NewSupervisor(c, SupervisorConfig{OnPass: func(p PassInfo) {
+	s := NewSupervisor(c, SupervisorConfig{OnPass: func(_ context.Context, p PassInfo) {
 		if p.Pass == PassExpire {
 			cancel()
 		}

@@ -68,8 +68,9 @@ type WorkerConfig struct {
 	// on it and reports it to OnStuck. Default 10s.
 	StuckTimeout time.Duration
 
-	// OnStuck is called for each handler that did not return after cancellation.
-	OnStuck func(job *RawJob)
+	// OnStuck is called for each handler that did not return after cancellation, with Run's
+	// context's values.
+	OnStuck func(ctx context.Context, job *RawJob)
 
 	// Middleware wraps every handler.
 	Middleware []Middleware
@@ -104,17 +105,19 @@ type WorkerConfig struct {
 // WorkerHooks observe what a worker does around its handlers; Middleware observes the
 // handlers themselves. Any hook may be nil. They are called on the worker's own
 // goroutines, several at once, so a hook must be safe for concurrent use, and one that
-// blocks holds the worker up.
+// blocks holds the worker up. Each gets a context carrying Run's context's values, and
+// never cancelled before the hook is called.
 type WorkerHooks struct {
 	// Fetched is called after each fetch.
-	Fetched func(FetchInfo)
+	Fetched func(context.Context, FetchInfo)
 
 	// Heartbeat is called after each renewal, except one that shutdown cut short.
-	Heartbeat func(HeartbeatInfo)
+	Heartbeat func(context.Context, HeartbeatInfo)
 
 	// Settled is called once per attempt, after its handler returned and the job was
-	// settled.
-	Settled func(SettleInfo)
+	// settled, on the context the job was settled on: the one its handler received, values
+	// from middleware included, without its cancellation or deadline.
+	Settled func(context.Context, SettleInfo)
 }
 
 // FetchInfo describes one fetch.
@@ -148,9 +151,6 @@ type SettleInfo struct {
 	// Err is the settle's error. With one other than ErrLeaseLost, Outcome is what the
 	// worker tried to record, and the job stays leased until its lease runs out.
 	Err error
-	// Context is the context the job was settled on: the one its handler received, values
-	// from middleware included, without its cancellation or deadline.
-	Context context.Context
 }
 
 // Outcome is how a worker ended an attempt.
@@ -355,7 +355,7 @@ func (w *Worker) drain(ctx context.Context, handlers *sync.WaitGroup) error {
 	for _, a := range stuck {
 		w.cfg.Logger.ErrorContext(ctx, "drover: handler did not return", "queue", a.job.Queue, "job", a.job.ID)
 		if w.cfg.OnStuck != nil {
-			w.cfg.OnStuck(a.job)
+			w.cfg.OnStuck(ctx, a.job)
 		}
 	}
 	return fmt.Errorf("drover: %d handlers did not return", len(stuck))
@@ -416,11 +416,12 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 		// The fetch is not cancelled by stop: jobs claimed by a fetch whose answer went
 		// unread would sit leased until their leases ran out.
 		sent := time.Now()
-		fetchCtx, cancel := context.WithTimeout(WithWorkerID(base, w.cfg.ID), w.cfg.FetchTimeout)
+		idCtx := WithWorkerID(base, w.cfg.ID)
+		fetchCtx, cancel := context.WithTimeout(idCtx, w.cfg.FetchTimeout)
 		jobs, err := w.t.Fetch(fetchCtx, r.queue, ask)
 		cancel()
 		if hook := w.cfg.Hooks.Fetched; hook != nil {
-			hook(FetchInfo{Queue: r.queue, Jobs: len(jobs), Took: time.Since(sent), Err: err, Waited: waited})
+			hook(idCtx, FetchInfo{Queue: r.queue, Jobs: len(jobs), Took: time.Since(sent), Err: err, Waited: waited})
 		}
 		if err != nil {
 			w.cfg.Logger.ErrorContext(base, "drover: fetch failed", "queue", r.queue, "error", err)
@@ -613,7 +614,7 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 		}
 	}
 	if hook := w.cfg.Hooks.Settled; hook != nil {
-		hook(SettleInfo{Job: job, Outcome: outcome, Ran: ran, HandlerErr: err, Err: settleErr, Context: settleCtx})
+		hook(settleCtx, SettleInfo{Job: job, Outcome: outcome, Ran: ran, HandlerErr: err, Err: settleErr})
 	}
 }
 
@@ -754,7 +755,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 			}
 			logFailed = err != nil && carried
 			if hook := w.cfg.Hooks.Heartbeat; hook != nil && (err == nil || ctx.Err() == nil) {
-				hook(HeartbeatInfo{Leases: len(beats), Took: time.Since(now), Err: err})
+				hook(context.WithoutCancel(ctx), HeartbeatInfo{Leases: len(beats), Took: time.Since(now), Err: err})
 			}
 			w.mu.Lock()
 			for i, a := range live {
