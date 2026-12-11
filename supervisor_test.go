@@ -387,6 +387,23 @@ func TestHealth(t *testing.T) {
 	}
 }
 
+// Recording a round's passes is bounded by Interval only at shutdown: a database slower than
+// that, as under load, must not fail a round whose passes all succeeded.
+func TestHealthRecordsPassesSlowerThanInterval(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	if err := NewSupervisor(c, SupervisorConfig{Interval: time.Nanosecond}).RunOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h, err := c.Health(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h) == 0 {
+		t.Fatal("no pass recorded")
+	}
+}
+
 // A round cut short by shutdown still records the passes that finished before it.
 func TestHealthRecordsPassesFinishedBeforeShutdown(t *testing.T) {
 	t.Parallel()
