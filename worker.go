@@ -490,7 +490,7 @@ type attempt struct {
 	renewAt   time.Time
 	expiresAt time.Time
 	// expiry fires at expiresAt, so a lease that runs out is caught whatever the heartbeat
-	// is waiting on.
+	// is waiting on. Moving expiresAt re-arms it.
 	expiry   *time.Timer
 	progress json.RawMessage
 	// progressSent is when progress last went out with a heartbeat, or the attempt began.
@@ -688,10 +688,15 @@ func (w *Worker) checkExpiry(a *attempt) {
 		a.expiry.Reset(left)
 		return
 	}
+	a.expire(time.Now())
+}
+
+// expire stops renewing the attempt, whose lease ran out unrenewed, and cancels its
+// handler. A lease that ends with the attempt's time limit is not lost: the deadline cancels
+// the handler, which then fails the attempt. Worker.mu must be held.
+func (a *attempt) expire(now time.Time) {
 	a.beating = false
-	// A lease that ends with the attempt's time limit is not lost: the deadline cancels the
-	// handler, which then fails the attempt.
-	if a.deadline.IsZero() || time.Now().Before(a.deadline) {
+	if a.deadline.IsZero() || now.Before(a.deadline) {
 		a.cancel(ErrLeaseLost)
 	}
 }
@@ -704,8 +709,9 @@ func (w *Worker) poke() {
 }
 
 // heartbeat renews leases a third of the way through, and cancels a handler whose lease
-// is lost; checkExpiry cancels one whose lease ran out unrenewed. Once any lease is due it renews every live one, so a
-// worker sends one heartbeat request a round however its jobs' ages differ.
+// is lost or ran out unrenewed; checkExpiry does the latter too while a call hangs. Once any
+// lease is due it renews every live one, so a worker sends one heartbeat request a round
+// however its jobs' ages differ.
 func (w *Worker) heartbeat(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -732,7 +738,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 				continue
 			}
 			if !now.Before(a.expiresAt) {
-				// Renewing it is too late; its expiry timer is about to cancel it.
+				a.expire(now)
 				continue
 			}
 			live = append(live, a)
@@ -791,6 +797,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 					a.cancel(ErrLeaseLost)
 				default:
 					a.expiresAt = now.Add(ext[i].LeaseLeft)
+					a.expiry.Reset(time.Until(a.expiresAt))
 					if ext[i].DeadlineLeft > 0 {
 						a.deadline = earliest(a.deadline, now.Add(ext[i].DeadlineLeft))
 					}
