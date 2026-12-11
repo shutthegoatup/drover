@@ -265,6 +265,66 @@ func raceAtCommit(t *testing.T, c *Client, commits int) {
 	}
 }
 
+// A settle on a connection where the caller began a transaction by hand must not be sent
+// again: Fail and Cancel open their own transaction, whose rollback after the race ends the
+// caller's, so a retry would settle outside it.
+func TestSettleInHandBegunTransactionIsNotRetried(t *testing.T) {
+	t.Parallel()
+	for name, settle := range map[string]func(context.Context, *Client, Lease) error{
+		"complete": func(ctx context.Context, c *Client, l Lease) error { return c.Complete(ctx, l, nil) },
+		"fail":     func(ctx context.Context, c *Client, l Lease) error { return c.Fail(ctx, l, Failure{}) },
+		"release":  func(ctx context.Context, c *Client, l Lease) error { return c.Release(ctx, l, 0) },
+		"cancel":   func(ctx context.Context, c *Client, l Lease) error { return c.Cancel(ctx, l, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, _ := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{})
+			sent := send(t, c, "q", 1)
+			jobs, err := c.Fetch(ctx, "q", 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("fetched %d jobs, err %v", len(jobs), err)
+			}
+			schema := c.Schema()
+			for _, stmt := range []string{
+				"CREATE SEQUENCE " + schema + ".updates",
+				`CREATE FUNCTION ` + schema + `.race_once() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF nextval('` + schema + `.updates') = 1 THEN
+						RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'raced';
+					END IF;
+					RETURN NEW;
+				END
+				$$`,
+				"CREATE TRIGGER race_once BEFORE UPDATE ON " + schema + ".job FOR EACH ROW EXECUTE FUNCTION " + schema + ".race_once()",
+			} {
+				if _, err := pool(t).Exec(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			conn, err := pool(t).Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Release()
+			if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+				t.Fatal(err)
+			}
+			err = settle(ctx, c.With(conn), jobs[0].Lease())
+			if _, rbErr := conn.Exec(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+				t.Fatal(rbErr)
+			}
+			if pgCode(err) != "40001" {
+				t.Errorf("err = %v, want SQLSTATE 40001", err)
+			}
+			if j, err := c.GetJob(ctx, sent.ID); err != nil || j.State != StateRunning {
+				t.Errorf("job %+v, err %v; want it still running once the caller rolled back", j, err)
+			}
+		})
+	}
+}
+
 // A settle that races another transaction is sent again, as a fetch is: otherwise a job
 // whose handler succeeded stays running until its lease runs out, and runs again.
 func TestSettleRetriesARace(t *testing.T) {

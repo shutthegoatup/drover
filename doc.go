@@ -7,7 +7,7 @@
 // job is a new attempt, so a worker whose lease ran out and was reclaimed cannot settle
 // the job: it gets [ErrLeaseLost]. Repeating a settle that succeeded succeeds again, so a
 // worker may retry one whose answer it never received, until another attempt claims the job
-// or retention deletes it: the repeat then gets [ErrLeaseLost], though the first counted.
+// or it is deleted: the repeat then gets [ErrLeaseLost], though the first counted.
 //
 // A [Supervisor] must run somewhere against the same schema. It makes deferred and
 // retrying jobs ready, fails attempts whose lease ran out, fires schedules and deletes

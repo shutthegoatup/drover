@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
@@ -61,12 +62,13 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 
 // retryRaces runs op, and again up to Config.FetchRetries times while it fails for racing
 // another transaction. Outside the caller's transaction a failed op changed nothing and can
-// run again. Inside it, the failure aborted the caller's: a pgx.Tx is not retried, and a
-// connection on which the caller began one answers the rerun with 25P02, leaving the race
-// as the error to report.
+// run again. Inside it, the failure aborted the caller's, so it is not retried. A DB that
+// does not say whether it is in a transaction is retried, and if the caller had begun one
+// the rerun answers 25P02, leaving the race as the error to report.
 func (c *Client) retryRaces(ctx context.Context, op func() error) error {
+	inTx := c.inCallersTx()
 	err := op()
-	if _, inTx := c.db.(pgx.Tx); inTx {
+	if inTx {
 		return err
 	}
 	for retry := range c.fetchRetries {
@@ -80,6 +82,25 @@ func (c *Client) retryRaces(ctx context.Context, op func() error) error {
 		err = again
 	}
 	return err
+}
+
+// inCallersTx reports whether the client's statements run in a transaction the caller
+// began: a pgx.Tx, or a connection on which the caller sent BEGIN. It must be asked before
+// a statement runs, as Fail's and Cancel's own transaction ends the caller's when it rolls
+// back.
+func (c *Client) inCallersTx() bool {
+	var conn *pgconn.PgConn
+	switch db := c.db.(type) {
+	case pgx.Tx:
+		return true
+	case interface{ PgConn() *pgconn.PgConn }:
+		conn = db.PgConn()
+	case interface{ Conn() *pgx.Conn }:
+		conn = db.Conn().PgConn()
+	default:
+		return false
+	}
+	return conn.TxStatus() != 'I'
 }
 
 const (
