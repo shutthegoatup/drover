@@ -302,22 +302,46 @@ func TestDebounceWithExistingID(t *testing.T) {
 	}
 }
 
-// The failed insert aborts the caller's transaction, so the debounce cannot ask which job
-// holds the id; it must still report a duplicate rather than an error.
+// A debounce whose id is taken must not abort the caller's transaction, and reports the job
+// that holds the id, as it does outside one.
 func TestDebounceWithExistingIDInTransaction(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	c, _ := newClient(t, Config{})
-	declare(t, c, "q", QueueConfig{})
-	first := send(t, c, "q", 1)
-	tx, err := pool(t).Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	again, err := c.With(tx).Send(ctx, "q", 2, ID(first.ID), Debounce("k"))
-	if err != nil || !again.Duplicate || again.ID != (uuid.UUID{}) {
-		t.Fatalf("a debounce on a taken id in a transaction = %+v, %v; want a duplicate of none", again, err)
+	for _, handBegun := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pgx.Tx", true: "hand-begun"}[handBegun], func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, _ := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{})
+			first := send(t, c, "q", 1)
+			var db DB
+			if handBegun {
+				conn, err := pool(t).Acquire(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Release()
+				if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+				db = conn
+			} else {
+				tx, err := pool(t).Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(ctx)
+				db = tx
+			}
+			bound := c.With(db)
+			again, err := bound.Send(ctx, "q", 2, ID(first.ID), Debounce("k"))
+			if err != nil || !again.Duplicate || again.ID != first.ID {
+				t.Fatalf("a debounce on a taken id in a transaction = %+v, %v; want a duplicate of %s", again, err, first.ID)
+			}
+			if _, err := bound.Send(ctx, "q", 3); err != nil {
+				t.Fatalf("the transaction is unusable after the debounce: %v", err)
+			}
+		})
 	}
 }
 
