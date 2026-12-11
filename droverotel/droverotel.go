@@ -37,7 +37,8 @@ const (
 )
 
 // Config configures the instrumentation. The zero value uses OpenTelemetry's global
-// providers and propagator.
+// providers and propagator, or, while no global propagator is set, W3C trace context and
+// baggage.
 type Config struct {
 	TracerProvider trace.TracerProvider
 	MeterProvider  metric.MeterProvider
@@ -87,9 +88,6 @@ func New(cfg Config) (*Instrumentation, error) {
 	if cfg.MeterProvider == nil {
 		cfg.MeterProvider = otel.GetMeterProvider()
 	}
-	if cfg.Propagator == nil {
-		cfg.Propagator = otel.GetTextMapPropagator()
-	}
 	i := &Instrumentation{
 		cfg:    cfg,
 		tracer: cfg.TracerProvider.Tracer(scope),
@@ -126,10 +124,25 @@ func New(cfg Config) (*Instrumentation, error) {
 	return i, nil
 }
 
+// fallback propagates while the program sets no global propagator, whose default propagates
+// nothing: jobs would otherwise lose their senders without a word.
+var fallback = propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
+
+// propagator is read at each use, so that a global propagator set after New is used.
+func (i *Instrumentation) propagator() propagation.TextMapPropagator {
+	if i.cfg.Propagator != nil {
+		return i.cfg.Propagator
+	}
+	if p := otel.GetTextMapPropagator(); len(p.Fields()) > 0 {
+		return p
+	}
+	return fallback
+}
+
 // Trace returns the trace context of ctx to store with a job, for drover.Config.Trace.
 func (i *Instrumentation) Trace(ctx context.Context) json.RawMessage {
 	carrier := propagation.MapCarrier{}
-	i.cfg.Propagator.Inject(ctx, carrier)
+	i.propagator().Inject(ctx, carrier)
 	if len(carrier) == 0 {
 		return nil
 	}
@@ -141,13 +154,16 @@ func (i *Instrumentation) Trace(ctx context.Context) json.RawMessage {
 }
 
 // Worker returns cfg with the instrumentation installed: its middleware outermost, so that
-// its span covers every other middleware's, and its hooks before cfg's own. With a
-// supervisor, the supervisor's passes are measured too.
+// its span covers every other middleware's, and its hooks around cfg's own, which still run.
+// With a supervisor, the supervisor's passes are measured too. Set hooks before calling
+// Worker, not on what it returns: replacing its Settled hook leaves each attempt's span
+// open for good.
 func (i *Instrumentation) Worker(cfg drover.WorkerConfig) drover.WorkerConfig {
+	limited := cfg.Concurrency > 0
 	cfg.Middleware = append([]drover.Middleware{i.middleware}, slices.Clone(cfg.Middleware)...)
 	fetched, beat, settled := cfg.Hooks.Fetched, cfg.Hooks.Heartbeat, cfg.Hooks.Settled
 	cfg.Hooks.Fetched = func(ctx context.Context, f drover.FetchInfo) {
-		i.fetched(ctx, f)
+		i.fetched(ctx, f, limited)
 		if fetched != nil {
 			fetched(ctx, f)
 		}
@@ -184,8 +200,16 @@ func (i *Instrumentation) Supervisor(cfg drover.SupervisorConfig) drover.Supervi
 	return cfg
 }
 
+// installed marks a handler's context as inside the instrumentation's middleware.
+type installed struct{ *Instrumentation }
+
 func (i *Instrumentation) middleware(next drover.Handler) drover.Handler {
 	return func(ctx context.Context, job *drover.RawJob) error {
+		// Worker applied twice would start a second span for the attempt.
+		if ctx.Value(installed{i}) != nil {
+			return next(ctx, job)
+		}
+		ctx = context.WithValue(ctx, installed{i}, true)
 		ctx, sender := i.extract(ctx, job.Trace)
 		opts := []trace.SpanStartOption{
 			trace.WithSpanKind(trace.SpanKindConsumer),
@@ -224,14 +248,17 @@ func (i *Instrumentation) extract(ctx context.Context, raw json.RawMessage) (con
 	if len(raw) == 0 || json.Unmarshal(raw, &carrier) != nil {
 		return ctx, trace.SpanContext{}
 	}
-	sender := trace.SpanContextFromContext(i.cfg.Propagator.Extract(context.Background(), carrier))
-	return i.cfg.Propagator.Extract(ctx, carrier), sender
+	p := i.propagator()
+	sender := trace.SpanContextFromContext(p.Extract(context.Background(), carrier))
+	return p.Extract(ctx, carrier), sender
 }
 
-func (i *Instrumentation) fetched(ctx context.Context, f drover.FetchInfo) {
+func (i *Instrumentation) fetched(ctx context.Context, f drover.FetchInfo, limited bool) {
 	queue := semconv.MessagingDestinationName(f.Queue)
 	i.fetches.Record(ctx, f.Took.Seconds(), metric.WithAttributes(append(errorType(f.Err), queue)...))
-	i.slotWaits.Record(ctx, f.Waited.Seconds(), metric.WithAttributes(queue))
+	if limited {
+		i.slotWaits.Record(ctx, f.Waited.Seconds(), metric.WithAttributes(queue))
+	}
 	if f.Jobs > 0 {
 		i.consumed.Add(ctx, int64(f.Jobs), "fetch", system, queue)
 	}
@@ -243,6 +270,10 @@ func (i *Instrumentation) settled(ctx context.Context, s drover.SettleInfo) {
 	span, ok := i.spans[key]
 	delete(i.spans, key)
 	i.mu.Unlock()
+	// Without the attempt's span, Worker was applied twice and another hook settles it.
+	if !ok {
+		return
+	}
 
 	failed := s.Outcome == drover.OutcomeFailed || s.Outcome == drover.OutcomeCancelled ||
 		s.Outcome == drover.OutcomeLeaseLost
@@ -260,10 +291,8 @@ func (i *Instrumentation) settled(ctx context.Context, s drover.SettleInfo) {
 	}
 	i.process.Record(ctx, s.Ran.Seconds(), "process", system, attrs...)
 
-	if !ok {
-		return
-	}
-	span.SetAttributes(attribute.String("drover.outcome", string(s.Outcome)))
+	// The span takes the metric's outcome and error.type; its destination it already has.
+	span.SetAttributes(attrs[1:]...)
 	if failed && s.HandlerErr != nil {
 		span.RecordError(s.HandlerErr)
 	}

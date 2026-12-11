@@ -282,6 +282,71 @@ func TestSupervisorPassesAreMeasured(t *testing.T) {
 	}
 }
 
+func TestWorkerAppliedTwiceTracesEachAttemptOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSetup(t, Config{})
+		cfg := s.otl.Worker(drover.WorkerConfig{})
+		s.work(t, cfg, func(context.Context, *drover.RawJob) error { return nil })
+		s.processSpan(t)
+		started := 0
+		for _, sp := range s.spans.Started() {
+			if sp.Name() == "process q" {
+				started++
+			}
+		}
+		if started != 1 {
+			t.Errorf("%d process spans started, want 1", started)
+		}
+		if len(s.otl.spans) != 0 {
+			t.Errorf("%d spans still held", len(s.otl.spans))
+		}
+		dp := histogram(t, s.metrics, "messaging.process.duration")
+		if len(dp) != 1 || dp[0].Count != 1 {
+			t.Errorf("process durations %v, want one", dp)
+		}
+	})
+}
+
+func TestFailedSpanHasAnErrorType(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSetup(t, Config{})
+		s.work(t, drover.WorkerConfig{}, func(context.Context, *drover.RawJob) error { return errors.New("boom") })
+		attrs := attribute.NewSet(s.processSpan(t).Attributes()...)
+		if v, _ := attrs.Value("error.type"); v.AsString() != "*errors.errorString" {
+			t.Errorf("error.type = %q, want the handler error's type", v.AsString())
+		}
+	})
+}
+
+func TestSlotWaitsOnlyUnderASharedLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSetup(t, Config{})
+		s.work(t, drover.WorkerConfig{}, func(context.Context, *drover.RawJob) error { return nil })
+		if dp := histogram(t, s.metrics, "drover.worker.slot.wait.duration"); len(dp) != 0 {
+			t.Errorf("slot waits recorded without WorkerConfig.Concurrency: %v", dp)
+		}
+		s.work(t, drover.WorkerConfig{Concurrency: 2}, func(context.Context, *drover.RawJob) error { return nil })
+		if dp := histogram(t, s.metrics, "drover.worker.slot.wait.duration"); len(dp) == 0 {
+			t.Error("no slot waits recorded under WorkerConfig.Concurrency")
+		}
+	})
+}
+
+func TestTracePropagatesWithoutAGlobalPropagator(t *testing.T) {
+	tp := sdktrace.NewTracerProvider()
+	otl, err := New(Config{TracerProvider: tp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, span := tp.Tracer("test").Start(context.Background(), "send")
+	defer span.End()
+	raw := otl.Trace(ctx)
+	_, sender := otl.extract(context.Background(), raw)
+	if sender.SpanID() != span.SpanContext().SpanID() {
+		t.Errorf("Trace = %s, which carries %v, want the sender %v", raw, sender.SpanID(), span.SpanContext().SpanID())
+	}
+}
+
 func TestTraceIsEmptyWithoutASpan(t *testing.T) {
 	s := newSetup(t, Config{})
 	if raw := s.otl.Trace(context.Background()); raw != nil {
