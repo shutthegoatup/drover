@@ -819,18 +819,58 @@ func TestSetProgressSendsAHeartbeatAtMostEveryProgressInterval(t *testing.T) {
 	}
 }
 
+// hangingSettles never answers a complete.
+type hangingSettles struct {
+	*drovertest.Memory
+	err chan error
+}
+
+func (h *hangingSettles) Complete(ctx context.Context, _ drover.Lease, _ json.RawMessage) error {
+	<-ctx.Done()
+	h.err <- ctx.Err()
+	return ctx.Err()
+}
+
+func TestWorkerGivesUpOnAHungSettle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &hangingSettles{Memory: drovertest.NewMemory(drovertest.MemoryConfig{}), err: make(chan error, 1)}
+		m.Add("q", 1)
+		var settled drover.SettleInfo
+		cfg := quietConfig()
+		cfg.Hooks.Settled = func(s drover.SettleInfo) { settled = s }
+		w := drover.NewWorker(m, cfg)
+		w.Handle("q", func(context.Context, *drover.RawJob) error { return nil })
+		stop := runWorker(t, w)
+		start := time.Now()
+		if err := <-m.err; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("complete ended with %v, want its deadline", err)
+		}
+		if took := time.Since(start); took > time.Minute {
+			t.Errorf("complete gave up after %s", took)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(settled.Err, context.DeadlineExceeded) {
+			t.Errorf("Settled hook saw %v, want the deadline", settled.Err)
+		}
+	})
+}
+
 type ctxKey struct{}
 
-// settleContexts records the context each settle was made on.
+// settleContexts records the context each settle was made on, and its error then.
 type settleContexts struct {
 	*drovertest.Memory
 	mu   sync.Mutex
 	ctxs []context.Context
+	errs []error
 }
 
 func (s *settleContexts) Fail(ctx context.Context, l drover.Lease, f drover.Failure) error {
 	s.mu.Lock()
 	s.ctxs = append(s.ctxs, ctx)
+	s.errs = append(s.errs, ctx.Err())
 	s.mu.Unlock()
 	return s.Memory.Fail(ctx, l, f)
 }
@@ -866,12 +906,16 @@ func TestWorkerSettlesOnTheHandlersContext(t *testing.T) {
 		if len(m.ctxs) != 1 {
 			t.Fatalf("%d fails, want 1", len(m.ctxs))
 		}
-		for name, ctx := range map[string]context.Context{"settle": m.ctxs[0], "Settled hook": hooked} {
-			if ctx == nil {
-				t.Errorf("%s context is nil", name)
-			} else if ctx.Value(ctxKey{}) != "span" || ctx.Err() != nil {
+		if hooked == nil {
+			t.Fatal("Settled hook context is nil")
+		}
+		for name, got := range map[string]struct {
+			ctx context.Context
+			err error
+		}{"settle": {m.ctxs[0], m.errs[0]}, "Settled hook": {hooked, hooked.Err()}} {
+			if got.ctx.Value(ctxKey{}) != "span" || got.err != nil {
 				t.Errorf("%s context: value %v, err %v: want middleware's value, not cancelled by the time limit",
-					name, ctx.Value(ctxKey{}), ctx.Err())
+					name, got.ctx.Value(ctxKey{}), got.err)
 			}
 		}
 	})
