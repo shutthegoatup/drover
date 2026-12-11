@@ -6,9 +6,12 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func runOnce(t testing.TB, s *Supervisor) {
@@ -401,6 +404,54 @@ func TestHealthRecordsPassesSlowerThanInterval(t *testing.T) {
 	}
 	if len(h) == 0 {
 		t.Fatal("no pass recorded")
+	}
+}
+
+// stopsAfterPromote cancels the round's context once a promote batch has run, as a shutdown
+// arriving between two batches would.
+type stopsAfterPromote struct {
+	DB
+	stop context.CancelFunc
+}
+
+func (s stopsAfterPromote) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	tag, err := s.DB.Exec(ctx, sql, args...)
+	if strings.Contains(sql, "-- name: PromoteJobs ") {
+		s.stop()
+	}
+	return tag, err
+}
+
+// A pass that shutdown cut short between batches is neither reported nor recorded.
+func TestPassCutShortBetweenBatchesIsNotReported(t *testing.T) {
+	t.Parallel()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	for i := range 3 {
+		send(t, c, "q", i, After(time.Minute))
+	}
+	clock.Advance(2 * time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.db = stopsAfterPromote{c.db, cancel}
+	var reported []Pass
+	s := NewSupervisor(c, SupervisorConfig{BatchSize: 2, OnPass: func(_ context.Context, p PassInfo) {
+		reported = append(reported, p.Pass)
+	}})
+	if err := s.RunOnce(ctx); err == nil {
+		t.Error("a round cut short reported no error")
+	}
+	if slices.Contains(reported, PassPromote) {
+		t.Error("OnPass reported the promote pass shutdown cut short")
+	}
+	h, err := c.Health(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range h {
+		if p.Pass == PassPromote {
+			t.Error("Health records the promote pass shutdown cut short")
+		}
 	}
 }
 

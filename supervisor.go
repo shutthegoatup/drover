@@ -181,13 +181,17 @@ func (s *Supervisor) pass(ctx context.Context, retain bool) ([]Pass, error) {
 	return ran, errors.Join(errs...)
 }
 
-// drain repeats a step while it fills its batch.
+// drain repeats a step while it fills its batch. A context done between batches cuts the
+// pass short, and is its error.
 func (s *Supervisor) drain(ctx context.Context, step func() (int, error)) (int, error) {
 	total := 0
 	for {
 		n, err := step()
 		total += n
-		if err != nil || n < s.cfg.BatchSize || ctx.Err() != nil {
+		if err != nil || n < s.cfg.BatchSize {
+			return total, err
+		}
+		if err := ctx.Err(); err != nil {
 			return total, err
 		}
 	}
