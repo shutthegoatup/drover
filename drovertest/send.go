@@ -66,7 +66,10 @@ func (m *Memory) send(msgs []sendspec.Message) ([]drover.Sent, error) {
 		if err := m.exists(msg.Queue); err != nil {
 			return nil, err
 		}
-		batch[msg.ID] = true
+		// A job that already has the id is a duplicate: those needing it see how it stands.
+		if m.jobs[msg.ID] == nil {
+			batch[msg.ID] = true
+		}
 	}
 	for _, msg := range msgs {
 		for _, d := range msg.Deps {
