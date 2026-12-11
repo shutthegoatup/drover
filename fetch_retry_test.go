@@ -2,7 +2,9 @@ package drover
 
 import (
 	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -146,6 +148,64 @@ func TestFetchInHandBegunTransactionReportsTheRace(t *testing.T) {
 	defer conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
 	if _, err := c.With(racingDB{conn, r}).Fetch(ctx, "q", 1); pgCode(err) != "40001" {
 		t.Fatalf("err = %v, want SQLSTATE 40001", err)
+	}
+}
+
+// Fetches that race one another must not retry in lockstep, or they race again.
+func TestFetchWaitsBeforeEachRetry(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	send(t, c, "q", 1)
+	r := newRacer(t, c, "40001", "raced", 3)
+	var waits []int
+	c.retryWait = func(retry int) time.Duration {
+		if retry != r.sent-1 {
+			t.Errorf("waited before retry %d after %d sends", retry, r.sent)
+		}
+		waits = append(waits, retry)
+		return time.Millisecond
+	}
+	if _, err := c.With(racingDB{pool(t), r}).Fetch(t.Context(), "q", 1); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(waits, []int{0, 1, 2}) {
+		t.Errorf("waited before retries %v, want [0 1 2]", waits)
+	}
+}
+
+func TestFetchRetryWaitIsJitteredAndBounded(t *testing.T) {
+	t.Parallel()
+	for retry := range 12 {
+		limit := min(fetchRetryBase<<retry, fetchRetryCap)
+		var longest time.Duration
+		for range 1000 {
+			d := fetchRetryWait(retry)
+			if d < 0 || d > limit {
+				t.Fatalf("retry %d waited %v, want within [0, %v]", retry, d, limit)
+			}
+			longest = max(longest, d)
+		}
+		if longest < limit/2 {
+			t.Errorf("retry %d waited at most %v of up to %v: not spread", retry, longest, limit)
+		}
+	}
+}
+
+// A fetch cancelled while it waits to retry returns at once.
+func TestFetchStopsWaitingWhenCancelled(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	r := newRacer(t, c, "40001", "raced", 5)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.retryWait = func(int) time.Duration {
+		cancel()
+		return time.Hour
+	}
+	if _, err := c.With(racingDB{pool(t), r}).Fetch(ctx, "q", 1); err == nil || r.sent != 1 {
+		t.Fatalf("err = %v after %d sends, want an error after 1", err, r.sent)
 	}
 }
 

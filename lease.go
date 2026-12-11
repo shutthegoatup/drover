@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -41,8 +42,8 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	// is not retried, and a connection on which the caller began one answers the resend
 	// with 25P02, leaving the race as the error to report.
 	if _, inTx := c.db.(pgx.Tx); !inTx {
-		for range c.fetchRetries {
-			if !raced(err) || ctx.Err() != nil {
+		for retry := range c.fetchRetries {
+			if !raced(err) || !sleep(ctx, c.retryWait(retry)) {
 				break
 			}
 			var again error
@@ -65,6 +66,36 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	}
 	slices.SortFunc(jobs, fetchOrder)
 	return jobs, nil
+}
+
+const (
+	fetchRetryBase = 2 * time.Millisecond
+	fetchRetryCap  = 100 * time.Millisecond
+)
+
+// fetchRetryWait is how long a fetch waits before its retry'th retry: exponential backoff
+// with full jitter, so fetches that raced one another do not race again in lockstep.
+func fetchRetryWait(retry int) time.Duration {
+	limit := fetchRetryCap
+	if retry < 16 {
+		limit = min(fetchRetryBase<<retry, fetchRetryCap)
+	}
+	return rand.N(limit + 1)
+}
+
+// sleep waits d, and reports false if ctx was done first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // claim sends the claim as one batch. A pgx.Batch keeps state from being sent, so each
