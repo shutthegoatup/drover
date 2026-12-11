@@ -150,9 +150,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Asks the module proxy to index a release, such as droverotel/v1.2.3: version v1.2.3
-          # of module <repo>/droverotel.
+          # of module <repo>/droverotel. The proxy can answer "unknown revision" for a tag made a
+          # moment ago, and remembers that for a while; the release stands regardless, and the
+          # proxy fetches it on demand once it forgets.
           index() {
-            curl -fsS "https://proxy.golang.org/github.com/${GITHUB_REPOSITORY}/${1%v*}@v/${1##*/}.info"
+            curl -fsS --retry 4 --retry-delay 15 --retry-all-errors \
+              "https://proxy.golang.org/github.com/${GITHUB_REPOSITORY}/${1%v*}@v/${1##*/}.info" ||
+              echo "::warning::The module proxy does not know $1 yet."
           }
           # The root module, then each module of its own that is published, tagged <dir>/vX.Y.Z.
           for module in "" droverotel; do
