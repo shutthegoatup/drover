@@ -155,7 +155,11 @@ schedule: a job sent to run later stays scheduled.
   the rest just before it settles. It costs a row written as each attempt ends and one each
   heartbeat that carries log, all deleted with the job.
 - `WorkerConfig.Middleware` wraps every handler: time it there, and continue the trace that
-  `Config.Trace` stored on the job (`Job.Trace`) when it was sent.
+  `Config.Trace` stored on the job (`Job.Trace`) when it was sent. The job is settled on the
+  context the handler received, so the settle joins that trace; end the span in
+  `Hooks.Settled`, from `SettleInfo.Context`, to cover it.
+- `drover.SetProgress` reports a running job's progress. A heartbeat carries it to the server
+  within `WorkerConfig.ProgressInterval` (5s), sooner than the lease's renewal would.
 - `WorkerConfig.Hooks` reports fetches, heartbeats and how each attempt was settled;
   `SupervisorConfig.OnPass` reports each supervisor pass. Neither brings a metrics library
   with it: feed whichever you use.
