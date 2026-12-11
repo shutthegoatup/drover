@@ -44,8 +44,8 @@ type Config struct {
 
 	// FetchRetries is how many times Fetch sends its claim again after it failed for racing
 	// another transaction, as YugabyteDB reports with SQLSTATE 40001 or, at commit, as an
-	// internal error. Each retry waits a random time first, up to 2ms doubling with each
-	// retry to at most 100ms. A fetch within the caller's transaction is not retried.
+	// internal error; Complete, Fail, Release and Cancel retry as often. Each retry waits a random time first, up to 2ms doubling with each
+	// retry to at most 100ms. Nothing within the caller's transaction is retried.
 	// Default 10.
 	// Negative: none.
 	FetchRetries int
@@ -121,7 +121,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		defaults:     defaults,
 		depthCap:     cfg.DepthCap,
 		fetchRetries: max(cfg.FetchRetries, 0),
-		retryWait:    fetchRetryWait,
+		retryWait:    raceRetryWait,
 		trace:        cfg.Trace,
 		now:          cfg.Now,
 	}, nil

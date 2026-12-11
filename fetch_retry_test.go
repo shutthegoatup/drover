@@ -2,7 +2,9 @@ package drover
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -177,10 +179,10 @@ func TestFetchWaitsBeforeEachRetry(t *testing.T) {
 func TestFetchRetryWaitIsJitteredAndBounded(t *testing.T) {
 	t.Parallel()
 	for retry := range 12 {
-		limit := min(fetchRetryBase<<retry, fetchRetryCap)
+		limit := min(raceRetryBase<<retry, raceRetryCap)
 		var longest time.Duration
 		for range 1000 {
-			d := fetchRetryWait(retry)
+			d := raceRetryWait(retry)
 			if d < 0 || d > limit {
 				t.Fatalf("retry %d waited %v, want within [0, %v]", retry, d, limit)
 			}
@@ -231,12 +233,23 @@ func TestFetchRetriesARaceAtCommit(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	sent := send(t, c, "q", 1)
+	raceAtCommit(t, c, 2)
+	jobs, err := c.Fetch(ctx, "q", 1)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != sent.ID || jobs[0].Attempt != 1 {
+		t.Fatalf("fetched %+v, err %v; want the job at its first attempt", jobs, err)
+	}
+}
+
+// raceAtCommit makes the next commits of transactions that update a job fail as YugabyteDB
+// fails one that raced another, with a deferred trigger.
+func raceAtCommit(t *testing.T, c *Client, commits int) {
+	t.Helper()
 	schema := c.Schema()
 	for _, stmt := range []string{
 		"CREATE SEQUENCE " + schema + ".commits",
 		`CREATE FUNCTION ` + schema + `.race_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
-			IF nextval('` + schema + `.commits') <= 2 THEN
+			IF nextval('` + schema + `.commits') <= ` + strconv.Itoa(commits) + ` THEN
 				RAISE EXCEPTION USING ERRCODE = 'XX000',
 					MESSAGE = 'Commit of transaction that requires restart is not allowed';
 			END IF;
@@ -246,12 +259,46 @@ func TestFetchRetriesARaceAtCommit(t *testing.T) {
 		"CREATE CONSTRAINT TRIGGER race_at_commit AFTER UPDATE ON " + schema + ".job " +
 			"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".race_at_commit()",
 	} {
-		if _, err := pool(t).Exec(ctx, stmt); err != nil {
+		if _, err := pool(t).Exec(t.Context(), stmt); err != nil {
 			t.Fatal(err)
 		}
 	}
-	jobs, err := c.Fetch(ctx, "q", 1)
-	if err != nil || len(jobs) != 1 || jobs[0].ID != sent.ID || jobs[0].Attempt != 1 {
-		t.Fatalf("fetched %+v, err %v; want the job at its first attempt", jobs, err)
+}
+
+// A settle that races another transaction is sent again, as a fetch is: otherwise a job
+// whose handler succeeded stays running until its lease runs out, and runs again.
+func TestSettleRetriesARace(t *testing.T) {
+	t.Parallel()
+	skipOnYugabyte(t, "has no constraint triggers")
+	for name, tc := range map[string]struct {
+		settle func(context.Context, *Client, Lease) error
+		want   State
+	}{
+		"complete": {func(ctx context.Context, c *Client, l Lease) error { return c.Complete(ctx, l, nil) }, StateCompleted},
+		"fail": {func(ctx context.Context, c *Client, l Lease) error {
+			return c.Fail(ctx, l, Failure{Error: json.RawMessage(`"no"`), RetryAfter: time.Hour})
+		}, StateScheduled},
+		"release": {func(ctx context.Context, c *Client, l Lease) error { return c.Release(ctx, l, time.Hour) }, StateScheduled},
+		"cancel":  {func(ctx context.Context, c *Client, l Lease) error { return c.Cancel(ctx, l, nil) }, StateCancelled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, _ := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{})
+			sent := send(t, c, "q", 1)
+			jobs, err := c.Fetch(ctx, "q", 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("fetched %d jobs, err %v", len(jobs), err)
+			}
+			raceAtCommit(t, c, 2)
+			if err := tc.settle(ctx, c, jobs[0].Lease()); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			j, err := c.GetJob(ctx, sent.ID)
+			if err != nil || j.State != tc.want {
+				t.Fatalf("job %+v, err %v; want %s", j, err, tc.want)
+			}
+		})
 	}
 }
