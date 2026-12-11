@@ -489,7 +489,10 @@ type attempt struct {
 	beating   bool
 	renewAt   time.Time
 	expiresAt time.Time
-	progress  json.RawMessage
+	// expiry fires at expiresAt, so a lease that runs out is caught whatever the heartbeat
+	// is waiting on. Moving expiresAt re-arms it.
+	expiry   *time.Timer
+	progress json.RawMessage
 	// progressSent is when progress last went out with a heartbeat, or the attempt began.
 	progressSent time.Time
 	// pulled is set when SetProgress brings renewAt forward, so that a heartbeat already in
@@ -577,7 +580,9 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	}
 	w.mu.Lock()
 	w.running[a] = struct{}{}
+	a.expiry = time.AfterFunc(time.Until(a.expiresAt), func() { w.checkExpiry(a) })
 	w.mu.Unlock()
+	defer a.expiry.Stop()
 	w.poke()
 
 	started := time.Now()
@@ -671,6 +676,31 @@ func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, outp
 	}
 }
 
+// checkExpiry cancels the attempt if its lease has run out unrenewed, or waits for the
+// lease's renewed end.
+func (w *Worker) checkExpiry(a *attempt) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !a.beating {
+		return
+	}
+	if left := time.Until(a.expiresAt); left > 0 {
+		a.expiry.Reset(left)
+		return
+	}
+	a.expire(time.Now())
+}
+
+// expire stops renewing the attempt, whose lease ran out unrenewed, and cancels its
+// handler. A lease that ends with the attempt's time limit is not lost: the deadline cancels
+// the handler, which then fails the attempt. Worker.mu must be held.
+func (a *attempt) expire(now time.Time) {
+	a.beating = false
+	if a.deadline.IsZero() || now.Before(a.deadline) {
+		a.cancel(ErrLeaseLost)
+	}
+}
+
 func (w *Worker) poke() {
 	select {
 	case w.wake <- struct{}{}:
@@ -679,8 +709,9 @@ func (w *Worker) poke() {
 }
 
 // heartbeat renews leases a third of the way through, and cancels a handler whose lease
-// is lost or ran out unrenewed. Once any lease is due it renews every live one, so a
-// worker sends one heartbeat request a round however its jobs' ages differ.
+// is lost or ran out unrenewed; checkExpiry does the latter too while a call hangs. Once any
+// lease is due it renews every live one, so a worker sends one heartbeat request a round
+// however its jobs' ages differ.
 func (w *Worker) heartbeat(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -707,12 +738,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 				continue
 			}
 			if !now.Before(a.expiresAt) {
-				// A lease that ends with the attempt's time limit is not lost: the deadline
-				// cancels the handler, which then fails the attempt.
-				a.beating = false
-				if a.deadline.IsZero() || now.Before(a.deadline) {
-					a.cancel(ErrLeaseLost)
-				}
+				a.expire(now)
 				continue
 			}
 			live = append(live, a)
@@ -745,7 +771,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 
 		if due {
 			// A call outliving the first lease it carries is no use to that lease, and would
-			// hold up the expiry checks above.
+			// hold up renewing leases that start meanwhile.
 			callCtx, cancel := context.WithDeadline(ctx, expiry)
 			ext, err := w.t.Extend(callCtx, beats...)
 			cancel()
@@ -771,6 +797,7 @@ func (w *Worker) heartbeat(ctx context.Context) {
 					a.cancel(ErrLeaseLost)
 				default:
 					a.expiresAt = now.Add(ext[i].LeaseLeft)
+					a.expiry.Reset(time.Until(a.expiresAt))
 					if ext[i].DeadlineLeft > 0 {
 						a.deadline = earliest(a.deadline, now.Add(ext[i].DeadlineLeft))
 					}
