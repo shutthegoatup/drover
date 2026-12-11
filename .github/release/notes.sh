@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Prints the top of the release notes for a commit on main: the breaking changes (type!:)
-# merged since the last release, each with the "BREAKING CHANGE:" paragraph of its pull
-# request's description, and whether the schema changed. GitHub's generated list of pull
-# requests follows it. Reading descriptions needs gh and GH_TOKEN; without them only titles
-# are listed.
+# Usage: notes.sh [commit] [module directory]
+# Prints the top of a module's release notes for a commit on main: the breaking changes
+# (type!:) merged since its last release and touching it, each with the "BREAKING CHANGE:"
+# paragraph of its pull request's description, and, for the root module, whether the schema
+# changed. GitHub's generated list of pull requests follows it. Reading descriptions needs gh
+# and GH_TOKEN; without them only titles are listed.
 set -euo pipefail
 
 target=${1:-HEAD}
-semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+module=${2:-}
+source "$(dirname "$0")/module.sh"
 last=$(git tag --merged "$target" | grep -E "$semver" | sort -V | tail -n 1 || true)
 range=$target
 if [ -n "$last" ]; then
@@ -47,10 +49,10 @@ while IFS= read -r -d '' commit; do
   if [ -n "$detail" ]; then
     breaking+=$(sed 's/^/  /' <<<"$detail")$'\n'
   fi
-done < <(git log --first-parent --format='%s%n%b%x00' "$range")
+done < <(git log --first-parent --format='%s%n%b%x00' "$range" -- "${paths[@]}")
 
 schema=
-if [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
+if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
   schema='This release changes the schema. `Client.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
   known=$("$(dirname "$0")/known-versions.sh" "$last")
   while IFS= read -r file; do
