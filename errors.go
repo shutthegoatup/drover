@@ -84,19 +84,21 @@ const (
 	undefinedTable       = "42P01"
 	invalidSchemaName    = "3F000"
 	serializationFailure = "40001"
+	deadlockDetected     = "40P01"
 	internalError        = "XX000"
 	inFailedTransaction  = "25P02"
 	programLimitExceeded = "54000"
 )
 
 // raced reports a transaction that failed uncommitted because it raced another, so that
-// running it again may succeed. YugabyteDB reports some such races only at commit, as an
-// internal error.
+// running it again may succeed: a serialization failure, or a deadlock, as a settle that
+// locks a job and then its dependents can meet a send needing both. YugabyteDB reports
+// some races only at commit, as an internal error.
 func raced(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return false
 	}
-	return pgErr.Code == serializationFailure ||
+	return pgErr.Code == serializationFailure || pgErr.Code == deadlockDetected ||
 		pgErr.Code == internalError && strings.HasPrefix(pgErr.Message, "Commit of transaction that requires restart")
 }

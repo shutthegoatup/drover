@@ -45,8 +45,8 @@ type Config struct {
 	DepthCap int
 
 	// FetchRetries is how many times Fetch sends its claim again after it failed for racing
-	// another transaction, as YugabyteDB reports with SQLSTATE 40001 or, at commit, as an
-	// internal error. Complete, Fail, Release and Cancel retry as often. Each retry waits a
+	// another transaction: a deadlock, or a serialization failure, as YugabyteDB reports with
+	// SQLSTATE 40001 or, at commit, as an internal error. Complete, Fail, Release and Cancel retry as often. Each retry waits a
 	// random time first, up to 2ms doubling with each retry to at most 100ms. Nothing in a
 	// transaction the caller began is retried. Default 10. Negative: none.
 	FetchRetries int

@@ -85,7 +85,8 @@ func TestFetchRetriesARace(t *testing.T) {
 		{"a configured budget", 5, "40001", "raced", 5, 6, false},
 		{"retries turned off", -1, "40001", "raced", 1, 1, true},
 		{"another internal error", 0, "XX000", "something else", 1, 1, true},
-		{"another error", 0, "40P01", "deadlock", 1, 1, true},
+		{"deadlock", 0, "40P01", "deadlock", 1, 2, false},
+		{"another error", 0, "57014", "canceling statement", 1, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
