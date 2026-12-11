@@ -142,6 +142,17 @@ func scenario(t *testing.T, b backend, ids []uuid.UUID) []string {
 	}
 	record(sent...)
 
+	// A batch that sends a failed job's id again, beside a job needing it: the id is a
+	// duplicate, so the job needs the failed one, and is cancelled.
+	sent, err = b.SendMany(ctx,
+		msg("batch", drover.ID(ids[2])),
+		msg("batch", drover.ID(ids[11]), drover.DependsOn(ids[2])),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record(sent...)
+
 	for _, id := range ids {
 		j, err := b.GetJob(ctx, id)
 		if err != nil {

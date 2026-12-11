@@ -126,9 +126,8 @@ type Sent struct {
 	// ID is the job's id. For a duplicate it is the id of the job in the same queue that
 	// took its place: the one with the id sent, the one holding its key, or the waiting job
 	// a debounce replaced. It is the zero UUID if that job is gone, or finished and no longer
-	// holds the key, by the time drover looks, or if drover could not look: a debounce on
-	// an id already taken in the caller's transaction, or a lookup that failed after the
-	// send committed.
+	// holds the key, by the time drover looks, or if the lookup failed after the send
+	// committed.
 	ID uuid.UUID
 	// Duplicate reports that no new job was created.
 	Duplicate bool
@@ -486,7 +485,7 @@ func (c *Client) debounce(ctx context.Context, m prepared, trace []byte) (Sent, 
 		n := int32(o.maxAttempts)
 		maxAttempts = &n
 	}
-	r, err := c.queries.DebounceJob(ctx, c.conn(), dbsqlc.DebounceJobParams{
+	arg := dbsqlc.DebounceJobParams{
 		Queue:       m.queue,
 		Now:         c.clock(),
 		ID:          o.id,
@@ -498,14 +497,23 @@ func (c *Client) debounce(ctx context.Context, m prepared, trace []byte) (Sent, 
 		Absolute:    o.absolute,
 		RunAt:       o.runAt,
 		Delay:       o.delay,
-	})
+	}
+	var (
+		r   dbsqlc.DebounceJobRow
+		err error
+	)
+	if c.inCallersTx() {
+		// A taken id fails the insert, which would abort the caller's transaction.
+		err = c.inTx(ctx, func(tx templated) (err error) {
+			r, err = c.queries.DebounceJob(ctx, tx, arg)
+			return err
+		})
+	} else {
+		r, err = c.queries.DebounceJob(ctx, c.conn(), arg)
+	}
 	switch {
 	case pgCode(err) == uniqueViolation:
-		// The key's conflict is handled in SQL; this is a job with the same id. In the
-		// caller's transaction the error aborted it, so nothing more can be asked.
-		if _, inTx := c.db.(pgx.Tx); inTx {
-			return Sent{Duplicate: true}, nil
-		}
+		// The key's conflict is handled in SQL; this is a job with the same id.
 	case err != nil:
 		return Sent{}, err
 	case !r.QueueExists:
