@@ -323,6 +323,57 @@ func TestWorkerHungHeartbeat(t *testing.T) {
 	})
 }
 
+// twoLeases serves queue "short" from its own Memory, so that one worker holds leases of
+// different lengths, and its heartbeats never answer.
+type twoLeases struct {
+	hangingExtends
+	short *drovertest.Memory
+}
+
+func (x twoLeases) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
+	if queue == "short" {
+		return x.short.Fetch(ctx, queue, limit)
+	}
+	return x.hangingExtends.Fetch(ctx, queue, limit)
+}
+
+// A heartbeat stuck renewing one lease must not keep a job fetched meanwhile running past
+// its own, shorter lease.
+func TestWorkerHungHeartbeatCancelsLaterShorterLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		long := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 10 * time.Minute})
+		short := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
+		long.Add("long", 1)
+		w := drover.NewWorker(twoLeases{hangingExtends{long}, short}, quietConfig())
+		w.Handle("long", func(ctx context.Context, _ *drover.RawJob) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		type ran struct {
+			took  time.Duration
+			cause error
+		}
+		shortRan := make(chan ran, 1)
+		w.Handle("short", func(ctx context.Context, _ *drover.RawJob) error {
+			start := time.Now()
+			<-ctx.Done()
+			shortRan <- ran{time.Since(start), context.Cause(ctx)}
+			return ctx.Err()
+		})
+		stop := runWorker(t, w)
+		// The long lease's first renewal, a third of the way through, never answers.
+		time.Sleep(4 * time.Minute)
+		short.Add("short", 1)
+		got := <-shortRan
+		if !errors.Is(got.cause, drover.ErrLeaseLost) || got.took > 30*time.Second {
+			t.Errorf("short job cancelled after %v with %v, want ErrLeaseLost within its 30s lease", got.took, got.cause)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 // Jobs fetched at different times share one heartbeat call.
 func TestWorkerRenewsAllLeasesTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
