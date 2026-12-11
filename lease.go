@@ -29,7 +29,7 @@ import (
 // up to Config.FetchRetries times, unless it runs in the caller's transaction.
 func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error) {
 	if limit <= 0 || limit > math.MaxInt32 {
-		return nil, fmt.Errorf("drover: fetch limit %d out of range", limit)
+		return nil, invalidf("drover: fetch limit %d out of range", limit)
 	}
 	arg := dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)}
 	if id := WorkerID(ctx); id != "" {
@@ -91,7 +91,7 @@ func fetchOrder(a, b *RawJob) int {
 // checkJSON reports whether raw, unless empty, is valid JSON.
 func checkJSON(what string, raw json.RawMessage) error {
 	if len(raw) > 0 && !json.Valid(raw) {
-		return fmt.Errorf("drover: %s is not valid JSON", what)
+		return invalidf("drover: %s is not valid JSON", what)
 	}
 	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math"
 	"regexp"
@@ -78,7 +77,7 @@ const defaultSchema = "drover"
 
 func checkSchema(schema string) error {
 	if !identifier.MatchString(schema) || len(schema) > 63 {
-		return fmt.Errorf("drover: schema %q is not a lower-case SQL identifier", schema)
+		return invalidf("drover: schema %q is not a lower-case SQL identifier", schema)
 	}
 	return nil
 }
@@ -101,14 +100,14 @@ func New(db DB, cfg Config) (*Client, error) {
 		cfg.DepthCap = 10_000
 	}
 	if cfg.DepthCap < 0 || cfg.DepthCap > math.MaxInt32 {
-		return nil, fmt.Errorf("drover: DepthCap %d is out of range", cfg.DepthCap)
+		return nil, invalidf("drover: DepthCap %d is out of range", cfg.DepthCap)
 	}
 	if cfg.FetchRetries == 0 {
 		cfg.FetchRetries = 10
 	}
 	defaults, err := cfg.QueueDefaults.resolve(builtinQueueDefaults)
 	if err != nil {
-		return nil, fmt.Errorf("drover: QueueDefaults: %w", err)
+		return nil, invalidf("drover: QueueDefaults: %w", err)
 	}
 	return &Client{
 		db:           db,

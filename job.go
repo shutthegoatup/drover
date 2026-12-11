@@ -384,7 +384,7 @@ func (c *Client) ListJobs(ctx context.Context, queue string, state State, opts L
 		limit = 100
 	}
 	if limit < 0 || limit > math.MaxInt32 {
-		return nil, fmt.Errorf("drover: limit %d out of range", limit)
+		return nil, invalidf("drover: limit %d out of range", limit)
 	}
 	after := cursor{Priority: math.MaxInt32}
 	if opts.After != "" {
@@ -393,7 +393,7 @@ func (c *Client) ListJobs(ctx context.Context, queue string, state State, opts L
 			err = json.Unmarshal(raw, &after)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("drover: bad page cursor: %w", err)
+			return nil, invalidf("drover: bad page cursor: %w", err)
 		}
 	}
 	var (
@@ -419,7 +419,7 @@ func (c *Client) ListJobs(ctx context.Context, queue string, state State, opts L
 			Queue: queue, State: dbsqlc.JobState(state), AfterFinishedAt: after.At, AfterID: after.ID, Max: n,
 		})
 	default:
-		return nil, fmt.Errorf("drover: unknown state %q", state)
+		return nil, invalidf("drover: unknown state %q", state)
 	}
 	if err != nil {
 		return nil, err
