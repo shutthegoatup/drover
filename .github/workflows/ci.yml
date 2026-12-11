@@ -72,6 +72,23 @@ jobs:
           go -C internal/tooltest vet ./...
           go -C internal/tooltest mod tidy -diff
           go -C internal/tooltest test -count=1 ./...
+      # droverotel is tested against the drover release it requires, as its users build it.
+      - name: droverotel
+        run: |
+          test -z "$(gofmt -l droverotel)"
+          go -C droverotel vet ./...
+          go -C droverotel mod tidy -diff
+          go -C droverotel test -race -shuffle=on -cover ./...
+      # A root change that breaks droverotel still merges, since droverotel can only move to
+      # it once it is released, but it should not do so unnoticed.
+      - name: droverotel against drover at this commit
+        shell: bash
+        run: |
+          export GOWORK=$RUNNER_TEMP/go.work
+          go work init . ./droverotel
+          if ! { go -C droverotel vet ./... && go -C droverotel test ./...; }; then
+            echo "::warning::droverotel does not build or pass against drover at this commit: update it once this is released."
+          fi
 
   lint:
     runs-on: ubuntu-latest
@@ -86,6 +103,10 @@ jobs:
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          working-directory: droverotel
 
   vulnerabilities:
     runs-on: ubuntu-latest
@@ -98,6 +119,7 @@ jobs:
           # The newest patch release, with its security fixes, not a cached older one.
           check-latest: true
       - run: go run golang.org/x/vuln/cmd/govulncheck@"$GOVULNCHECK_VERSION" ./...
+      - run: go -C droverotel run golang.org/x/vuln/cmd/govulncheck@"$GOVULNCHECK_VERSION" ./...
 
   # Every merge to main that passes is released, versioned by .github/release/next-version.sh.
   # The release is created here, not by pushing a tag, because a tag pushed with this
@@ -122,29 +144,44 @@ jobs:
           go-version-file: go.mod
           # The newest patch release, with its security fixes, not a cached older one.
           check-latest: true
-      - name: publish the release
-        id: release
+      - name: publish the releases
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(.github/release/next-version.sh "$GITHUB_SHA")
-          # A title can understate a change: take gorelease's suggestion when it is higher.
-          if [ -n "$version" ]; then
-            last=$(git tag --merged "$GITHUB_SHA" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-            suggested=$(go run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" -base="$last" | sed -n 's/^Suggested version: //p')
-            version=$(printf '%s\n%s\n' "$version" "$suggested" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-          fi
-          if [ -z "$version" ]; then
-            version=$(git tag --points-at "$GITHUB_SHA" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
-            echo "Nothing to release: a release already contains this commit, or it changes only .github."
-          else
-            .github/release/notes.sh "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
-            gh release create "$version" --target "$GITHUB_SHA" --generate-notes --notes-file "$RUNNER_TEMP/notes.md"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: ask the module proxy to index the version
-        if: steps.release.outputs.version != ''
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
-        run: curl -fsS "https://proxy.golang.org/github.com/${GITHUB_REPOSITORY}/@v/${VERSION}.info"
+          # Asks the module proxy to index a release, such as droverotel/v1.2.3: version v1.2.3
+          # of module <repo>/droverotel.
+          index() {
+            curl -fsS "https://proxy.golang.org/github.com/${GITHUB_REPOSITORY}/${1%v*}@v/${1##*/}.info"
+          }
+          # The root module, then each module of its own that is published, tagged <dir>/vX.Y.Z.
+          for module in "" droverotel; do
+            prefix=${module:+$module/}
+            semver="^${prefix}v[0-9]+\.[0-9]+\.[0-9]+$"
+            version=$(.github/release/next-version.sh "$GITHUB_SHA" "$module")
+            if [ -z "$version" ]; then
+              echo "Nothing to release in ${module:-the root module}: a release already contains this commit, or nothing it publishes changed."
+              # A run again after the proxy failed asks it again.
+              version=$(git tag --points-at "$GITHUB_SHA" | grep -E "$semver" | sort -V | tail -n 1 || true)
+              if [ -n "$version" ]; then
+                index "$version"
+              fi
+              continue
+            fi
+            last=$(git tag --merged "$GITHUB_SHA" | grep -E "$semver" | sort -V | tail -n 1 || true)
+            # A title can understate a change: take gorelease's suggestion when it is higher.
+            suggested=$(go -C "${module:-.}" run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" ${last:+-base="${last#"$prefix"}"} | sed -n 's/^Suggested version: \(v[^ ]*\).*/\1/p')
+            version=$(printf '%s\n%s\n' "$version" "${suggested:+$prefix$suggested}" | grep -E "$semver" | sort -V | tail -n 1)
+            .github/release/notes.sh "$GITHUB_SHA" "$module" > "$RUNNER_TEMP/notes.md"
+            # Each module's notes start at its own last release, not whichever module released last.
+            flags=()
+            if [ -n "$last" ]; then
+              flags+=(--notes-start-tag "$last")
+            fi
+            if [ -n "$module" ]; then
+              # The repository's latest release stays the root module's.
+              flags+=(--latest=false)
+            fi
+            gh release create "$version" --target "$GITHUB_SHA" --generate-notes --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+            index "$version"
+          done

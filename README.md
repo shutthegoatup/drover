@@ -167,6 +167,35 @@ schedule: a job sent to run later stays scheduled.
 - `Client.Depth` measures a queue, and `Client.Health` says when each supervisor pass last
   ran. Alert when a pass has not run for several intervals.
 
+### OpenTelemetry
+
+`droverotel` is a module of its own, so drover does not bring OpenTelemetry to programs
+that don't use it:
+
+```sh
+go get github.com/shutthegoatup/drover/droverotel
+```
+
+```go
+otl, err := droverotel.New(droverotel.Config{}) // global providers and propagator
+c, err := drover.New(pool, drover.Config{Trace: otl.Trace})
+w := drover.NewWorker(c, otl.Worker(drover.WorkerConfig{}))
+```
+
+`Trace` stores the sender's trace context with each job. `Worker` installs a middleware
+that gives each attempt a consumer span, `process <queue>`. The span starts before every
+other middleware and ends after the job is settled, so the settle's queries join it. By
+default the span starts a trace of its own linked to the sender's, so a job that waits or
+retries for hours doesn't stretch the sender's trace; set `Config.ChildOfSender` to nest
+it under the sender instead. `Worker` also measures fetches, slot waits, heartbeats,
+attempts (`messaging.process.duration`, by queue and outcome) and supervisor passes,
+calling your own hooks as well as its own. A supervisor run on its own is measured by
+`otl.Supervisor(cfg)`.
+
+Over HTTP, wrap both ends with `otelhttp`, so each request is traced as well:
+`droverhttp.ClientConfig{HTTPClient: &http.Client{Transport: otelhttp.NewTransport(nil)}}`
+on the worker, and `otelhttp.NewHandler(droverhttp.NewHandler(...), "drover")` on the server.
+
 ## Migrations
 
 `Client.Migrate` creates or upgrades the schema, committing each step on its own, and is
@@ -236,6 +265,11 @@ fail). Each test migrates its own schema and drops it afterwards.
 ```sh
 DROVER_TEST_DATABASE_URL=postgres://postgres:test@localhost:5432/postgres go test -race ./...
 ```
+
+`droverotel` is a module of its own, built against the drover release its `go.mod` names,
+so `./...` above leaves it out: test it with `go -C droverotel test -race ./...`. Each
+module is released on its own, the root as `vX.Y.Z` and `droverotel` as
+`droverotel/vX.Y.Z`, when a merge changes it.
 
 The suite can run on YugabyteDB too, though CI does not: use `-parallel 1`, since schema
 changes conflict there when run at once. It skips the tests that read what YugabyteDB does
