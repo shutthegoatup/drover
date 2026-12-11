@@ -202,13 +202,13 @@ func queuesOf(r *http.Request, req any) []string {
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(r.Context().Err(), context.Canceled) {
-		return
-	}
 	var p *problem
 	switch {
-	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
-		writeProblem(w, http.StatusServiceUnavailable, wire.Overloaded, "the request ran out of time")
+	case r.Context().Err() != nil:
+		// Not overloaded, which tells a client the request was refused unseen: the backend may
+		// have acted on it, as a fetch that claimed jobs, so it must not be sent again blindly.
+		// A client gone by now reads nothing; one the host cut off still learns it failed.
+		writeProblem(w, http.StatusServiceUnavailable, wire.Internal, "the request was cut short: "+r.Context().Err().Error())
 	case errors.As(err, &p):
 		writeProblem(w, p.status, p.code, p.detail)
 	case errors.Is(err, drover.ErrInvalid):
