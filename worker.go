@@ -323,7 +323,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	fetchers.Wait()
 
-	err := w.drain(&handlers)
+	err := w.drain(base, &handlers)
 	stopBeats()
 	beats.Wait()
 	supervising.Wait()
@@ -332,7 +332,7 @@ func (w *Worker) Run(ctx context.Context) error {
 
 // drain waits for running handlers after shutdown, cancelling them once ShutdownTimeout
 // passes, and gives up on them StuckTimeout later.
-func (w *Worker) drain(handlers *sync.WaitGroup) error {
+func (w *Worker) drain(ctx context.Context, handlers *sync.WaitGroup) error {
 	done := make(chan struct{})
 	go func() {
 		handlers.Wait()
@@ -353,7 +353,7 @@ func (w *Worker) drain(handlers *sync.WaitGroup) error {
 	}
 	stuck := w.attempts()
 	for _, a := range stuck {
-		w.cfg.Logger.Error("drover: handler did not return", "queue", a.job.Queue, "job", a.job.ID)
+		w.cfg.Logger.ErrorContext(ctx, "drover: handler did not return", "queue", a.job.Queue, "job", a.job.ID)
 		if w.cfg.OnStuck != nil {
 			w.cfg.OnStuck(a.job)
 		}
@@ -429,7 +429,7 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 			w.cfg.Logger.ErrorContext(base, "drover: fetch returned more jobs than asked; releasing the rest",
 				"queue", r.queue, "asked", ask, "got", len(jobs))
 			for _, extra := range jobs[ask:] {
-				if err := w.t.Release(base, extra.Lease(), 0); err != nil {
+				if err := w.release(base, extra.Lease()); err != nil {
 					w.cfg.Logger.ErrorContext(base, "drover: releasing job", "queue", r.queue, "job", extra.ID, "error", err)
 				}
 			}
@@ -602,7 +602,10 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 		w.cfg.Logger.WarnContext(settleCtx, "drover: lease lost; not settling", "queue", job.Queue, "job", job.ID)
 	} else {
 		w.flushLog(settleCtx, a)
-		if outcome, settleErr = w.settle(settleCtx, job.Lease(), err, cause, output); settleErr != nil {
+		callCtx, cancel := context.WithTimeout(settleCtx, settleTimeout)
+		outcome, settleErr = w.settle(callCtx, job.Lease(), err, cause, output)
+		cancel()
+		if settleErr != nil {
 			w.cfg.Logger.ErrorContext(settleCtx, "drover: settling job", "queue", job.Queue, "job", job.ID, "error", settleErr)
 			if errors.Is(settleErr, ErrLeaseLost) {
 				outcome = OutcomeLeaseLost
@@ -632,6 +635,16 @@ func (w *Worker) call(ctx context.Context, r *registration, job *RawJob, seen *a
 		h = m(h)
 	}
 	return h(ctx, job)
+}
+
+// settleTimeout bounds one settle. A settle that hangs would hold its slot and, at shutdown,
+// keep Run from returning; the job's lease runs out and it is tried again regardless.
+const settleTimeout = 30 * time.Second
+
+func (w *Worker) release(ctx context.Context, lease Lease) error {
+	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
+	defer cancel()
+	return w.t.Release(ctx, lease, 0)
 }
 
 func (w *Worker) settle(ctx context.Context, lease Lease, err, cause error, output json.RawMessage) (Outcome, error) {
