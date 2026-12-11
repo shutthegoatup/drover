@@ -3,6 +3,15 @@
   "semanticCommits": "enabled",
   "ignorePaths": ["internal/previous/**"],
   "postUpdateOptions": ["gomodTidy"],
+  "packageRules": [
+    {
+      "description": "droverotel follows each drover release; merge once every check passes, not only those branch protection requires",
+      "matchFileNames": ["droverotel/go.mod"],
+      "matchPackageNames": ["github.com/shutthegoatup/drover"],
+      "automerge": true,
+      "platformAutomerge": false
+    }
+  ],
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests",
