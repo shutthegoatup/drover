@@ -15,7 +15,6 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
@@ -82,25 +81,6 @@ func (c *Client) retryRaces(ctx context.Context, op func() error) error {
 		err = again
 	}
 	return err
-}
-
-// inCallersTx reports whether the client's statements run in a transaction the caller
-// began: a pgx.Tx, or a connection on which the caller sent BEGIN. It must be asked before
-// a statement runs, as Fail's and Cancel's own transaction ends the caller's when it rolls
-// back.
-func (c *Client) inCallersTx() bool {
-	var conn *pgconn.PgConn
-	switch db := c.db.(type) {
-	case pgx.Tx:
-		return true
-	case interface{ PgConn() *pgconn.PgConn }:
-		conn = db.PgConn()
-	case interface{ Conn() *pgx.Conn }:
-		conn = db.Conn().PgConn()
-	default:
-		return false
-	}
-	return conn.TxStatus() != 'I'
 }
 
 const (
