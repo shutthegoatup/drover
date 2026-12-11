@@ -6,7 +6,7 @@
 // heartbeats, attempts and supervisor passes are measured too:
 //
 //	otl, err := droverotel.New(droverotel.Config{})
-//	client := drover.NewClient(pool, drover.Config{Trace: otl.Trace})
+//	client, err := drover.New(pool, drover.Config{Trace: otl.Trace})
 //	worker := drover.NewWorker(client, otl.Worker(drover.WorkerConfig{}))
 //
 // Spans and metrics follow OpenTelemetry's messaging conventions, with messaging.system.name

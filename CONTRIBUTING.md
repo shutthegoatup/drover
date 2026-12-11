@@ -51,3 +51,8 @@ the pull requests merged since the last release: `feat` makes a minor version, `
 one from v1 and a minor one before, and anything else a patch. The release's notes list
 those pull requests and say when the schema changed. To publish a prerelease, push its tag
 by hand, such as `v0.3.0-rc.1`.
+
+`droverotel` is a module of its own and is released the same way, tagged
+`droverotel/vX.Y.Z`. Each module's version counts only the pull requests that changed its
+files, so one that changes only `droverotel` doesn't release the root module. A pull
+request that changes both releases both, at the bump its title asks for.
