@@ -66,6 +66,19 @@ drover.Work(w, "thumbnails", func(ctx context.Context, j *drover.Job[Thumbnail])
 err := w.Run(ctx) // cancelling ctx drains
 ```
 
+`Concurrency` bounds one queue. `WorkerConfig.Concurrency` bounds the worker's queues
+together: a freed slot goes to the waiting queue running the fewest jobs for its `Weight`
+(default 1), so a queue with a backlog cannot keep a quieter one waiting behind it.
+
+```go
+w := drover.NewWorker(c, drover.WorkerConfig{Concurrency: 8})
+drover.Work(w, "thumbnails", thumbnail, drover.Concurrency(8), drover.Weight(3))
+drover.Work(w, "emails", email, drover.Concurrency(8)) // a quarter of 8 when both are busy
+```
+
+`FetchInfo.Waited`, in `WorkerConfig.Hooks.Fetched`, says how long each queue waited for a
+slot.
+
 ## Jobs that wait for other jobs
 
 A job sent with `DependsOn` waits, in state `pending`, until every job it names has

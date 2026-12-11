@@ -170,6 +170,51 @@ func TestRefusedLogCostsNoLease(t *testing.T) {
 	})
 }
 
+func TestWorkerConcurrencyIsSharedFairly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: time.Minute})
+		for i := range 10 {
+			m.Add("busy", i)
+		}
+		cfg := quietConfig()
+		cfg.Concurrency = 2
+		w := drover.NewWorker(m, cfg)
+		var running, peak atomic.Int32
+		quietStarted := make(chan time.Time, 1)
+		handler := func(ctx context.Context, j *drover.RawJob) error {
+			n := running.Add(1)
+			defer running.Add(-1)
+			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
+			if j.Queue == "quiet" {
+				quietStarted <- time.Now()
+			}
+			time.Sleep(10 * time.Second)
+			return nil
+		}
+		w.Handle("busy", handler, drover.Concurrency(10))
+		w.Handle("quiet", handler, drover.Concurrency(2))
+		start := time.Now()
+		stop := runWorker(t, w)
+		time.Sleep(time.Second)
+		m.Add("quiet", 0)
+
+		// Busy holds both slots with eight jobs still waiting, and could take more; quiet
+		// takes the first slot freed, rather than waiting behind them all.
+		at := <-quietStarted
+		if waited := at.Sub(start); waited > 11*time.Second {
+			t.Errorf("the quiet queue's job started after %v, behind the busy queue's backlog", waited)
+		}
+		time.Sleep(2 * time.Minute)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if peak.Load() != 2 {
+			t.Errorf("peak %d handlers, want the worker's 2", peak.Load())
+		}
+	})
+}
+
 func TestWorkerHeartbeats(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := drovertest.NewMemory(drovertest.MemoryConfig{Lease: 30 * time.Second})
