@@ -122,14 +122,14 @@ type QueueInfo struct {
 func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig) error {
 	switch name {
 	case "", ".", "..":
-		return fmt.Errorf("drover: invalid queue name %q", name)
+		return invalidf("drover: invalid queue name %q", name)
 	}
 	if cfg.DeadLetter == name {
-		return fmt.Errorf("drover: queue %q cannot be its own dead-letter queue", name)
+		return invalidf("drover: queue %q cannot be its own dead-letter queue", name)
 	}
 	cfg, err := cfg.resolve(c.defaults)
 	if err != nil {
-		return fmt.Errorf("drover: queue %q: %w", name, err)
+		return invalidf("drover: queue %q: %w", name, err)
 	}
 	if cfg.DeadLetter == name {
 		cfg.DeadLetter = ""

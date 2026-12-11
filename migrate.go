@@ -172,7 +172,7 @@ func (c *Client) MigrateTo(ctx context.Context, version int) error {
 		return err
 	}
 	if version < 0 || version > len(all) {
-		return fmt.Errorf("drover: no schema version %d: this drover knows 0 to %d", version, len(all))
+		return invalidf("drover: no schema version %d: this drover knows 0 to %d", version, len(all))
 	}
 	return c.migrate(ctx, version)
 }

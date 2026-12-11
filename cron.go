@@ -40,7 +40,7 @@ func parseCron(expression string) (*cronExpr, error) {
 		fields = append([]string{"0"}, fields...)
 	case 6:
 	default:
-		return nil, fmt.Errorf("drover: cron %q: want 5 or 6 fields", expression)
+		return nil, invalidf("drover: cron %q: want 5 or 6 fields", expression)
 	}
 	var c cronExpr
 	specs := []struct {
@@ -58,7 +58,7 @@ func parseCron(expression string) (*cronExpr, error) {
 	for i, s := range specs {
 		set, err := parseCronField(fields[i], s.min, s.max, s.names)
 		if err != nil {
-			return nil, fmt.Errorf("drover: cron %q: %w", expression, err)
+			return nil, invalidf("drover: cron %q: %w", expression, err)
 		}
 		*s.into = set
 	}
@@ -162,7 +162,7 @@ func (c *cronExpr) next(ref time.Time, loc *time.Location) (time.Time, error) {
 		t = c.nextWallClock(ref, loc, limit)
 	}
 	if t.IsZero() {
-		return t, fmt.Errorf("drover: cron has no time before %s", limit.UTC().Format(time.RFC3339))
+		return t, fmt.Errorf("no time before %s", limit.UTC().Format(time.RFC3339))
 	}
 	return t, nil
 }

@@ -3,7 +3,6 @@ package drover
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -49,10 +48,10 @@ func scheduleKey(name string) string { return "drover:schedule:" + name }
 // sends its jobs. A schedule keeps its next run unless its expression or zone changes.
 func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	if s.Name == "" || s.Queue == "" {
-		return errors.New("drover: a schedule needs a name and a queue")
+		return invalidf("drover: a schedule needs a name and a queue")
 	}
 	if s.MaxAttempts < 0 || s.MaxAttempts > math.MaxInt32 {
-		return fmt.Errorf("drover: schedule %q: MaxAttempts %d out of range", s.Name, s.MaxAttempts)
+		return invalidf("drover: schedule %q: MaxAttempts %d out of range", s.Name, s.MaxAttempts)
 	}
 	if s.TimeZone == "" {
 		s.TimeZone = "UTC"
@@ -63,14 +62,14 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	}
 	loc, err := time.LoadLocation(s.TimeZone)
 	if err != nil {
-		return fmt.Errorf("drover: schedule %q: %w", s.Name, err)
+		return invalidf("drover: schedule %q: %w", s.Name, err)
 	}
 	if _, err := expr.next(time.Now(), loc); err != nil {
-		return fmt.Errorf("drover: schedule %q: %w", s.Name, err)
+		return invalidf("drover: schedule %q: cron %q never fires: %w", s.Name, s.Cron, err)
 	}
 	data, err := encode(s.Data)
 	if err != nil {
-		return fmt.Errorf("drover: schedule %q: encoding data: %w", s.Name, err)
+		return invalidf("drover: schedule %q: encoding data: %w", s.Name, err)
 	}
 	var maxAttempts *int32
 	if s.MaxAttempts > 0 {

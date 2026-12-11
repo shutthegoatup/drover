@@ -79,7 +79,7 @@ func MigrationFiles(schema string, format MigrationFormat) ([]MigrationFile, err
 				Data: []byte(up + "\n---- create above / drop below ----\n\n" + down),
 			})
 		default:
-			return nil, fmt.Errorf("drover: unknown migration format %q; the formats are %s", format, formatList())
+			return nil, invalidf("drover: unknown migration format %q; the formats are %s", format, formatList())
 		}
 	}
 	return out, nil
