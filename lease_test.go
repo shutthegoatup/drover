@@ -694,3 +694,35 @@ func TestFetchUnknownQueue(t *testing.T) {
 		t.Fatalf("err = %v, want ErrQueueNotFound", err)
 	}
 }
+
+// A job can outlive its queue, as one claimed while DeleteQueue ran; its worker's Fail, or
+// the supervisor once its lease runs out, must still end it, as the other settles do.
+func TestFailOutlivesItsQueue(t *testing.T) {
+	t.Parallel()
+	for _, expire := range []bool{false, true} {
+		t.Run(map[bool]string{false: "fail", true: "expire"}[expire], func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, clock := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{MaxAttempts: 5})
+			sent := send(t, c, "q", 1)
+			jobs, err := c.Fetch(ctx, "q", 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("fetched %d jobs, err %v", len(jobs), err)
+			}
+			if _, err := pool(t).Exec(ctx, "DELETE FROM "+c.Schema()+".queue WHERE name = 'q'"); err != nil {
+				t.Fatal(err)
+			}
+			if expire {
+				clock.Advance(24 * time.Hour)
+				runOnce(t, NewSupervisor(c, SupervisorConfig{}))
+			} else if err := c.Fail(ctx, jobs[0].Lease(), Failure{}); err != nil {
+				t.Fatalf("fail: %v", err)
+			}
+			j, err := c.GetJob(ctx, sent.ID)
+			if err != nil || j.State != StateFailed {
+				t.Fatalf("job %+v, err %v; want failed for good", j, err)
+			}
+		})
+	}
+}

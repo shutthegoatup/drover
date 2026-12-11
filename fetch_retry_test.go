@@ -2,7 +2,9 @@ package drover
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -177,10 +179,10 @@ func TestFetchWaitsBeforeEachRetry(t *testing.T) {
 func TestFetchRetryWaitIsJitteredAndBounded(t *testing.T) {
 	t.Parallel()
 	for retry := range 12 {
-		limit := min(fetchRetryBase<<retry, fetchRetryCap)
+		limit := min(raceRetryBase<<retry, raceRetryCap)
 		var longest time.Duration
 		for range 1000 {
-			d := fetchRetryWait(retry)
+			d := raceRetryWait(retry)
 			if d < 0 || d > limit {
 				t.Fatalf("retry %d waited %v, want within [0, %v]", retry, d, limit)
 			}
@@ -231,12 +233,23 @@ func TestFetchRetriesARaceAtCommit(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	sent := send(t, c, "q", 1)
+	raceAtCommit(t, c, 2)
+	jobs, err := c.Fetch(ctx, "q", 1)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != sent.ID || jobs[0].Attempt != 1 {
+		t.Fatalf("fetched %+v, err %v; want the job at its first attempt", jobs, err)
+	}
+}
+
+// raceAtCommit makes the next commits of transactions that update a job fail as YugabyteDB
+// fails one that raced another, with a deferred trigger.
+func raceAtCommit(t *testing.T, c *Client, commits int) {
+	t.Helper()
 	schema := c.Schema()
 	for _, stmt := range []string{
 		"CREATE SEQUENCE " + schema + ".commits",
 		`CREATE FUNCTION ` + schema + `.race_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
-			IF nextval('` + schema + `.commits') <= 2 THEN
+			IF nextval('` + schema + `.commits') <= ` + strconv.Itoa(commits) + ` THEN
 				RAISE EXCEPTION USING ERRCODE = 'XX000',
 					MESSAGE = 'Commit of transaction that requires restart is not allowed';
 			END IF;
@@ -246,12 +259,106 @@ func TestFetchRetriesARaceAtCommit(t *testing.T) {
 		"CREATE CONSTRAINT TRIGGER race_at_commit AFTER UPDATE ON " + schema + ".job " +
 			"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".race_at_commit()",
 	} {
-		if _, err := pool(t).Exec(ctx, stmt); err != nil {
+		if _, err := pool(t).Exec(t.Context(), stmt); err != nil {
 			t.Fatal(err)
 		}
 	}
-	jobs, err := c.Fetch(ctx, "q", 1)
-	if err != nil || len(jobs) != 1 || jobs[0].ID != sent.ID || jobs[0].Attempt != 1 {
-		t.Fatalf("fetched %+v, err %v; want the job at its first attempt", jobs, err)
+}
+
+// A settle on a connection where the caller began a transaction by hand must not be sent
+// again: Fail and Cancel open their own transaction, whose rollback after the race ends the
+// caller's, so a retry would settle outside it.
+func TestSettleInHandBegunTransactionIsNotRetried(t *testing.T) {
+	t.Parallel()
+	for name, settle := range map[string]func(context.Context, *Client, Lease) error{
+		"complete": func(ctx context.Context, c *Client, l Lease) error { return c.Complete(ctx, l, nil) },
+		"fail":     func(ctx context.Context, c *Client, l Lease) error { return c.Fail(ctx, l, Failure{}) },
+		"release":  func(ctx context.Context, c *Client, l Lease) error { return c.Release(ctx, l, 0) },
+		"cancel":   func(ctx context.Context, c *Client, l Lease) error { return c.Cancel(ctx, l, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, _ := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{})
+			sent := send(t, c, "q", 1)
+			jobs, err := c.Fetch(ctx, "q", 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("fetched %d jobs, err %v", len(jobs), err)
+			}
+			schema := c.Schema()
+			for _, stmt := range []string{
+				"CREATE SEQUENCE " + schema + ".updates",
+				`CREATE FUNCTION ` + schema + `.race_once() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF nextval('` + schema + `.updates') = 1 THEN
+						RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'raced';
+					END IF;
+					RETURN NEW;
+				END
+				$$`,
+				"CREATE TRIGGER race_once BEFORE UPDATE ON " + schema + ".job FOR EACH ROW EXECUTE FUNCTION " + schema + ".race_once()",
+			} {
+				if _, err := pool(t).Exec(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			conn, err := pool(t).Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Release()
+			if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+				t.Fatal(err)
+			}
+			err = settle(ctx, c.With(conn), jobs[0].Lease())
+			if _, rbErr := conn.Exec(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+				t.Fatal(rbErr)
+			}
+			if pgCode(err) != "40001" {
+				t.Errorf("err = %v, want SQLSTATE 40001", err)
+			}
+			if j, err := c.GetJob(ctx, sent.ID); err != nil || j.State != StateRunning {
+				t.Errorf("job %+v, err %v; want it still running once the caller rolled back", j, err)
+			}
+		})
+	}
+}
+
+// A settle that races another transaction is sent again, as a fetch is: otherwise a job
+// whose handler succeeded stays running until its lease runs out, and runs again.
+func TestSettleRetriesARace(t *testing.T) {
+	t.Parallel()
+	skipOnYugabyte(t, "has no constraint triggers")
+	for name, tc := range map[string]struct {
+		settle func(context.Context, *Client, Lease) error
+		want   State
+	}{
+		"complete": {func(ctx context.Context, c *Client, l Lease) error { return c.Complete(ctx, l, nil) }, StateCompleted},
+		"fail": {func(ctx context.Context, c *Client, l Lease) error {
+			return c.Fail(ctx, l, Failure{Error: json.RawMessage(`"no"`), RetryAfter: time.Hour})
+		}, StateScheduled},
+		"release": {func(ctx context.Context, c *Client, l Lease) error { return c.Release(ctx, l, time.Hour) }, StateScheduled},
+		"cancel":  {func(ctx context.Context, c *Client, l Lease) error { return c.Cancel(ctx, l, nil) }, StateCancelled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, _ := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{})
+			sent := send(t, c, "q", 1)
+			jobs, err := c.Fetch(ctx, "q", 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("fetched %d jobs, err %v", len(jobs), err)
+			}
+			raceAtCommit(t, c, 2)
+			if err := tc.settle(ctx, c, jobs[0].Lease()); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			j, err := c.GetJob(ctx, sent.ID)
+			if err != nil || j.State != tc.want {
+				t.Fatalf("job %+v, err %v; want %s", j, err, tc.want)
+			}
+		})
 	}
 }

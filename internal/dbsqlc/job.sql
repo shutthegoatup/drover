@@ -437,7 +437,8 @@ target AS (
         i.error,
         i.dead_letter_id,
         q.dead_letter,
-        j.failures + 1 >= coalesce(j.max_attempts, q.max_attempts) AS exhausted,
+        -- A job whose queue is gone cannot be fetched again, so it fails for good.
+        q.name IS NULL OR j.failures + 1 >= coalesce(j.max_attempts, q.max_attempts) AS exhausted,
         CASE
             WHEN i.has_retry_after THEN i.retry_after
             WHEN q.retry_backoff THEN least(
@@ -449,7 +450,8 @@ target AS (
     FROM input AS i
     JOIN /* TEMPLATE: schema */job AS j
         ON j.id = i.id AND j.queue = i.queue AND j.attempt = i.attempt AND j.state = 'running'
-    JOIN /* TEMPLATE: schema */queue AS q ON q.name = j.queue
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = j.queue
     CROSS JOIN clock AS c
     WHERE NOT @expired_only::boolean OR j.lease_expires_at <= c.now
 ),

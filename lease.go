@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
@@ -27,7 +28,8 @@ import (
 // fetch from such queues outside a transaction or in a READ COMMITTED one.
 //
 // A fetch that races another transaction and fails, as it can on YugabyteDB, is sent again
-// up to Config.FetchRetries times, unless it runs in the caller's transaction.
+// up to Config.FetchRetries times, unless it runs in the caller's transaction. So is a
+// settle: Complete, Fail, Release or Cancel.
 func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error) {
 	if limit <= 0 || limit > math.MaxInt32 {
 		return nil, invalidf("drover: fetch limit %d out of range", limit)
@@ -36,24 +38,14 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	if id := WorkerID(ctx); id != "" {
 		arg.Worker = &id
 	}
-	gate, rows, err := c.claim(ctx, arg)
-	// Outside the caller's transaction the batch is its own, so a failed one claimed
-	// nothing and can be sent again. Inside it, the failure aborted the caller's: a pgx.Tx
-	// is not retried, and a connection on which the caller began one answers the resend
-	// with 25P02, leaving the race as the error to report.
-	if _, inTx := c.db.(pgx.Tx); !inTx {
-		for retry := range c.fetchRetries {
-			if !raced(err) || !sleep(ctx, c.retryWait(retry)) {
-				break
-			}
-			var again error
-			gate, rows, again = c.claim(ctx, arg)
-			if pgCode(again) == inFailedTransaction {
-				break
-			}
-			err = again
-		}
-	}
+	var (
+		gate dbsqlc.GateQueueRow
+		rows []dbsqlc.Job
+	)
+	err := c.retryRaces(ctx, func() (err error) {
+		gate, rows, err = c.claim(ctx, arg)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -68,17 +60,61 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	return jobs, nil
 }
 
+// retryRaces runs op, and again up to Config.FetchRetries times while it fails for racing
+// another transaction. Outside the caller's transaction a failed op changed nothing and can
+// run again. Inside it, the failure aborted the caller's, so it is not retried. A DB that
+// does not say whether it is in a transaction is retried, and if the caller had begun one
+// the rerun answers 25P02, leaving the race as the error to report.
+func (c *Client) retryRaces(ctx context.Context, op func() error) error {
+	inTx := c.inCallersTx()
+	err := op()
+	if inTx {
+		return err
+	}
+	for retry := range c.fetchRetries {
+		if !raced(err) || !sleep(ctx, c.retryWait(retry)) {
+			break
+		}
+		again := op()
+		if pgCode(again) == inFailedTransaction {
+			break
+		}
+		err = again
+	}
+	return err
+}
+
+// inCallersTx reports whether the client's statements run in a transaction the caller
+// began: a pgx.Tx, or a connection on which the caller sent BEGIN. It must be asked before
+// a statement runs, as Fail's and Cancel's own transaction ends the caller's when it rolls
+// back.
+func (c *Client) inCallersTx() bool {
+	var conn *pgconn.PgConn
+	switch db := c.db.(type) {
+	case pgx.Tx:
+		return true
+	case interface{ PgConn() *pgconn.PgConn }:
+		conn = db.PgConn()
+	case interface{ Conn() *pgx.Conn }:
+		conn = db.Conn().PgConn()
+	default:
+		return false
+	}
+	return conn.TxStatus() != 'I'
+}
+
 const (
-	fetchRetryBase = 2 * time.Millisecond
-	fetchRetryCap  = 100 * time.Millisecond
+	raceRetryBase = 2 * time.Millisecond
+	raceRetryCap  = 100 * time.Millisecond
 )
 
-// fetchRetryWait is how long a fetch waits before its retry'th retry: exponential backoff
-// with full jitter, so fetches that raced one another do not race again in lockstep.
-func fetchRetryWait(retry int) time.Duration {
-	limit := fetchRetryCap
+// raceRetryWait is how long to wait before the retry'th retry of a race: exponential
+// backoff with full jitter, so statements that raced one another do not race again in
+// lockstep.
+func raceRetryWait(retry int) time.Duration {
+	limit := raceRetryCap
 	if retry < 16 {
-		limit = min(fetchRetryBase<<retry, fetchRetryCap)
+		limit = min(raceRetryBase<<retry, raceRetryCap)
 	}
 	return rand.N(limit + 1)
 }
@@ -229,15 +265,19 @@ func (c *Client) Complete(ctx context.Context, lease Lease, output json.RawMessa
 	if err := checkJSON("output", output); err != nil {
 		return err
 	}
-	var b pgx.Batch
-	dbsqlc.QueueComplete(&b, c.sql.rewrite, dbsqlc.CompleteJobParams{
-		Output: output, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	var n int64
+	err := c.retryRaces(ctx, func() (err error) {
+		var b pgx.Batch
+		dbsqlc.QueueComplete(&b, c.sql.rewrite, dbsqlc.CompleteJobParams{
+			Output: output, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+		})
+		br := c.db.SendBatch(ctx, &b)
+		n, err = dbsqlc.ReadComplete(br)
+		if closeErr := br.Close(); err == nil {
+			err = closeErr
+		}
+		return err
 	})
-	br := c.db.SendBatch(ctx, &b)
-	n, err := dbsqlc.ReadComplete(br)
-	if closeErr := br.Close(); err == nil {
-		err = closeErr
-	}
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeCompleted)
 }
 
@@ -292,22 +332,24 @@ func (c *Client) Fail(ctx context.Context, lease Lease, f Failure) error {
 		return err
 	}
 	var n int64
-	err := c.inTx(ctx, func(tx templated) error {
-		rows, err := c.queries.FailJobs(ctx, tx, dbsqlc.FailJobsParams{
-			Now:           c.clock(),
-			ID:            []uuid.UUID{lease.ID},
-			Queue:         []string{lease.Queue},
-			Attempt:       []int32{int32(lease.Attempt)},
-			Error:         [][]byte{f.Error},
-			RetryAfter:    []time.Duration{max(f.RetryAfter, 0)},
-			HasRetryAfter: []bool{f.RetryAfter > 0},
-			DeadLetterID:  []uuid.UUID{uuid.NewV7()},
+	err := c.retryRaces(ctx, func() error {
+		return c.inTx(ctx, func(tx templated) error {
+			rows, err := c.queries.FailJobs(ctx, tx, dbsqlc.FailJobsParams{
+				Now:           c.clock(),
+				ID:            []uuid.UUID{lease.ID},
+				Queue:         []string{lease.Queue},
+				Attempt:       []int32{int32(lease.Attempt)},
+				Error:         [][]byte{f.Error},
+				RetryAfter:    []time.Duration{max(f.RetryAfter, 0)},
+				HasRetryAfter: []bool{f.RetryAfter > 0},
+				DeadLetterID:  []uuid.UUID{uuid.NewV7()},
+			})
+			n = int64(len(rows))
+			if err != nil || n == 0 || rows[0].State != dbsqlc.JobStateFailed {
+				return err
+			}
+			return c.releaseDependents(ctx, tx, []uuid.UUID{lease.ID})
 		})
-		n = int64(len(rows))
-		if err != nil || n == 0 || rows[0].State != dbsqlc.JobStateFailed {
-			return err
-		}
-		return c.releaseDependents(ctx, tx, []uuid.UUID{lease.ID})
 	})
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeFailed)
 }
@@ -315,8 +357,12 @@ func (c *Client) Fail(ctx context.Context, lease Lease, f Failure) error {
 // Release gives the job back unfinished, ready again after delay. The attempt does not
 // count against the job's retries.
 func (c *Client) Release(ctx context.Context, lease Lease, delay time.Duration) error {
-	n, err := c.queries.ReleaseJob(ctx, c.conn(), dbsqlc.ReleaseJobParams{
-		Delay: max(delay, 0), ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	var n int64
+	err := c.retryRaces(ctx, func() (err error) {
+		n, err = c.queries.ReleaseJob(ctx, c.conn(), dbsqlc.ReleaseJobParams{
+			Delay: max(delay, 0), ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+		})
+		return err
 	})
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeReleased)
 }
@@ -328,22 +374,25 @@ func (c *Client) Cancel(ctx context.Context, lease Lease, reason json.RawMessage
 		return err
 	}
 	var n int64
-	err := c.inTx(ctx, func(tx templated) error {
-		var err error
-		n, err = c.queries.CancelLease(ctx, tx, dbsqlc.CancelLeaseParams{
-			Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+	err := c.retryRaces(ctx, func() error {
+		return c.inTx(ctx, func(tx templated) error {
+			var err error
+			n, err = c.queries.CancelLease(ctx, tx, dbsqlc.CancelLeaseParams{
+				Error: reason, ID: lease.ID, Queue: lease.Queue, Attempt: int32(lease.Attempt), Now: c.clock(),
+			})
+			if err != nil || n == 0 {
+				return err
+			}
+			return c.releaseDependents(ctx, tx, []uuid.UUID{lease.ID})
 		})
-		if err != nil || n == 0 {
-			return err
-		}
-		return c.releaseDependents(ctx, tx, []uuid.UUID{lease.ID})
 	})
 	return c.settled(ctx, lease, n, err, dbsqlc.AttemptOutcomeCancelled)
 }
 
 // settled finishes a settle that changed n rows. When it changed none, the settle still
 // succeeds if the same attempt already ended with the same outcome: a retried request whose
-// first answer was lost.
+// first answer was lost. Only the latest attempt's outcome is kept, so a retry after the job
+// was claimed again, or deleted, gets ErrLeaseLost.
 func (c *Client) settled(ctx context.Context, lease Lease, n int64, err error, want dbsqlc.AttemptOutcome) error {
 	if err != nil || n > 0 {
 		return err
