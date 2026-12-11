@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"runtime/debug"
 	"slices"
@@ -58,14 +59,18 @@ type WorkerConfig struct {
 	PollIntervalMax time.Duration
 
 	// ShutdownTimeout is how long running handlers may finish once Run's context is done,
-	// before their contexts are cancelled with cause ErrShutdown. Default 30s.
+	// before their contexts are cancelled with cause ErrShutdown. A job that a fetch still in
+	// flight delivers after then is given back without running: neither its handler nor
+	// Middleware sees it, and Hooks.Settled reports it released with HandlerErr
+	// ErrShutdown. Default 30s.
 	ShutdownTimeout time.Duration
 
 	// FetchTimeout bounds one fetch. Default 30s.
 	FetchTimeout time.Duration
 
 	// StuckTimeout is how long a cancelled handler may take to return before Run gives up
-	// on it and reports it to OnStuck. Default 10s.
+	// on it and reports it to OnStuck. Run then still waits for the jobs whose handlers did
+	// return to be settled, within the time limits each settle has. Default 10s.
 	StuckTimeout time.Duration
 
 	// OnStuck is called for each handler that did not return after cancellation, with Run's
@@ -182,7 +187,10 @@ type Worker struct {
 
 	mu      sync.Mutex
 	running map[*attempt]struct{}
-	wake    chan struct{}
+	// settling holds the attempts whose handlers returned, until they are settled; each
+	// channel closes then.
+	settling map[*attempt]chan struct{}
+	wake     chan struct{}
 }
 
 type registration struct {
@@ -241,10 +249,11 @@ func NewWorker(t Transport, cfg WorkerConfig) *Worker {
 		cfg.ID = defaultWorkerID()
 	}
 	return &Worker{
-		t:       t,
-		cfg:     cfg,
-		running: map[*attempt]struct{}{},
-		wake:    make(chan struct{}, 1),
+		t:        t,
+		cfg:      cfg,
+		running:  map[*attempt]struct{}{},
+		settling: map[*attempt]chan struct{}{},
+		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -285,7 +294,8 @@ func Work[T any](w *Worker, queue string, h func(ctx context.Context, job *Job[T
 
 // Run works the registered queues until ctx is done, then stops fetching, lets running
 // handlers finish for ShutdownTimeout, cancels the rest with cause ErrShutdown and gives
-// their jobs back. It returns an error only if a handler never returned.
+// their jobs back. It returns once every job it took is settled, except those whose handlers
+// never returned, and returns an error only if one did not, or a settle hung past its bound.
 func (w *Worker) Run(ctx context.Context) error {
 	if len(w.queues) == 0 {
 		return errors.New("drover: worker has no handlers")
@@ -316,22 +326,44 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.cfg.Concurrency > 0 {
 		w.slots = newSlots(w.cfg.Concurrency)
 	}
+	// Every handler's context derives from work, so that cancelling it at ShutdownTimeout
+	// reaches handlers that are only starting, and those a fetch delivers later.
+	work, cancelWork := context.WithCancelCause(base)
+	defer cancelWork(nil)
+	returned := make(chan struct{})
+	defer close(returned)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-returned:
+			return
+		}
+		timer := time.NewTimer(w.cfg.ShutdownTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancelWork(ErrShutdown)
+		case <-returned:
+		}
+	}()
+
 	var handlers, fetchers sync.WaitGroup
 	for _, r := range w.queues {
-		fetchers.Go(func() { w.fetchLoop(ctx, base, r, &handlers) })
+		fetchers.Go(func() { w.fetchLoop(ctx, base, work, r, &handlers) })
 	}
 	fetchers.Wait()
 
-	err := w.drain(base, &handlers)
+	err := w.drain(base, work, &handlers)
 	stopBeats()
 	beats.Wait()
 	supervising.Wait()
 	return err
 }
 
-// drain waits for running handlers after shutdown, cancelling them once ShutdownTimeout
-// passes, and gives up on them StuckTimeout later.
-func (w *Worker) drain(ctx context.Context, handlers *sync.WaitGroup) error {
+// drain waits for running handlers after shutdown, which work's cancellation at
+// ShutdownTimeout cuts short, and gives up on them StuckTimeout later. It still waits for the
+// jobs whose handlers returned to be settled.
+func (w *Worker) drain(ctx, work context.Context, handlers *sync.WaitGroup) error {
 	done := make(chan struct{})
 	go func() {
 		handlers.Wait()
@@ -340,16 +372,14 @@ func (w *Worker) drain(ctx context.Context, handlers *sync.WaitGroup) error {
 	select {
 	case <-done:
 		return nil
-	case <-time.After(w.cfg.ShutdownTimeout):
-	}
-	for _, a := range w.attempts() {
-		a.cancel(ErrShutdown)
+	case <-work.Done():
 	}
 	select {
 	case <-done:
 		return nil
 	case <-time.After(w.cfg.StuckTimeout):
 	}
+	var errs []error
 	stuck := w.attempts()
 	for _, a := range stuck {
 		w.cfg.Logger.ErrorContext(ctx, "drover: handler did not return", "queue", a.job.Queue, "job", a.job.ID)
@@ -357,7 +387,43 @@ func (w *Worker) drain(ctx context.Context, handlers *sync.WaitGroup) error {
 			w.cfg.OnStuck(ctx, a.job)
 		}
 	}
-	return fmt.Errorf("drover: %d handlers did not return", len(stuck))
+	if len(stuck) > 0 {
+		errs = append(errs, fmt.Errorf("drover: %d handlers did not return", len(stuck)))
+	}
+	if hung := w.awaitSettles(ctx, flushTimeout+settleTimeout); hung > 0 {
+		errs = append(errs, fmt.Errorf("drover: %d settles did not finish", hung))
+	}
+	return errors.Join(errs...)
+}
+
+// awaitSettles waits up to limit for the jobs whose handlers have returned to be settled,
+// each within its own bound unless a transport or Settled hook ignores it, and reports how
+// many were not.
+func (w *Worker) awaitSettles(ctx context.Context, limit time.Duration) int {
+	w.mu.Lock()
+	pending := make(map[*attempt]chan struct{}, len(w.settling))
+	maps.Copy(pending, w.settling)
+	w.mu.Unlock()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	for a, settled := range pending {
+		select {
+		case <-settled:
+			delete(pending, a)
+		case <-timer.C:
+			hung := 0
+			for a, settled := range pending {
+				select {
+				case <-settled:
+				default:
+					hung++
+					w.cfg.Logger.ErrorContext(ctx, "drover: settle did not finish", "queue", a.job.Queue, "job", a.job.ID)
+				}
+			}
+			return hung
+		}
+	}
+	return 0
 }
 
 func (w *Worker) attempts() []*attempt {
@@ -371,7 +437,7 @@ func (w *Worker) attempts() []*attempt {
 }
 
 // fetchLoop fetches the queue's jobs while it has free slots, until stop is done.
-func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *registration, handlers *sync.WaitGroup) {
+func (w *Worker) fetchLoop(stop, base, work context.Context, r *registration, handlers *sync.WaitGroup) {
 	finished := make(chan struct{}, r.concurrency)
 	free, empty := r.concurrency, 0
 	if w.slots != nil {
@@ -447,7 +513,7 @@ func (w *Worker) fetchLoop(stop context.Context, base context.Context, r *regist
 					}
 					finished <- struct{}{}
 				}()
-				w.work(base, r, job, sent)
+				w.work(work, r, job, sent)
 			})
 		}
 		if err == nil && len(jobs) > 0 {
@@ -588,18 +654,31 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	started := time.Now()
 	handlerCtx := context.WithValue(ctx, attemptKey{}, &attemptHandle{w, a, w.jobLogger(a)})
 	var seen atomic.Pointer[context.Context]
-	err := w.call(handlerCtx, r, job, &seen)
+	var err error
+	if cause := context.Cause(ctx); errors.Is(cause, ErrShutdown) {
+		err = cause
+	} else {
+		err = w.call(handlerCtx, r, job, &seen)
+	}
 	ran := time.Since(started)
 	if p := seen.Load(); p != nil {
 		handlerCtx = *p
 	}
 	settleCtx := context.WithoutCancel(handlerCtx)
 
+	settled := make(chan struct{})
 	w.mu.Lock()
 	delete(w.running, a)
+	w.settling[a] = settled
 	a.beating = false
 	output := a.output
 	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.settling, a)
+		w.mu.Unlock()
+		close(settled)
+	}()
 
 	cause := context.Cause(ctx)
 	outcome, settleErr := OutcomeLeaseLost, error(nil)
