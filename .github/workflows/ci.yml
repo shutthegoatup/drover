@@ -148,6 +148,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          # As in the PR workflow's api check: gorelease fetches earlier releases from GitHub.
+          GOPRIVATE: github.com/${{ github.repository }}
         run: |
           # Asks the module proxy to index a release, such as droverotel/v1.2.3: version v1.2.3
           # of module <repo>/droverotel. The proxy can answer "unknown revision" for a tag made a

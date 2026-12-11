@@ -46,6 +46,9 @@ jobs:
         shell: bash
         env:
           TITLE: ${{ github.event.pull_request.title }}
+          # gorelease compares with releases fetched straight from GitHub: the proxy and checksum
+          # database can take a while to learn of a release made moments ago.
+          GOPRIVATE: github.com/${{ github.repository }}
         run: |
           for module in "" droverotel; do
             prefix=${module:+$module/}
