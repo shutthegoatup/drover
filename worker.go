@@ -34,7 +34,8 @@ type Handler func(ctx context.Context, job *RawJob) error
 
 // Middleware wraps every handler of a worker, outermost first. The job is settled on the
 // context the handler received, without its cancellation or deadline, so what middleware puts
-// on that context, such as a trace span, reaches the settle and Hooks.Settled.
+// on that context, such as a trace span, reaches the settle and Hooks.Settled. If a middleware
+// returns without calling next, the job is settled on the context that middleware received.
 type Middleware func(Handler) Handler
 
 // WorkerConfig configures a Worker. The zero value is ready to use.
@@ -121,7 +122,7 @@ type WorkerHooks struct {
 
 	// Settled is called once per attempt, after its handler returned and the job was
 	// settled, on the context the job was settled on: the one its handler received, values
-	// from middleware included, without its cancellation or deadline.
+	// from middleware included, without its cancellation or deadline. See Middleware.
 	Settled func(context.Context, SettleInfo)
 }
 
@@ -701,22 +702,26 @@ func (w *Worker) work(base context.Context, r *registration, job *RawJob, sent t
 	}
 }
 
-// call runs the job's handler through the middleware, recording in seen the context the
-// handler received. Middleware may call the handler on another goroutine, or after call returns.
+// call runs the job's handler through the middleware, recording in seen the deepest context
+// passed on: the handler's, or the one given to a middleware that returned without calling
+// next. Middleware may call next on another goroutine, or after call returns.
 func (w *Worker) call(ctx context.Context, r *registration, job *RawJob, seen *atomic.Pointer[context.Context]) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("drover: handler panicked: %v\n%s", p, debug.Stack())
 		}
 	}()
-	h := func(ctx context.Context, job *RawJob) error {
-		if ctx != nil {
-			seen.Store(&ctx)
+	record := func(next Handler) Handler {
+		return func(ctx context.Context, job *RawJob) error {
+			if ctx != nil {
+				seen.Store(&ctx)
+			}
+			return next(ctx, job)
 		}
-		return r.handler(ctx, job)
 	}
+	h := record(r.handler)
 	for _, m := range slices.Backward(w.cfg.Middleware) {
-		h = m(h)
+		h = record(m(h))
 	}
 	return h(ctx, job)
 }

@@ -264,11 +264,12 @@ func TestWorkerKeepsItsOwnMiddlewareAndHooks(t *testing.T) {
 
 func TestSupervisorPassesAreMeasured(t *testing.T) {
 	s := newSetup(t, Config{})
-	var own bool
-	cfg := s.otl.Supervisor(drover.SupervisorConfig{OnPass: func(context.Context, drover.PassInfo) { own = true }})
+	own := 0
+	// Applied twice, as Worker does to a worker's supervisor config that was already measured.
+	cfg := s.otl.Supervisor(s.otl.Supervisor(drover.SupervisorConfig{OnPass: func(context.Context, drover.PassInfo) { own++ }}))
 	cfg.OnPass(t.Context(), drover.PassInfo{Pass: drover.PassExpire, Rows: 3, Took: time.Second})
-	if !own {
-		t.Error("own OnPass not called")
+	if own != 1 {
+		t.Errorf("own OnPass called %d times, want 1", own)
 	}
 	if n := sum(t, s.metrics, "drover.supervisor.pass.rows"); n != 3 {
 		t.Errorf("pass rows %d, want 3", n)
@@ -303,6 +304,9 @@ func TestWorkerAppliedTwiceTracesEachAttemptOnce(t *testing.T) {
 		dp := histogram(t, s.metrics, "messaging.process.duration")
 		if len(dp) != 1 || dp[0].Count != 1 {
 			t.Errorf("process durations %v, want one", dp)
+		}
+		if n := sum(t, s.metrics, "messaging.client.consumed.messages"); n != 1 {
+			t.Errorf("consumed messages %d, want 1", n)
 		}
 	})
 }

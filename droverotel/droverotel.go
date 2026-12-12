@@ -163,13 +163,19 @@ func (i *Instrumentation) Worker(cfg drover.WorkerConfig) drover.WorkerConfig {
 	cfg.Middleware = append([]drover.Middleware{i.middleware}, slices.Clone(cfg.Middleware)...)
 	fetched, beat, settled := cfg.Hooks.Fetched, cfg.Hooks.Heartbeat, cfg.Hooks.Settled
 	cfg.Hooks.Fetched = func(ctx context.Context, f drover.FetchInfo) {
-		i.fetched(ctx, f, limited)
+		ctx, first := i.mark(ctx)
+		if first {
+			i.fetched(ctx, f, limited)
+		}
 		if fetched != nil {
 			fetched(ctx, f)
 		}
 	}
 	cfg.Hooks.Heartbeat = func(ctx context.Context, h drover.HeartbeatInfo) {
-		i.beats.Record(ctx, h.Took.Seconds(), metric.WithAttributes(errorType(h.Err)...))
+		ctx, first := i.mark(ctx)
+		if first {
+			i.beats.Record(ctx, h.Took.Seconds(), metric.WithAttributes(errorType(h.Err)...))
+		}
 		if beat != nil {
 			beat(ctx, h)
 		}
@@ -190,9 +196,12 @@ func (i *Instrumentation) Worker(cfg drover.WorkerConfig) drover.WorkerConfig {
 func (i *Instrumentation) Supervisor(cfg drover.SupervisorConfig) drover.SupervisorConfig {
 	onPass := cfg.OnPass
 	cfg.OnPass = func(ctx context.Context, p drover.PassInfo) {
-		attrs := metric.WithAttributes(append(errorType(p.Err), attribute.String("drover.pass", string(p.Pass)))...)
-		i.passes.Record(ctx, p.Took.Seconds(), attrs)
-		i.passRows.Add(ctx, int64(p.Rows), attrs)
+		ctx, first := i.mark(ctx)
+		if first {
+			attrs := metric.WithAttributes(append(errorType(p.Err), attribute.String("drover.pass", string(p.Pass)))...)
+			i.passes.Record(ctx, p.Took.Seconds(), attrs)
+			i.passRows.Add(ctx, int64(p.Rows), attrs)
+		}
 		if onPass != nil {
 			onPass(ctx, p)
 		}
@@ -200,8 +209,17 @@ func (i *Instrumentation) Supervisor(cfg drover.SupervisorConfig) drover.Supervi
 	return cfg
 }
 
-// installed marks a handler's context as inside the instrumentation's middleware.
+// installed marks a context as inside the instrumentation's middleware or one of its hooks.
 type installed struct{ *Instrumentation }
+
+// mark reports whether ctx is not yet inside one of i's hooks, and returns it marked as
+// inside one. Worker applied twice wraps i's hooks in i's hooks, which must record once.
+func (i *Instrumentation) mark(ctx context.Context) (context.Context, bool) {
+	if ctx.Value(installed{i}) != nil {
+		return ctx, false
+	}
+	return context.WithValue(ctx, installed{i}, true), true
+}
 
 func (i *Instrumentation) middleware(next drover.Handler) drover.Handler {
 	return func(ctx context.Context, job *drover.RawJob) error {
@@ -270,7 +288,8 @@ func (i *Instrumentation) settled(ctx context.Context, s drover.SettleInfo) {
 	span, ok := i.spans[key]
 	delete(i.spans, key)
 	i.mu.Unlock()
-	// Without the attempt's span, Worker was applied twice and another hook settles it.
+	// No span means another hook of Worker applied twice settles it, or the job was given
+	// back at shutdown without running, which is not an attempt to measure.
 	if !ok {
 		return
 	}
