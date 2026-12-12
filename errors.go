@@ -81,8 +81,6 @@ func pgCode(err error) string {
 const (
 	uniqueViolation      = "23505"
 	foreignKeyViolation  = "23503"
-	undefinedTable       = "42P01"
-	invalidSchemaName    = "3F000"
 	serializationFailure = "40001"
 	deadlockDetected     = "40P01"
 	internalError        = "XX000"

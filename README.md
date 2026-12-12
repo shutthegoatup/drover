@@ -209,8 +209,9 @@ out in its format and add the directory to your deploy:
 go run github.com/shutthegoatup/drover/cmd/drover-migrations@latest -format goose -out db/drover
 ```
 
-The formats are `goose`, `golang-migrate` (which Atlas imports too) and `tern`; CI applies
-each with the tool itself and checks it makes the schema `Migrate` makes. Point the tool at
+The formats are `goose`, `golang-migrate` and `tern`; CI applies each with the tool itself
+and checks it makes the schema `Migrate` makes. Atlas can import the `golang-migrate` files,
+though CI does not run Atlas. Point the tool at
 a version table of its own, in a schema other than drover's, since the files number drover's
 versions from 1. Run the command again after upgrading drover; it replaces the drover files
 it wrote before. `drover.MigrationFiles` does the same from Go, and `Client.Migrations`
@@ -231,6 +232,13 @@ behind, gets `ErrSchemaVersion` from `Migrate` instead of failing as it runs; th
 notes say when a migration leaves older versions behind, and to stop them first. v0.2.0 and
 earlier refuse any newer schema, so the release that brings this guarantee is such a
 migration itself.
+
+Some steps alter the `job` table, which waits for every open transaction that has touched
+it, and every query on `job` then queues behind the step. Sending jobs inside your own
+transactions makes such waits likely, so run `Migrate` on a connection with a
+`lock_timeout` (`options=-c lock_timeout=5s` in its URL), or set one before the files run,
+and retry when it fails. Step 4 also builds an index while it holds that lock, so on a large
+table reads wait for the build too; its file says how to build the index concurrently instead.
 
 ## What to expect
 

@@ -53,7 +53,7 @@ done < <(git log --first-parent --format='%s%n%b%x00' "$range" -- "${paths[@]}")
 if [ -z "$module" ] && [ "$bump" != breaking ] && [ "$range" != "$target" ]; then
   known=$("$(dirname "$0")/known-versions.sh" "${range%%..*}")
   while IFS= read -r file; do
-    first=$(git show "$target:$file" | sed -n 1p)
+    first=$(git show "$target:$file" | sed -n 1p | tr -d '\r')
     if [[ $first =~ ^--\ drover:requires\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt "$known" ]; then
       bump=breaking
     fi
