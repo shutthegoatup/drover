@@ -106,8 +106,9 @@ func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
 }
 
 // awaitLockWait returns once a session that holds or awaits a lock on one of the client's
-// schema's tables is waiting on a lock. It watches on a connection of its own: the sessions it waits for hold
-// pool connections until it returns, and on a small pool they can hold them all.
+// schema's tables is waiting on a lock. It watches on a connection of its own: the sessions
+// it waits for hold pool connections until it returns, and on a small pool they can hold
+// them all.
 func awaitLockWait(t testing.TB, c *Client) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
