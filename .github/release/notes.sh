@@ -58,7 +58,7 @@ if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" --
   schema='This release changes the schema. `Client.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
   known=$("$(dirname "$0")/known-versions.sh" "$last")
   while IFS= read -r file; do
-    first=$(git show "$target:$file" | sed -n 1p)
+    first=$(git show "$target:$file" | sed -n 1p | tr -d '\r')
     if [[ ! $first =~ ^--\ drover:requires\ ([0-9]+)$ ]]; then
       continue
     fi

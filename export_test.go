@@ -95,6 +95,17 @@ func TestCheckSchema(t *testing.T) {
 	if err := c.CheckSchema(t.Context()); !errors.Is(err, ErrSchemaBehind) {
 		t.Fatalf("CheckSchema with no schema: err = %v, want ErrSchemaBehind", err)
 	}
+	tx, err := pool(t).Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := c.With(tx).CheckSchema(t.Context()); !errors.Is(err, ErrSchemaBehind) {
+		t.Fatalf("CheckSchema with no schema, in a transaction: err = %v, want ErrSchemaBehind", err)
+	}
+	if _, err := tx.Exec(t.Context(), "SELECT 1"); err != nil {
+		t.Fatalf("CheckSchema aborted the caller's transaction: %v", err)
+	}
 	if err := c.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}

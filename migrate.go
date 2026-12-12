@@ -73,7 +73,7 @@ func parseRequires(up string, version int) (int, error) {
 		return 0, nil
 	}
 	n, err := strconv.Atoi(arg)
-	if err != nil || n < 1 || n > version {
+	if strings.Trim(arg, "0123456789") != "" || err != nil || n < 1 || n > version {
 		return 0, fmt.Errorf("%q must name a version from 1 to %d", first, version)
 	}
 	return n, nil
@@ -144,8 +144,8 @@ func migrationSteps(schemaName string, sql *schemaSQL) ([]Migration, error) {
 }
 
 // errMigrateInTx refuses to migrate on a client bound to a transaction: every step must
-// commit before the next, which may use what it added. Only a pgx.Tx is recognised; a
-// wrapper around one, or a connection on which BEGIN was run by hand, is not.
+// commit before the next, which may use what it added. A pgx.Tx and a connection on which
+// BEGIN was run by hand are recognised; a wrapper around either is not.
 var errMigrateInTx = errors.New("drover: Migrate and MigrateTo commit each step, so they cannot run on a client bound to a transaction")
 
 // Migrate creates or upgrades drover's schema. Racing calls are safe: one migrates and the
@@ -180,7 +180,7 @@ func (c *Client) MigrateTo(ctx context.Context, version int) error {
 // migrate moves the schema one step at a time towards target, or the latest version this
 // drover knows if target is negative.
 func (c *Client) migrate(ctx context.Context, target int) error {
-	if _, ok := c.db.(pgx.Tx); ok {
+	if c.inCallersTx() {
 		return errMigrateInTx
 	}
 	all, err := migrations()
@@ -261,8 +261,13 @@ func (c *Client) newerSchema(ctx context.Context, tx templated, schema string, c
 		return fmt.Errorf("drover: migrate: %w", err)
 	}
 	if target >= 0 || requires > known {
+		// MigrateTo must know the current version to step down from it; Migrate only what it requires.
+		need := requires
+		if target >= 0 {
+			need = current
+		}
 		return fmt.Errorf("%w: schema %q is at version %d and needs a drover that knows version %d; this one knows %d",
-			ErrSchemaVersion, c.schema, current, max(requires, current), known)
+			ErrSchemaVersion, c.schema, current, need, known)
 	}
 	c.logger.InfoContext(ctx, "drover: running against a schema a newer drover migrated",
 		"schema", c.schema, "version", current, "known", known)
@@ -286,12 +291,15 @@ func (c *Client) CheckSchema(ctx context.Context) error {
 	}
 	schema := pgx.Identifier{c.schema}.Sanitize()
 	var current, requires int
-	err = c.db.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM "+schema+".migration").Scan(&current)
-	if code := pgCode(err); code == undefinedTable || code == invalidSchemaName {
-		err, current = nil, 0
-	}
-	if err != nil {
+	// Probing with to_regclass, not by querying a missing table, keeps a caller's transaction alive.
+	var exists bool
+	if err := c.db.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", schema+".migration").Scan(&exists); err != nil {
 		return fmt.Errorf("drover: check schema: %w", err)
+	}
+	if exists {
+		if err := c.db.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM "+schema+".migration").Scan(&current); err != nil {
+			return fmt.Errorf("drover: check schema: %w", err)
+		}
 	}
 	if current < len(all) {
 		return fmt.Errorf("%w: schema %q is at version %d; this drover needs %d", ErrSchemaBehind, c.schema, current, len(all))

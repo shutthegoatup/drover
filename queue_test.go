@@ -3,6 +3,8 @@ package drover
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,8 +149,12 @@ func TestMigrate(t *testing.T) {
 	if _, err := p.Exec(ctx, "INSERT INTO "+c.Schema()+".migration (version) VALUES (1000)"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Migrate(ctx); !errors.Is(err, ErrSchemaVersion) {
+	err := c.Migrate(ctx)
+	if !errors.Is(err, ErrSchemaVersion) {
 		t.Fatalf("Migrate on a schema that requires a newer drover: err = %v, want ErrSchemaVersion", err)
+	}
+	if want := fmt.Sprintf("knows version %d;", known+1); !strings.Contains(err.Error(), want) {
+		t.Fatalf("Migrate's error %q does not name the version it requires, %q", err, want)
 	}
 }
 

@@ -154,6 +154,8 @@ func TestParseRequires(t *testing.T) {
 		{up: "-- drover:requiresX 2\n", wantErr: true},
 		{up: " -- drover:requires 2\n", wantErr: true},
 		{up: "-- drover:requires 2\r\nALTER TABLE x;", want: 2},
+		{up: "-- drover:requires +2\n", wantErr: true},
+		{up: "-- drover:requires 2 \n", wantErr: true},
 	} {
 		got, err := parseRequires(tc.up, 2)
 		if (err != nil) != tc.wantErr || got != tc.want {
@@ -175,6 +177,18 @@ func TestMigrateRefusesTransaction(t *testing.T) {
 	}
 	if err := c.With(tx).MigrateTo(t.Context(), 1); !errors.Is(err, errMigrateInTx) {
 		t.Fatalf("MigrateTo in a transaction: err = %v", err)
+	}
+	conn, err := pool(t).Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(t.Context(), "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(context.WithoutCancel(t.Context()), "ROLLBACK")
+	if err := c.With(conn).Migrate(t.Context()); !errors.Is(err, errMigrateInTx) {
+		t.Fatalf("Migrate on a hand-begun connection: err = %v", err)
 	}
 }
 
