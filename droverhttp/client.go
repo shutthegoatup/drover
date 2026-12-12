@@ -278,8 +278,6 @@ type Message struct {
 	Debounce      string
 	DependsOn     []uuid.UUID
 	AfterFinished []uuid.UUID
-	// Tags are drover.Tags. A server older than tags ignores them.
-	Tags []string
 	// Group, if set, is drover.Group. A server older than groups ignores it.
 	Group string
 }
@@ -328,7 +326,7 @@ func (c *Client) Send(ctx context.Context, msgs ...Message) ([]drover.Sent, erro
 			Queue: m.Queue, ID: id, Data: data, RunAt: m.RunAt, DelayMS: millis(m.Delay),
 			Priority: m.Priority, MaxAttempts: m.MaxAttempts, Debounce: m.Debounce,
 			Unique:    wire.Unique{Key: m.Unique.Key, Scope: wire.UniqueScope(m.Unique.Scope), PeriodMS: millis(m.Unique.Period)},
-			DependsOn: m.DependsOn, AfterFinished: m.AfterFinished, Tags: m.Tags, Group: m.Group,
+			DependsOn: m.DependsOn, AfterFinished: m.AfterFinished, Group: m.Group,
 		}
 	}
 	var tries int

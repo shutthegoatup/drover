@@ -169,8 +169,6 @@ func TestProtocol(t *testing.T, p Protocol) {
 			sendOne(x, `,"unique":{"key":"k","scope":"queued"},"debounce":"k"`),
 			sendOne(x, `,"unique":{"key":"k","scope":"period"}`),
 			sendOne(x, `,"max_attempts":0`),
-			sendOne(x, `,"tags":[""]`),
-			sendOne(x, `,"tags":["a","a"]`),
 			sendOne(x, `,"group":""`),
 			sendOne(x, fmt.Sprintf(`,"group":%q`, strings.Repeat("g", 129))),
 			cycle,
@@ -179,16 +177,17 @@ func TestProtocol(t *testing.T, p Protocol) {
 		}
 	})
 
-	t.Run("send with tags, fetched with them", func(t *testing.T) {
+	// Clients of 0.7.0 and 0.8.0 may still send tags, even ones those servers refused.
+	t.Run("send with tags, which are ignored", func(t *testing.T) {
 		id := uuid.NewV7()
-		c.call(t, "sendJobs", "POST", "/jobs", sendOne(id, `,"tags":["b","a"]`)).status(t, 200)
+		c.call(t, "sendJobs", "POST", "/jobs", sendOne(id, `,"tags":["a","a",""]`)).status(t, 200)
 		// Earlier subtests leave ready jobs behind.
 		resp := c.call(t, "fetchJobs", "POST", queue+"/fetch", `{"limit":100}`)
 		resp.status(t, 200)
 		for _, j := range resp.array(t, "jobs") {
 			if job := object(t, j); job["id"] == id.String() {
-				if tags, _ := json.Marshal(job["tags"]); string(tags) != `["b","a"]` {
-					t.Errorf("tags = %s, want those sent", tags)
+				if tags, ok := job["tags"]; ok {
+					t.Errorf("fetched job has tags %v", tags)
 				}
 				return
 			}

@@ -206,9 +206,6 @@ type Job struct {
 	Priority int     `json:"priority"`
 	Queue    string  `json:"queue"`
 
-	// Tags The job's tags, in the order sent. Servers before 0.7.0 leave it out.
-	Tags []string `json:"tags,omitempty,omitzero"`
-
 	// Trace Any JSON value.
 	Trace AnyJSON `json:"trace,omitzero"`
 }
@@ -262,7 +259,7 @@ type ReleaseRequest struct {
 	DelayMS Millis  `json:"delay_ms,omitempty,omitzero"`
 }
 
-// SendJob A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job.
+// SendJob A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job. A server ignores fields it does not know, such as tags, which servers 0.7.0 and 0.8.0 kept.
 type SendJob struct {
 	// AfterFinished Jobs that must finish, however they end, before this one is ready. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.
 	AfterFinished []uuid.UUID `json:"after_finished,omitempty,omitzero"`
@@ -270,7 +267,7 @@ type SendJob struct {
 	// Data Any JSON value.
 	Data AnyJSON `json:"data,omitzero"`
 
-	// Debounce A key: the send replaces the payload, priority, run time, tags and group of the queue's unclaimed job with the key, or adds a new one.
+	// Debounce A key: the send replaces the payload, priority, run time and group of the queue's unclaimed job with the key, or adds a new one.
 	Debounce string `json:"debounce,omitempty,omitzero"`
 	DelayMS  Millis `json:"delay_ms,omitempty,omitzero"`
 
@@ -292,9 +289,6 @@ type SendJob struct {
 
 	// RunAt When the job becomes ready.
 	RunAt time.Time `json:"run_at,omitempty,omitzero"`
-
-	// Tags Labels for the job, kept through its retries and on its dead-letter copy. A debounce replaces those of the job it replaces. Servers before 0.7.0 ignore them.
-	Tags []string `json:"tags,omitempty,omitzero"`
 
 	// Unique Makes the job a duplicate of another holding the key: one sent in the same period, one not yet claimed, or one not yet finished.
 	Unique Unique `json:"unique,omitempty,omitzero"`

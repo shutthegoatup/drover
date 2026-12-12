@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// rateLimitVersion is the schema version that brought rate limits.
+const rateLimitVersion = 14
+
 // refusesNewerSchemas lists the releases whose Migrate refuses any schema newer than they
 // know, released before the schema recorded which drovers it requires.
 var refusesNewerSchemas = map[string]bool{"v0.1.0": true, "v0.2.0": true}
@@ -72,8 +75,9 @@ func TestPreviousRelease(t *testing.T) {
 	// The old drover may refuse only a schema that a migration marked as requiring a newer
 	// drover than it is, or if it predates that marking and the schema is newer at all.
 	mayRefuse := requires > known || (refusesNewerSchemas[version] && knownVersions(t) > known)
-	if !mayRefuse {
-		// The old drover's fetches ignore a rate limit, and are not counted.
+	// A drover from before rate limits fetches past one, and its fetches are not counted.
+	rated := !mayRefuse && known < rateLimitVersion
+	if rated {
 		declare(t, c, "previous", QueueConfig{RateLimit: 1, RatePeriod: time.Hour})
 	}
 
@@ -107,6 +111,9 @@ func TestPreviousRelease(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantState(t, c, child, StateScheduled)
+		if !rated {
+			return
+		}
 		send(t, c, "previous", "rated")
 		send(t, c, "previous", "rated")
 		if jobs := fetch(t, c, "previous", 10); len(jobs) != 1 {

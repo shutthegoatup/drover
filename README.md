@@ -161,11 +161,6 @@ filter, a page at a time:
 n, err := c.RetryJobs(ctx, drover.JobFilter{Queue: "emails", States: []drover.State{drover.StateFailed}})
 ```
 
-A filter can also name a dedupe key, or tags: a job sent with `drover.Tags("import", "acme")`
-keeps them through its retries and on its copy in a dead-letter queue, and a `Schedule`'s
-`Tags` go on each job it sends. `ListJobs` does not filter by tag, since a tag no index
-covers would have it read past every job without it.
-
 ## Workers without a database connection
 
 `droverhttp` serves the lease protocol over HTTP and is a client of it, so the same worker
@@ -203,7 +198,7 @@ handlers, or pass it where your code sends jobs to see what it sent:
 ```go
 m := drovertest.NewMemory(drovertest.MemoryConfig{})
 sent, _ := m.Send(ctx, "emails", email, drover.UniqueWhileQueued(email.To))
-job := m.Job(sent.ID) // queue, payload, priority, key, tags, group, dependencies, state
+job := m.Job(sent.ID) // queue, payload, priority, key, group, dependencies, state
 ```
 
 It applies `Send` and `SendMany`'s options and refusals, dedupe keys and debounce, and

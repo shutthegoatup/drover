@@ -259,14 +259,14 @@ func TestScheduleMaxAttempts(t *testing.T) {
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{})
 	s := NewSupervisor(c, SupervisorConfig{})
-	if err := c.PutSchedule(t.Context(), Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: 2, Tags: []string{"cron", "s"}}); err != nil {
+	if err := c.PutSchedule(t.Context(), Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: 2}); err != nil {
 		t.Fatal(err)
 	}
 	runOnce(t, s)
 	clock.Advance(time.Minute)
 	runOnce(t, s)
-	if j := fetchOne(t, c, "q"); j.MaxAttempts != 2 || j.Key != "" || !slices.Equal(j.Tags, []string{"cron", "s"}) {
-		t.Fatalf("scheduled job: MaxAttempts %d, key %q, tags %q; want 2, none and the schedule's", j.MaxAttempts, j.Key, j.Tags)
+	if j := fetchOne(t, c, "q"); j.MaxAttempts != 2 || j.Key != "" {
+		t.Fatalf("scheduled job: MaxAttempts %d, key %q; want 2 and none", j.MaxAttempts, j.Key)
 	}
 }
 
@@ -320,7 +320,6 @@ func TestPutScheduleStoresEachOption(t *testing.T) {
 		func(s *Schedule) { s.RunOnStart = true },
 		func(s *Schedule) { s.MaxAttempts = 3 },
 		func(s *Schedule) { s.UniqueWhileUnfinished = true },
-		func(s *Schedule) { s.Tags = []string{"t"} },
 	} {
 		want := base
 		change(&want)
@@ -335,7 +334,7 @@ func TestPutScheduleStoresEachOption(t *testing.T) {
 		}
 		got := scheds[0]
 		if got.RunOnStart != want.RunOnStart || got.MaxAttempts != want.MaxAttempts ||
-			got.UniqueWhileUnfinished != want.UniqueWhileUnfinished || !slices.Equal(got.Tags, want.Tags) {
+			got.UniqueWhileUnfinished != want.UniqueWhileUnfinished {
 			t.Errorf("put %+v, stored %+v", want, got)
 		}
 	}
@@ -356,8 +355,6 @@ func TestPutScheduleRejects(t *testing.T) {
 		{"bad data", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Data: json.RawMessage(`{`)}},
 		{"negative max attempts", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: -1}},
 		{"priority out of range", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Priority: math.MaxInt32 + 1}},
-		{"empty tag", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Tags: []string{""}}},
-		{"tag given twice", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Tags: []string{"a", "a"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

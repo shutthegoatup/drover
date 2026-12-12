@@ -31,11 +31,11 @@ func TestPerformCompletes(t *testing.T) {
 			return err
 		}
 		return drover.SetOutput(ctx, map[string]string{"sent": j.Data.To})
-	}, email{To: "a@example.com"}, drover.Priority(2), drover.Tags("welcome"))
+	}, email{To: "a@example.com"}, drover.Priority(2))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Data.To != "a@example.com" || got.Priority != 2 || got.Attempt != 1 || got.AttemptedBy != "w1" || !slices.Equal(got.Tags, []string{"welcome"}) {
+	if got.Data.To != "a@example.com" || got.Priority != 2 || got.Attempt != 1 || got.AttemptedBy != "w1" {
 		t.Errorf("handler got %+v", got)
 	}
 	if p.Outcome != drover.OutcomeCompleted || p.Err != nil || string(p.Output) != `{"sent":"a@example.com"}` {
