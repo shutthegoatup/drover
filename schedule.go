@@ -56,6 +56,9 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	if s.TimeZone == "" {
 		s.TimeZone = "UTC"
 	}
+	if s.Priority < math.MinInt32 || s.Priority > math.MaxInt32 {
+		return invalidf("drover: schedule %q: priority %d out of range", s.Name, s.Priority)
+	}
 	expr, err := parseCron(s.Cron)
 	if err != nil {
 		return err
@@ -64,7 +67,11 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	if err != nil {
 		return invalidf("drover: schedule %q: %w", s.Name, err)
 	}
-	if _, err := expr.next(time.Now(), loc); err != nil {
+	ref := time.Now()
+	if now := c.clock(); now != nil {
+		ref = *now
+	}
+	if _, err := expr.next(ref, loc); err != nil {
 		return invalidf("drover: schedule %q: cron %q never fires: %w", s.Name, s.Cron, err)
 	}
 	data, err := encode(s.Data)

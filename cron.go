@@ -78,7 +78,7 @@ func parseCronField(raw string, min, max int, names map[string]int) (uint64, err
 		span, stepText, stepped := strings.Cut(part, "/")
 		step := 1
 		if stepped {
-			n, err := strconv.Atoi(stepText)
+			n, err := parseCronValue(stepText, nil)
 			if err != nil || n < 1 {
 				return 0, fmt.Errorf("invalid step in %q", part)
 			}
@@ -119,6 +119,9 @@ func parseCronField(raw string, min, max int, names map[string]int) (uint64, err
 func parseCronValue(s string, names map[string]int) (int, error) {
 	if n, ok := names[strings.ToLower(s)]; ok {
 		return n, nil
+	}
+	if strings.Trim(s, "0123456789") != "" {
+		return 0, fmt.Errorf("%q is not a number", s)
 	}
 	return strconv.Atoi(s)
 }
@@ -221,15 +224,28 @@ func (c *cronExpr) nextWallClock(ref time.Time, loc *time.Location, limit time.T
 	}
 }
 
-// wallClock is time.Date, except that a time clocks skip moves forward by the length of
-// the skip, where time.Date moves it back.
+// wallClock is time.Date, except that a time clocks skip moves forward by the length of the
+// skip and a time they repeat is its first instant. time.Date settles both by the offset
+// it guesses, which differs on either side of UTC.
 func wallClock(y int, m time.Month, d, h, mi, s int, loc *time.Location) time.Time {
 	t := time.Date(y, m, d, h, mi, s, 0, loc)
+	wall := time.Date(y, m, d, h, mi, s, 0, time.UTC)
+	start, _ := t.ZoneBounds()
 	if t.Hour() == h && t.Minute() == mi {
+		if start.IsZero() {
+			return t
+		}
+		_, prev := start.Add(-time.Second).Zone()
+		if earlier := wall.Add(-time.Duration(prev) * time.Second); earlier.Before(t) && earlier.In(loc).Hour() == h && earlier.In(loc).Minute() == mi {
+			return earlier
+		}
 		return t
 	}
-	_, before := t.Zone()
-	_, end := t.ZoneBounds()
-	_, after := end.Zone()
-	return t.Add(time.Duration(after-before) * time.Second)
+	// Read the skipped time with the offset in force before the skip.
+	before := t
+	if time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC).After(wall) {
+		before = start.Add(-time.Second)
+	}
+	_, offset := before.Zone()
+	return wall.Add(-time.Duration(offset) * time.Second)
 }
