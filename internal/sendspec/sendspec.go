@@ -25,7 +25,6 @@ type Message struct {
 	Period   time.Duration
 	Debounce bool
 	Deps     []Dep
-	Tags     []string
 	Group    string
 }
 

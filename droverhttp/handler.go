@@ -521,9 +521,6 @@ func sendOptions(j wire.SendJob) ([]drover.SendOption, error) {
 	if len(j.AfterFinished) > 0 {
 		opts = append(opts, drover.AfterFinished(j.AfterFinished...))
 	}
-	if len(j.Tags) > 0 {
-		opts = append(opts, drover.Tags(j.Tags...))
-	}
 	if j.Group != "" {
 		opts = append(opts, drover.Group(j.Group))
 	}

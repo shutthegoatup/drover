@@ -261,7 +261,7 @@ func testSend(t *testing.T, c *drover.Client) {
 	parent := uuid.NewV7()
 	runAt := time.Now().Add(time.Hour).Truncate(time.Millisecond)
 	sent, err := hc.Send(ctx,
-		droverhttp.Message{Queue: "send", ID: parent, Data: map[string]int{"n": 1}, Priority: 7, MaxAttempts: 3, Tags: []string{"x", "y"}, Group: "acme"},
+		droverhttp.Message{Queue: "send", ID: parent, Data: map[string]int{"n": 1}, Priority: 7, MaxAttempts: 3, Group: "acme"},
 		droverhttp.Message{Queue: "send", Data: json.RawMessage(`"child"`), RunAt: runAt, AfterFinished: []uuid.UUID{parent}},
 		droverhttp.Message{Queue: "send", Data: 3, Unique: droverhttp.Unique{Key: "k", Scope: droverhttp.ScopePeriod, Period: time.Hour}},
 	)
@@ -283,7 +283,7 @@ func testSend(t *testing.T, c *drover.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(p.Data) != `{"n": 1}` || p.Priority != 7 || p.MaxAttempts != 3 || !slices.Equal(p.Tags, []string{"x", "y"}) || p.Group != "acme" {
+	if string(p.Data) != `{"n": 1}` || p.Priority != 7 || p.MaxAttempts != 3 || p.Group != "acme" {
 		t.Errorf("parent = %+v", p)
 	}
 	child, err := c.GetJob(ctx, sent[1].ID)
@@ -311,19 +311,16 @@ func testSend(t *testing.T, c *drover.Client) {
 	if want := []drover.Sent{{ID: parent, Duplicate: true}, {ID: keyed.ID, Duplicate: true}}; !slices.Equal(again, want) {
 		t.Errorf("sending duplicates = %+v, want %+v", again, want)
 	}
-	d, err := hc.Send(ctx, droverhttp.Message{Queue: "send", Data: 1, Debounce: "d", Delay: time.Hour, Tags: []string{"old"}})
+	d, err := hc.Send(ctx, droverhttp.Message{Queue: "send", Data: 1, Debounce: "d", Delay: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d2, err := hc.Send(ctx, droverhttp.Message{Queue: "send", Data: 2, Debounce: "d", Delay: time.Hour, Tags: []string{"new"}})
+	d2, err := hc.Send(ctx, droverhttp.Message{Queue: "send", Data: 2, Debounce: "d", Delay: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d2[0] != (drover.Sent{ID: d[0].ID, Duplicate: true}) {
 		t.Errorf("debounce = %+v, want job %s replaced", d2, d[0].ID)
-	}
-	if j, err := c.GetJob(ctx, d[0].ID); err != nil || !slices.Equal(j.Tags, []string{"new"}) {
-		t.Errorf("debounced job's tags = %v, %v; want the newest send's", j.Tags, err)
 	}
 
 	if _, err := hc.Send(ctx, droverhttp.Message{Queue: "send", DependsOn: []uuid.UUID{uuid.NewV7()}}); !errors.Is(err, drover.ErrJobNotFound) {

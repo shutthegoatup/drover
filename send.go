@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -31,7 +30,6 @@ type sendOptions struct {
 	period      time.Duration
 	debounce    bool
 	deps        []dependency
-	tags        []string
 	group       string
 	grouped     bool
 }
@@ -73,48 +71,6 @@ func depend(ids []uuid.UUID, required bool) SendOption {
 			o.deps = append(o.deps, dependency{id, required})
 		}
 	}
-}
-
-// Tags labels the job with the tags, in the order given, for JobFilter to select it by. They
-// are kept through its retries and on its copy in a dead-letter queue, and a Debounce
-// replaces them with its own. Tags given in several options add up: a job may have up to 32,
-// each distinct and of 1 to 128 bytes of UTF-8 text.
-func Tags(tags ...string) SendOption {
-	return func(o *sendOptions) { o.tags = append(o.tags, tags...) }
-}
-
-const (
-	maxTags   = 32
-	maxTagLen = 128
-)
-
-// checkTags returns an error saying what is wrong with the tags, or nil.
-func checkTags(tags []string) error {
-	if len(tags) > maxTags {
-		return fmt.Errorf("%d tags, more than %d", len(tags), maxTags)
-	}
-	for i, t := range tags {
-		switch {
-		case t == "":
-			return errors.New("an empty tag")
-		case len(t) > maxTagLen:
-			return fmt.Errorf("tag %.20q... is longer than %d bytes", t, maxTagLen)
-		case !utf8.ValidString(t) || strings.ContainsRune(t, 0):
-			return fmt.Errorf("tag %q is not text Postgres can store", t)
-		case slices.Contains(tags[:i], t):
-			return fmt.Errorf("tag %q given twice", t)
-		}
-	}
-	return nil
-}
-
-// tagsJSON encodes tags as the JSON array InsertJobs takes, or nil for none.
-func tagsJSON(tags []string) []byte {
-	if len(tags) == 0 {
-		return nil
-	}
-	raw, _ := json.Marshal(tags)
-	return raw
 }
 
 // Group puts the job in a group, such as the tenant or account it works for, so that the
@@ -182,7 +138,7 @@ func UniqueWhileUnfinished(key string) SendOption {
 	return unique(key, dbsqlc.UniqueScopeUnfinished, 0, false)
 }
 
-// Debounce replaces the payload, priority, run time, tags and group of the job with the key that no
+// Debounce replaces the payload, priority, run time and group of the job with the key that no
 // worker has claimed yet, or sends a new one. Combined with After, the newest payload runs
 // once the sends stop for that long.
 func Debounce(key string) SendOption {
@@ -339,9 +295,6 @@ func message(msg Message) (prepared, error) {
 	case len(o.deps) > 0 && o.key != "":
 		return prepared{}, invalidf("drover: a job that depends on others cannot hold a dedupe key")
 	}
-	if err := checkTags(o.tags); err != nil {
-		return prepared{}, invalidf("drover: %w", err)
-	}
 	if o.grouped {
 		if err := checkGroup(o.group); err != nil {
 			return prepared{}, invalidf("drover: %w", err)
@@ -418,7 +371,6 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 		arg.UniqueScope = append(arg.UniqueScope, string(o.scope))
 		arg.UniquePeriod = append(arg.UniquePeriod, o.period)
 		arg.Trace = append(arg.Trace, trace)
-		arg.Tags = append(arg.Tags, tagsJSON(o.tags))
 		arg.GroupKey = append(arg.GroupKey, o.group)
 		for _, d := range o.deps {
 			arg.DepOrd = append(arg.DepOrd, int32(len(arg.DepOrd)))
@@ -525,7 +477,7 @@ func (c *Client) insertRows(ctx context.Context, db templated, arg dbsqlc.Insert
 		Now: arg.Now, ID: arg.ID, Queue: arg.Queue, Priority: arg.Priority, Data: arg.Data,
 		RunAt: arg.RunAt, Absolute: arg.Absolute, Delay: arg.Delay, MaxAttempts: arg.MaxAttempts,
 		Key: arg.Key, UniqueScope: arg.UniqueScope, UniquePeriod: arg.UniquePeriod, Trace: arg.Trace,
-		Tags: arg.Tags, GroupKey: arg.GroupKey,
+		GroupKey: arg.GroupKey,
 	})
 	out := make([]dbsqlc.InsertDependentJobsRow, len(rows))
 	for i, r := range rows {
@@ -578,7 +530,6 @@ func (c *Client) debounce(ctx context.Context, m prepared, trace []byte) (Sent, 
 		MaxAttempts: maxAttempts,
 		Key:         o.key,
 		Trace:       trace,
-		Tags:        o.tags,
 		GroupKey:    o.group,
 		Absolute:    o.absolute,
 		RunAt:       o.runAt,

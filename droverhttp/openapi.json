@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.8.0",
+    "version": "0.9.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -481,13 +481,6 @@
           "key": {
             "type": "string"
           },
-          "tags": {
-            "type": "array",
-            "description": "The job's tags, in the order sent. Servers before 0.7.0 leave it out.",
-            "items": {
-              "type": "string"
-            }
-          },
           "group": {
             "type": "string",
             "description": "The job's group, absent if it has none. Servers before 0.8.0 leave it out."
@@ -778,7 +771,7 @@
       },
       "SendJob": {
         "type": "object",
-        "description": "A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job.",
+        "description": "A job to send. run_at and delay_ms exclude each other, as do unique and debounce, and a job that depends on others holds no key. A job may depend on others sent with it, given their ids, but not on itself, directly or through them; nor on one in the send that holds a key. debounce is only for a send of one job. A server ignores fields it does not know, such as tags, which servers 0.7.0 and 0.8.0 kept.",
         "required": [
           "queue",
           "id"
@@ -808,18 +801,6 @@
             "maximum": 2147483647,
             "description": "Overrides the queue's."
           },
-          "tags": {
-            "type": "array",
-            "description": "Labels for the job, kept through its retries and on its dead-letter copy. A debounce replaces those of the job it replaces. Servers before 0.7.0 ignore them.",
-            "maxItems": 32,
-            "uniqueItems": true,
-            "items": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "description": "At most 128 bytes of UTF-8, which a tag of 128 characters may exceed."
-            }
-          },
           "group": {
             "type": "string",
             "minLength": 1,
@@ -840,7 +821,7 @@
           "debounce": {
             "type": "string",
             "minLength": 1,
-            "description": "A key: the send replaces the payload, priority, run time, tags and group of the queue's unclaimed job with the key, or adds a new one."
+            "description": "A key: the send replaces the payload, priority, run time and group of the queue's unclaimed job with the key, or adds a new one."
           },
           "depends_on": {
             "type": "array",

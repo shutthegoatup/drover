@@ -146,12 +146,12 @@ func (m *Memory) holder(queue, key string, slot time.Time) *drover.RawJob {
 	return nil
 }
 
-// debounce replaces the payload, tags and group of the job holding the key until it is
-// first claimed, or sends a new one. m.mu must be held.
+// debounce replaces the payload and group of the job holding the key until it is first
+// claimed, or sends a new one. m.mu must be held.
 func (m *Memory) debounce(msg sendspec.Message, now time.Time) drover.Sent {
 	if h := m.holder(msg.Queue, msg.Key, time.Time{}); h != nil {
 		if m.unique[h.ID].scope == "queued" {
-			h.Data, h.Priority, h.MaxAttempts, h.Tags, h.Group = msg.Data, msg.Priority, msg.MaxAttempts, msg.Tags, msg.Group
+			h.Data, h.Priority, h.MaxAttempts, h.Group = msg.Data, msg.Priority, msg.MaxAttempts, msg.Group
 			h.RunAt = runAt(msg, now)
 			h.State = readyAt(h.RunAt, now)
 		}
@@ -169,7 +169,7 @@ func (m *Memory) debounce(msg sendspec.Message, now time.Time) drover.Sent {
 func (m *Memory) insert(msg sendspec.Message, slot time.Time, now time.Time, batch map[uuid.UUID]bool) *drover.RawJob {
 	j := &drover.RawJob{
 		ID: msg.ID, Queue: msg.Queue, Data: msg.Data, Priority: msg.Priority,
-		MaxAttempts: msg.MaxAttempts, Key: msg.Key, Tags: msg.Tags, Group: msg.Group, RunAt: runAt(msg, now), CreatedAt: now,
+		MaxAttempts: msg.MaxAttempts, Key: msg.Key, Group: msg.Group, RunAt: runAt(msg, now), CreatedAt: now,
 	}
 	j.State = readyAt(j.RunAt, now)
 	var waits []sendspec.Dep

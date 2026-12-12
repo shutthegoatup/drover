@@ -1,0 +1,3 @@
+-- Changes nothing: it marks the first schema version whose drover no longer reads or writes
+-- the tags columns of job and schedule. A later migration drops them, opening with
+-- "-- drover:requires 15", so that the drovers which still read them refuse that schema.

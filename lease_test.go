@@ -258,7 +258,7 @@ func TestExhaustedJobGoesToDeadLetterQueue(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	declare(t, c, "dead", QueueConfig{})
 	declare(t, c, "q", QueueConfig{MaxAttempts: 1, DeadLetter: "dead"})
-	sent := send(t, c, "q", map[string]string{"photo": "a.jpg"}, Priority(4), Tags("photo", "upload"))
+	sent := send(t, c, "q", map[string]string{"photo": "a.jpg"}, Priority(4))
 	j := fetchOne(t, c, "q")
 	reason := json.RawMessage(`{"message":"corrupt"}`)
 	if err := c.Fail(t.Context(), j.Lease(), Failure{Error: reason}); err != nil {
@@ -273,7 +273,7 @@ func TestExhaustedJobGoesToDeadLetterQueue(t *testing.T) {
 	if d.Origin == nil || d.Origin.ID != sent.ID || d.Origin.Queue != "q" || string(d.Origin.Error) != `{"message": "corrupt"}` {
 		t.Fatalf("origin = %+v", d.Origin)
 	}
-	if string(d.Data) != `{"photo": "a.jpg"}` || d.Priority != 4 || !slices.Equal(d.Tags, []string{"photo", "upload"}) {
+	if string(d.Data) != `{"photo": "a.jpg"}` || d.Priority != 4 {
 		t.Fatalf("dead-letter job = %+v", d)
 	}
 	if d.ID.Compare(sent.ID) <= 0 {
