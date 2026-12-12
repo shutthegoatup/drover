@@ -136,7 +136,7 @@ func (q *Queries) DeleteQueueJobs(ctx context.Context, db DBTX, queue string) ([
 }
 
 const getQueue = `-- name: GetQueue :one
-SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history
+SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history, paused_at
 FROM /* TEMPLATE: schema */queue
 WHERE name = $1
 `
@@ -158,12 +158,13 @@ func (q *Queries) GetQueue(ctx context.Context, db DBTX, name string) (Queue, er
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.History,
+		&i.PausedAt,
 	)
 	return i, err
 }
 
 const listQueues = `-- name: ListQueues :many
-SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history
+SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history, paused_at
 FROM /* TEMPLATE: schema */queue
 WHERE name > $1
 ORDER BY name
@@ -198,6 +199,7 @@ func (q *Queries) ListQueues(ctx context.Context, db DBTX, arg ListQueuesParams)
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.History,
+			&i.PausedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -207,4 +209,38 @@ func (q *Queries) ListQueues(ctx context.Context, db DBTX, arg ListQueuesParams)
 		return nil, err
 	}
 	return items, nil
+}
+
+const pauseQueue = `-- name: PauseQueue :execrows
+UPDATE /* TEMPLATE: schema */queue
+SET paused_at = coalesce(paused_at, $1::timestamptz, statement_timestamp())
+WHERE name = $2
+`
+
+type PauseQueueParams struct {
+	Now  *time.Time
+	Name string
+}
+
+// Keeps the time of the first pause, so pausing again changes nothing.
+func (q *Queries) PauseQueue(ctx context.Context, db DBTX, arg PauseQueueParams) (int64, error) {
+	result, err := db.Exec(ctx, pauseQueue, arg.Now, arg.Name)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resumeQueue = `-- name: ResumeQueue :execrows
+UPDATE /* TEMPLATE: schema */queue
+SET paused_at = NULL
+WHERE name = $1
+`
+
+func (q *Queries) ResumeQueue(ctx context.Context, db DBTX, name string) (int64, error) {
+	result, err := db.Exec(ctx, resumeQueue, name)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

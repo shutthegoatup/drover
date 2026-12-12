@@ -104,6 +104,68 @@ func (q *Queries) CancelJob(ctx context.Context, db DBTX, arg CancelJobParams) (
 	return i, err
 }
 
+const cancelJobs = `-- name: CancelJobs :many
+WITH clock AS (
+    SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = ANY($1::uuid[])
+        AND p.state::text = ANY($3::text[])
+        AND p.state IN ('pending', 'scheduled', 'available', 'running')
+    ORDER BY p.id
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'cancelled', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'cancelled',
+    finished_at = c.now,
+    lease_expires_at = NULL,
+    waiting = 0
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = ANY($1::uuid[]) AND j.state IN ('pending', 'scheduled', 'available', 'running')
+RETURNING j.id
+`
+
+type CancelJobsParams struct {
+	ID     []uuid.UUID
+	Now    *time.Time
+	States []string
+}
+
+// Cancels those of the jobs in one of the states as CancelJob does, locking them in id order
+// so that two bulk cancels cannot deadlock, and returns the ones it cancelled.
+func (q *Queries) CancelJobs(ctx context.Context, db DBTX, arg CancelJobsParams) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, cancelJobs, arg.ID, arg.Now, arg.States)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const cancelLease = `-- name: CancelLease :execrows
 WITH clock AS (
     SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
@@ -164,7 +226,8 @@ WITH clock AS (
 settings AS (
     SELECT name, lease, time_limit, max_running
     FROM /* TEMPLATE: schema */queue
-    WHERE name = $3
+    -- A paused queue has no settings row, so room is empty and nothing is picked.
+    WHERE name = $3 AND paused_at IS NULL
 ),
 room AS (
     SELECT CASE
@@ -390,6 +453,17 @@ func (q *Queries) CompleteJobByID(ctx context.Context, db DBTX, arg CompleteJobB
 		&i.AttemptedBy,
 	)
 	return i, err
+}
+
+const databaseNow = `-- name: DatabaseNow :one
+SELECT statement_timestamp()::timestamptz AS now
+`
+
+func (q *Queries) DatabaseNow(ctx context.Context, db DBTX) (time.Time, error) {
+	row := db.QueryRow(ctx, databaseNow)
+	var now time.Time
+	err := row.Scan(&now)
+	return now, err
 }
 
 const debounceJob = `-- name: DebounceJob :one
@@ -2191,6 +2265,55 @@ func (q *Queries) RetryJob(ctx context.Context, db DBTX, arg RetryJobParams) (Jo
 	return i, err
 }
 
+const retryJobs = `-- name: RetryJobs :many
+WITH clock AS (
+    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'available',
+    run_at = c.now,
+    finished_at = NULL,
+    max_attempts = CASE
+        WHEN j.failures >= coalesce(j.max_attempts, q.max_attempts) THEN j.failures + 1
+        ELSE j.max_attempts
+    END
+FROM /* TEMPLATE: schema */queue AS q, clock AS c
+WHERE j.id = ANY($1::uuid[])
+    AND j.state::text = ANY($2::text[])
+    AND j.state IN ('failed', 'cancelled')
+    AND q.name = j.queue
+RETURNING j.id
+`
+
+type RetryJobsParams struct {
+	ID     []uuid.UUID
+	States []string
+	Now    *time.Time
+}
+
+// Retries those of the jobs in one of the states as RetryJob does, and returns the ones it
+// retried. It fails whole if one would take a key that another job holds.
+func (q *Queries) RetryJobs(ctx context.Context, db DBTX, arg RetryJobsParams) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, retryJobs, arg.ID, arg.States, arg.Now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setJobPriority = `-- name: SetJobPriority :one
 UPDATE /* TEMPLATE: schema */job AS j
 SET priority = $1::integer
@@ -2239,4 +2362,304 @@ func (q *Queries) SetJobPriority(ctx context.Context, db DBTX, arg SetJobPriorit
 		&i.AttemptedBy,
 	)
 	return i, err
+}
+
+const walkAvailable = `-- name: WalkAvailable :many
+(
+    SELECT a.id, a.key, a.created_at, a.priority, a.run_at, a.finished_at
+    FROM /* TEMPLATE: schema */job AS a
+    WHERE a.queue = $2::text
+        AND a.state = 'available'
+        AND a.priority = $3::integer
+        AND (a.run_at, a.id) > ($4::timestamptz, $5::uuid)
+    ORDER BY a.run_at, a.id
+    LIMIT $1::integer
+)
+UNION ALL
+(
+    SELECT b.id, b.key, b.created_at, b.priority, b.run_at, b.finished_at
+    FROM /* TEMPLATE: schema */job AS b
+    WHERE b.queue = $2::text AND b.state = 'available' AND b.priority < $3::integer
+    ORDER BY b.priority DESC, b.run_at, b.id
+    LIMIT $1::integer
+)
+ORDER BY priority DESC, run_at, id
+LIMIT $1::integer
+`
+
+type WalkAvailableParams struct {
+	Max           int32
+	Queue         string
+	AfterPriority int32
+	AfterRunAt    time.Time
+	AfterID       uuid.UUID
+}
+
+type WalkAvailableRow struct {
+	ID         uuid.UUID
+	Key        *string
+	CreatedAt  time.Time
+	Priority   int32
+	RunAt      time.Time
+	FinishedAt *time.Time
+}
+
+// A bulk operation walks the queue's jobs in a state with these, a page at a time in the
+// order its listing above takes, and changes those of each page that match its filter. Each
+// reads what its listing does, but not the jobs' payloads.
+func (q *Queries) WalkAvailable(ctx context.Context, db DBTX, arg WalkAvailableParams) ([]WalkAvailableRow, error) {
+	rows, err := db.Query(ctx, walkAvailable,
+		arg.Max,
+		arg.Queue,
+		arg.AfterPriority,
+		arg.AfterRunAt,
+		arg.AfterID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalkAvailableRow
+	for rows.Next() {
+		var i WalkAvailableRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.CreatedAt,
+			&i.Priority,
+			&i.RunAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const walkFinished = `-- name: WalkFinished :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.queue = $1
+    AND j.state = $2
+    AND j.state IN ('completed', 'failed', 'cancelled')
+    AND (j.finished_at, j.id) > ($3::timestamptz, $4::uuid)
+    AND j.finished_at <= $5::timestamptz
+ORDER BY j.finished_at, j.id
+LIMIT $6
+`
+
+type WalkFinishedParams struct {
+	Queue           string
+	State           JobState
+	AfterFinishedAt time.Time
+	AfterID         uuid.UUID
+	Until           time.Time
+	Max             int32
+}
+
+type WalkFinishedRow struct {
+	ID         uuid.UUID
+	Key        *string
+	CreatedAt  time.Time
+	Priority   int32
+	RunAt      time.Time
+	FinishedAt *time.Time
+}
+
+// Stops at @until, so that a job that finishes again while the walk goes on, as a retried
+// one can, is not met twice.
+func (q *Queries) WalkFinished(ctx context.Context, db DBTX, arg WalkFinishedParams) ([]WalkFinishedRow, error) {
+	rows, err := db.Query(ctx, walkFinished,
+		arg.Queue,
+		arg.State,
+		arg.AfterFinishedAt,
+		arg.AfterID,
+		arg.Until,
+		arg.Max,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalkFinishedRow
+	for rows.Next() {
+		var i WalkFinishedRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.CreatedAt,
+			&i.Priority,
+			&i.RunAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const walkPending = `-- name: WalkPending :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.queue = $1 AND j.state = 'pending' AND j.id > $2
+ORDER BY j.id
+LIMIT $3
+`
+
+type WalkPendingParams struct {
+	Queue   string
+	AfterID uuid.UUID
+	Max     int32
+}
+
+type WalkPendingRow struct {
+	ID         uuid.UUID
+	Key        *string
+	CreatedAt  time.Time
+	Priority   int32
+	RunAt      time.Time
+	FinishedAt *time.Time
+}
+
+func (q *Queries) WalkPending(ctx context.Context, db DBTX, arg WalkPendingParams) ([]WalkPendingRow, error) {
+	rows, err := db.Query(ctx, walkPending, arg.Queue, arg.AfterID, arg.Max)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalkPendingRow
+	for rows.Next() {
+		var i WalkPendingRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.CreatedAt,
+			&i.Priority,
+			&i.RunAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const walkRunning = `-- name: WalkRunning :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.queue = $1 AND j.state = 'running' AND j.id > $2
+ORDER BY j.id
+LIMIT $3
+`
+
+type WalkRunningParams struct {
+	Queue   string
+	AfterID uuid.UUID
+	Max     int32
+}
+
+type WalkRunningRow struct {
+	ID         uuid.UUID
+	Key        *string
+	CreatedAt  time.Time
+	Priority   int32
+	RunAt      time.Time
+	FinishedAt *time.Time
+}
+
+func (q *Queries) WalkRunning(ctx context.Context, db DBTX, arg WalkRunningParams) ([]WalkRunningRow, error) {
+	rows, err := db.Query(ctx, walkRunning, arg.Queue, arg.AfterID, arg.Max)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalkRunningRow
+	for rows.Next() {
+		var i WalkRunningRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.CreatedAt,
+			&i.Priority,
+			&i.RunAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const walkScheduled = `-- name: WalkScheduled :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.state = 'scheduled'
+    AND j.queue = $1
+    AND (j.run_at, j.id) > ($2::timestamptz, $3::uuid)
+ORDER BY j.run_at, j.id
+LIMIT $4
+`
+
+type WalkScheduledParams struct {
+	Queue      string
+	AfterRunAt time.Time
+	AfterID    uuid.UUID
+	Max        int32
+}
+
+type WalkScheduledRow struct {
+	ID         uuid.UUID
+	Key        *string
+	CreatedAt  time.Time
+	Priority   int32
+	RunAt      time.Time
+	FinishedAt *time.Time
+}
+
+func (q *Queries) WalkScheduled(ctx context.Context, db DBTX, arg WalkScheduledParams) ([]WalkScheduledRow, error) {
+	rows, err := db.Query(ctx, walkScheduled,
+		arg.Queue,
+		arg.AfterRunAt,
+		arg.AfterID,
+		arg.Max,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WalkScheduledRow
+	for rows.Next() {
+		var i WalkScheduledRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Key,
+			&i.CreatedAt,
+			&i.Priority,
+			&i.RunAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

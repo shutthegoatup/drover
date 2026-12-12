@@ -149,6 +149,33 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Fatalf("log %q, %v; want each chunk once", got, err)
 		}
 	})
+	t.Run("a paused queue serves no jobs over the wire", func(t *testing.T) {
+		ctx := t.Context()
+		if err := c.DeclareQueue(ctx, "paused", drover.QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Send(ctx, "paused", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.PauseQueue(ctx, "paused"); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()}))
+		defer srv.Close()
+		hc, err := droverhttp.NewClient(srv.URL, droverhttp.ClientConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if jobs, err := hc.Fetch(ctx, "paused", 1); err != nil || len(jobs) != 0 {
+			t.Fatalf("fetched %+v, %v from a paused queue", jobs, err)
+		}
+		if err := c.ResumeQueue(ctx, "paused"); err != nil {
+			t.Fatal(err)
+		}
+		if jobs, err := hc.Fetch(ctx, "paused", 1); err != nil || len(jobs) != 1 {
+			t.Fatalf("fetched %+v, %v from a resumed queue, want its job", jobs, err)
+		}
+	})
 	t.Run("sends are off by default", func(t *testing.T) {
 		h := droverhttp.NewHandler(c, droverhttp.HandlerConfig{Logger: discardLogger()})
 		req := httptest.NewRequest("POST", "/jobs", strings.NewReader(`{"jobs":[{"queue":"q","id":"`+uuid.NewV7().String()+`"}]}`))

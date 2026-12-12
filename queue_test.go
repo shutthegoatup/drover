@@ -91,6 +91,64 @@ func TestDeleteQueue(t *testing.T) {
 	}
 }
 
+func TestPauseQueue(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{MaxRunning: 5})
+	declare(t, c, "other", QueueConfig{})
+	send(t, c, "q", 1)
+	running := fetchOne(t, c, "q")
+	send(t, c, "q", 2)
+	later := send(t, c, "q", 3, After(time.Minute)).ID
+	send(t, c, "other", 4)
+
+	pausedAt := clock.Now()
+	if err := c.PauseQueue(ctx, "q"); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Minute)
+	if err := c.PauseQueue(ctx, "q"); err != nil {
+		t.Fatal(err)
+	}
+	declare(t, c, "q", QueueConfig{})
+	declare(t, c, "q", QueueConfig{MaxRunning: 5})
+	q, err := c.Queue(ctx, "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !q.PausedAt.Equal(pausedAt) {
+		t.Fatalf("PausedAt = %v after pausing twice and redeclaring, want the first pause, %v", q.PausedAt, pausedAt)
+	}
+	if jobs := fetch(t, c, "q", 10); len(jobs) != 0 {
+		t.Fatalf("fetched %d jobs from a paused queue", len(jobs))
+	}
+	fetchOne(t, c, "other")
+	if sent := send(t, c, "q", 5); sent.Duplicate {
+		t.Fatal("a send to a paused queue was not accepted")
+	}
+	if err := c.Complete(ctx, running.Lease(), nil); err != nil {
+		t.Fatalf("a job running when its queue was paused could not settle: %v", err)
+	}
+	runOnce(t, NewSupervisor(c, SupervisorConfig{}))
+	wantState(t, c, later, StateAvailable)
+
+	if err := c.ResumeQueue(ctx, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := c.Queue(ctx, "q"); err != nil || !q.PausedAt.IsZero() {
+		t.Fatalf("after resuming: %+v, %v", q, err)
+	}
+	if jobs := fetch(t, c, "q", 10); len(jobs) != 3 {
+		t.Fatalf("fetched %d jobs from a resumed queue, want 3", len(jobs))
+	}
+	for _, op := range []func(context.Context, string) error{c.PauseQueue, c.ResumeQueue} {
+		if err := op(ctx, "missing"); !errors.Is(err, ErrQueueNotFound) {
+			t.Errorf("on a missing queue: err = %v, want ErrQueueNotFound", err)
+		}
+	}
+}
+
 func TestDeclareQueueRejects(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
