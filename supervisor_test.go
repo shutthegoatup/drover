@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -353,6 +354,7 @@ func TestPutScheduleRejects(t *testing.T) {
 		{"never runs", Schedule{Name: "s", Queue: "q", Cron: "0 0 30 2 *", Data: data}},
 		{"bad data", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Data: json.RawMessage(`{`)}},
 		{"negative max attempts", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", MaxAttempts: -1}},
+		{"priority out of range", Schedule{Name: "s", Queue: "q", Cron: "* * * * *", Priority: math.MaxInt32 + 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

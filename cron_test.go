@@ -91,7 +91,7 @@ func TestParseCronRejects(t *testing.T) {
 	for _, expr := range []string{
 		"", "* * * *", "* * * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *",
 		"* * * 13 *", "* * * * 8", "*/0 * * * *", "5-1 * * * *", "a * * * *", "@sometimes",
-		"* * 31 2 *",
+		"* * 31 2 *", "+5 * * * *", "1-+5 * * * *", "*/+2 * * * *",
 	} {
 		if e, err := parseCron(expr); err == nil {
 			if _, err := e.next(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC); err == nil {
@@ -126,4 +126,44 @@ func FuzzParseCron(f *testing.F) {
 			t.Fatalf("%q: next after %s is %s", s, next, again)
 		}
 	})
+}
+
+// Go's time.Date resolves a skipped or repeated time differently on either side of UTC,
+// so the zones span both.
+func TestCronDaylightSavingBothSidesOfUTC(t *testing.T) {
+	t.Parallel()
+	utc := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, tc := range []struct{ cron, tz, after, want string }{
+		// Skipped times run as soon as clocks resume.
+		{"30 1 * * *", "Europe/London", "2026-03-28T12:00:00Z", "2026-03-29T01:30:00Z"},
+		{"*/15 1 * * *", "Europe/London", "2026-03-28T12:00:00Z", "2026-03-29T01:00:00Z"},
+		{"0 2 * * *", "Europe/Berlin", "2026-03-28T12:00:00Z", "2026-03-29T01:00:00Z"},
+		{"30 2 * * *", "Australia/Sydney", "2026-10-03T00:00:00Z", "2026-10-03T16:30:00Z"},
+		{"15 2 * * *", "Australia/Lord_Howe", "2026-10-03T00:00:00Z", "2026-10-03T15:45:00Z"},
+		{"30 2 * * *", "America/New_York", "2026-03-07T12:00:00Z", "2026-03-08T07:30:00Z"},
+		// A repeated time runs at its first instant.
+		{"30 1 * * *", "Europe/London", "2026-10-24T12:00:00Z", "2026-10-25T00:30:00Z"},
+		{"30 2 * * *", "Europe/Berlin", "2026-10-24T12:00:00Z", "2026-10-25T00:30:00Z"},
+		{"30 2 * * *", "Australia/Sydney", "2026-04-04T00:00:00Z", "2026-04-04T15:30:00Z"},
+		{"30 1 * * *", "America/New_York", "2026-10-31T12:00:00Z", "2026-11-01T05:30:00Z"},
+	} {
+		expr, err := parseCron(tc.cron)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loc, err := time.LoadLocation(tc.tz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := expr.next(utc(tc.after), loc)
+		if want := utc(tc.want); err != nil || !got.Equal(want) {
+			t.Errorf("%q in %s after %s = %s, %v; want %s", tc.cron, tc.tz, tc.after, got.UTC().Format(time.RFC3339), err, tc.want)
+		}
+	}
 }

@@ -31,6 +31,8 @@ type SupervisorConfig struct {
 
 	// ScheduleRetry is how long a schedule whose next run cannot be worked out waits before
 	// the supervisor tries again, as when its time zone is missing from this host. Default 1h.
+	// The schedule then runs once, late, on the first host that can work it out, as after
+	// downtime; so a host missing the zone delays a run rather than dropping it.
 	ScheduleRetry time.Duration
 
 	// OnPass, if set, is called after each pass, for metrics, with Run's context's values. A
