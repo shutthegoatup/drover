@@ -338,12 +338,14 @@ candidates AS (
     LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NOT NULL), 0)
 ),
 by_group AS (
-    SELECT p.id
-    FROM /* TEMPLATE: schema */job AS p
-    WHERE p.id = ANY (ARRAY(SELECT c.id FROM candidates AS c))
-        AND p.queue = $3
-        AND p.state = 'available'
-    FOR UPDATE SKIP LOCKED
+    SELECT l.id
+    FROM candidates AS c
+    CROSS JOIN LATERAL (
+        SELECT p.id
+        FROM /* TEMPLATE: schema */job AS p
+        WHERE p.id = c.id AND p.state = 'available'
+        FOR UPDATE SKIP LOCKED
+    ) AS l
 ),
 picked AS (
     SELECT o.id FROM in_order AS o
@@ -389,6 +391,8 @@ type ClaimJobsParams struct {
 // running jobs are counted once; it is still read only as far as candidates needs.
 // Read without locks, so that a group whose next job is locked, by a cancel say, is passed
 // over rather than served out of order.
+// One candidate at a time by its id: with the queue's whole set of ready ids in reach, the
+// planner would AND them with the few ids looked up and read the queue's backlog to do it.
 func (q *Queries) ClaimJobs(ctx context.Context, db DBTX, arg ClaimJobsParams) ([]Job, error) {
 	rows, err := db.Query(ctx, claimJobs,
 		arg.Worker,
