@@ -189,6 +189,9 @@ type Job struct {
 	Errors   []AttemptError `json:"errors,omitempty,omitzero"`
 	Failures int            `json:"failures"`
 
+	// Group The job's group, absent if it has none. Servers before 0.8.0 leave it out.
+	Group string `json:"group,omitempty,omitzero"`
+
 	// History The job's queue keeps history, so the worker sends what its handler logs with its heartbeats.
 	History bool      `json:"history,omitempty,omitzero"`
 	ID      uuid.UUID `json:"id"`
@@ -267,12 +270,15 @@ type SendJob struct {
 	// Data Any JSON value.
 	Data AnyJSON `json:"data,omitzero"`
 
-	// Debounce A key: the send replaces the payload, priority, run time and tags of the queue's unclaimed job with the key, or adds a new one.
+	// Debounce A key: the send replaces the payload, priority, run time, tags and group of the queue's unclaimed job with the key, or adds a new one.
 	Debounce string `json:"debounce,omitempty,omitzero"`
 	DelayMS  Millis `json:"delay_ms,omitempty,omitzero"`
 
 	// DependsOn Jobs that must complete before this one is ready. If one fails or is cancelled instead, so is this job. Each must exist, or be sent with it. A missing one answers 404 with code job_not_found.
 	DependsOn []uuid.UUID `json:"depends_on,omitempty,omitzero"`
+
+	// Group The group the job runs in, such as a tenant: a queue with a per-group limit runs at most that many of a group's jobs at once. Kept through its retries and on its dead-letter copy; a debounce replaces that of the job it replaces. At most 128 bytes of UTF-8. Servers before 0.8.0 ignore it.
+	Group string `json:"group,omitempty,omitzero"`
 
 	// ID Chosen by the client; not the nil UUID. A job whose id exists already is a duplicate.
 	ID uuid.UUID `json:"id"`
@@ -460,14 +466,14 @@ type ClientInterface interface {
 	// Corresponds with GET /queues/{queue}/depth (the `QueueDepth` operationId).
 	QueueDepth(ctx context.Context, queue Queue, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// FetchJobsWithBody Lease up to limit ready jobs, highest priority first, then oldest first.
+	// FetchJobsWithBody Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 	//
 	// Takes any type of body and a specified content type.
 	//
 	// Corresponds with POST /queues/{queue}/fetch (the `FetchJobs` operationId).
 	FetchJobsWithBody(ctx context.Context, queue Queue, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first.
+	// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -614,7 +620,7 @@ func (c *Client) QueueDepth(ctx context.Context, queue Queue, reqEditors ...Requ
 	return c.Client.Do(req)
 }
 
-// FetchJobsWithBody Lease up to limit ready jobs, highest priority first, then oldest first.
+// FetchJobsWithBody Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 //
 // Takes any type of body and a specified content type.
 //
@@ -631,7 +637,7 @@ func (c *Client) FetchJobsWithBody(ctx context.Context, queue Queue, contentType
 	return c.Client.Do(req)
 }
 
-// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first.
+// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -1240,14 +1246,14 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /queues/{queue}/depth (the `QueueDepth` operationId).
 	QueueDepthWithResponse(ctx context.Context, queue Queue, reqEditors ...RequestEditorFn) (*QueueDepthResponse, error)
 
-	// FetchJobsWithBodyWithResponse Lease up to limit ready jobs, highest priority first, then oldest first.
+	// FetchJobsWithBodyWithResponse Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with POST /queues/{queue}/fetch (the `FetchJobs` operationId).
 	FetchJobsWithBodyWithResponse(ctx context.Context, queue Queue, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*FetchJobsResponse, error)
 
-	// FetchJobsWithResponse Lease up to limit ready jobs, highest priority first, then oldest first.
+	// FetchJobsWithResponse Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -1949,7 +1955,7 @@ func (c *ClientWithResponses) QueueDepthWithResponse(ctx context.Context, queue 
 	return ParseQueueDepthResponse(rsp)
 }
 
-// FetchJobsWithBodyWithResponse Lease up to limit ready jobs, highest priority first, then oldest first.
+// FetchJobsWithBodyWithResponse Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -1962,7 +1968,7 @@ func (c *ClientWithResponses) FetchJobsWithBodyWithResponse(ctx context.Context,
 	return ParseFetchJobsResponse(rsp)
 }
 
-// FetchJobsWithResponse Lease up to limit ready jobs, highest priority first, then oldest first.
+// FetchJobsWithResponse Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
@@ -2555,7 +2561,7 @@ type ServerInterface interface {
 	// QueueDepth Count the queue's ready and running jobs, each up to the server's cap.
 	// (GET /queues/{queue}/depth)
 	QueueDepth(w http.ResponseWriter, r *http.Request, queue Queue)
-	// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first.
+	// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 	// (POST /queues/{queue}/fetch)
 	FetchJobs(w http.ResponseWriter, r *http.Request, queue Queue)
 	// CancelJob End the job for good, without retrying it.
@@ -3693,7 +3699,7 @@ type StrictServerInterface interface {
 	// QueueDepth Count the queue's ready and running jobs, each up to the server's cap.
 	// (GET /queues/{queue}/depth)
 	QueueDepth(ctx context.Context, request QueueDepthRequestObject) (QueueDepthResponseObject, error)
-	// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first.
+	// FetchJobs Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.
 	// (POST /queues/{queue}/fetch)
 	FetchJobs(ctx context.Context, request FetchJobsRequestObject) (FetchJobsResponseObject, error)
 	// CancelJob End the job for good, without retrying it.

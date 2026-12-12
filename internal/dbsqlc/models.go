@@ -179,6 +179,7 @@ type Job struct {
 	OriginErrors   []byte
 	AttemptedBy    *string
 	Tags           []string
+	GroupKey       string
 }
 
 type JobAttempt struct {
@@ -212,20 +213,21 @@ type Migration struct {
 }
 
 type Queue struct {
-	Name          string
-	MaxAttempts   int32
-	RetryDelay    time.Duration
-	RetryBackoff  bool
-	RetryDelayMax *time.Duration
-	Lease         time.Duration
-	TimeLimit     *time.Duration
-	Retention     *time.Duration
-	DeadLetter    *string
-	MaxRunning    *int32
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	History       bool
-	PausedAt      *time.Time
+	Name               string
+	MaxAttempts        int32
+	RetryDelay         time.Duration
+	RetryBackoff       bool
+	RetryDelayMax      *time.Duration
+	Lease              time.Duration
+	TimeLimit          *time.Duration
+	Retention          *time.Duration
+	DeadLetter         *string
+	MaxRunning         *int32
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	History            bool
+	PausedAt           *time.Time
+	MaxRunningPerGroup *int32
 }
 
 type Schedule struct {
@@ -242,6 +244,7 @@ type Schedule struct {
 	MaxAttempts           *int32
 	UniqueWhileUnfinished bool
 	Tags                  []string
+	GroupKey              string
 }
 
 type Supervisor struct {

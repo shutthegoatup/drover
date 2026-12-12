@@ -280,6 +280,8 @@ type Message struct {
 	AfterFinished []uuid.UUID
 	// Tags are drover.Tags. A server older than tags ignores them.
 	Tags []string
+	// Group, if set, is drover.Group. A server older than groups ignores it.
+	Group string
 }
 
 // Unique makes a job a duplicate of another holding Key, in the Scope of drover.UniqueFor
@@ -326,7 +328,7 @@ func (c *Client) Send(ctx context.Context, msgs ...Message) ([]drover.Sent, erro
 			Queue: m.Queue, ID: id, Data: data, RunAt: m.RunAt, DelayMS: millis(m.Delay),
 			Priority: m.Priority, MaxAttempts: m.MaxAttempts, Debounce: m.Debounce,
 			Unique:    wire.Unique{Key: m.Unique.Key, Scope: wire.UniqueScope(m.Unique.Scope), PeriodMS: millis(m.Unique.Period)},
-			DependsOn: m.DependsOn, AfterFinished: m.AfterFinished, Tags: m.Tags,
+			DependsOn: m.DependsOn, AfterFinished: m.AfterFinished, Tags: m.Tags, Group: m.Group,
 		}
 	}
 	var tries int

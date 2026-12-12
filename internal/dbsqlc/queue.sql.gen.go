@@ -14,11 +14,11 @@ import (
 
 const declareQueue = `-- name: DeclareQueue :exec
 WITH clock AS (
-    SELECT coalesce($12::timestamptz, statement_timestamp()) AS now
+    SELECT coalesce($13::timestamptz, statement_timestamp()) AS now
 )
 INSERT INTO /* TEMPLATE: schema */queue AS q (
     name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention,
-    dead_letter, max_running, history, created_at, updated_at
+    dead_letter, max_running, max_running_per_group, history, created_at, updated_at
 )
 SELECT
     $1::text,
@@ -31,7 +31,8 @@ SELECT
     $8::interval,
     $9::text,
     $10::integer,
-    $11::boolean,
+    $11::integer,
+    $12::boolean,
     c.now,
     c.now
 FROM clock AS c
@@ -45,31 +46,33 @@ ON CONFLICT (name) DO UPDATE SET
     retention = excluded.retention,
     dead_letter = excluded.dead_letter,
     max_running = excluded.max_running,
+    max_running_per_group = excluded.max_running_per_group,
     history = excluded.history,
     updated_at = excluded.updated_at
 WHERE (
     q.max_attempts, q.retry_delay, q.retry_backoff, q.retry_delay_max, q.lease, q.time_limit,
-    q.retention, q.dead_letter, q.max_running, q.history
+    q.retention, q.dead_letter, q.max_running, q.max_running_per_group, q.history
 ) IS DISTINCT FROM (
     excluded.max_attempts, excluded.retry_delay, excluded.retry_backoff, excluded.retry_delay_max,
     excluded.lease, excluded.time_limit, excluded.retention, excluded.dead_letter,
-    excluded.max_running, excluded.history
+    excluded.max_running, excluded.max_running_per_group, excluded.history
 )
 `
 
 type DeclareQueueParams struct {
-	Name          string
-	MaxAttempts   int32
-	RetryDelay    time.Duration
-	RetryBackoff  bool
-	RetryDelayMax *time.Duration
-	Lease         time.Duration
-	TimeLimit     *time.Duration
-	Retention     *time.Duration
-	DeadLetter    *string
-	MaxRunning    *int32
-	History       bool
-	Now           *time.Time
+	Name               string
+	MaxAttempts        int32
+	RetryDelay         time.Duration
+	RetryBackoff       bool
+	RetryDelayMax      *time.Duration
+	Lease              time.Duration
+	TimeLimit          *time.Duration
+	Retention          *time.Duration
+	DeadLetter         *string
+	MaxRunning         *int32
+	MaxRunningPerGroup *int32
+	History            bool
+	Now                *time.Time
 }
 
 func (q *Queries) DeclareQueue(ctx context.Context, db DBTX, arg DeclareQueueParams) error {
@@ -84,6 +87,7 @@ func (q *Queries) DeclareQueue(ctx context.Context, db DBTX, arg DeclareQueuePar
 		arg.Retention,
 		arg.DeadLetter,
 		arg.MaxRunning,
+		arg.MaxRunningPerGroup,
 		arg.History,
 		arg.Now,
 	)
@@ -136,7 +140,7 @@ func (q *Queries) DeleteQueueJobs(ctx context.Context, db DBTX, queue string) ([
 }
 
 const getQueue = `-- name: GetQueue :one
-SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history, paused_at
+SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history, paused_at, max_running_per_group
 FROM /* TEMPLATE: schema */queue
 WHERE name = $1
 `
@@ -159,12 +163,13 @@ func (q *Queries) GetQueue(ctx context.Context, db DBTX, name string) (Queue, er
 		&i.UpdatedAt,
 		&i.History,
 		&i.PausedAt,
+		&i.MaxRunningPerGroup,
 	)
 	return i, err
 }
 
 const listQueues = `-- name: ListQueues :many
-SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history, paused_at
+SELECT name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention, dead_letter, max_running, created_at, updated_at, history, paused_at, max_running_per_group
 FROM /* TEMPLATE: schema */queue
 WHERE name > $1
 ORDER BY name
@@ -200,6 +205,7 @@ func (q *Queries) ListQueues(ctx context.Context, db DBTX, arg ListQueuesParams)
 			&i.UpdatedAt,
 			&i.History,
 			&i.PausedAt,
+			&i.MaxRunningPerGroup,
 		); err != nil {
 			return nil, err
 		}

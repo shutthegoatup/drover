@@ -26,6 +26,7 @@ type Message struct {
 	Debounce bool
 	Deps     []Dep
 	Tags     []string
+	Group    string
 }
 
 // Dep is a job a message waits for; Required unless sent with AfterFinished.

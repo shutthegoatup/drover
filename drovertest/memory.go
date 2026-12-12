@@ -7,12 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
 	"uuid"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/internal/groupturn"
 )
 
 // Memory is an in-memory drover.Transport for testing handlers and workers without a
@@ -25,6 +27,7 @@ type Memory struct {
 	lease       time.Duration
 	timeLimit   time.Duration
 	maxAttempts int
+	perGroup    int
 	queues      map[string]bool
 	worker      drover.WorkerConfig
 
@@ -41,6 +44,8 @@ type Memory struct {
 	// dependents lists the jobs waiting for each job, and waiting counts what each waits for.
 	dependents map[uuid.UUID][]edge
 	waiting    map[uuid.UUID]int
+	// turns holds, by queue, the group the last fetch took its last job from.
+	turns map[string]string
 }
 
 type outcome struct {
@@ -62,6 +67,12 @@ type MemoryConfig struct {
 	// again after the failure's RetryAfter, ready at once if that is zero. Default: a failed
 	// attempt fails the job for good.
 	MaxAttempts int
+	// MaxRunningPerGroup, if set, is every queue's drover.QueueConfig.MaxRunningPerGroup:
+	// Fetch then takes the groups in turn as a drover.Client does, and in each group the
+	// jobs by priority, then run time, then the order they were sent, starting none of a
+	// group already running that many. Default: no limit, and Fetch takes the queue's jobs
+	// in the order they were sent.
+	MaxRunningPerGroup int
 	// Worker configures the worker Perform and Drain run handlers on, one at a time: its
 	// Concurrency is ignored. Its Hooks.Settled is called as well as theirs.
 	Worker drover.WorkerConfig
@@ -73,7 +84,8 @@ func NewMemory(cfg MemoryConfig) *Memory {
 		cfg.Lease = time.Minute
 	}
 	m := &Memory{
-		lease: cfg.Lease, timeLimit: cfg.TimeLimit, maxAttempts: cfg.MaxAttempts, worker: cfg.Worker,
+		lease: cfg.Lease, timeLimit: cfg.TimeLimit, maxAttempts: cfg.MaxAttempts,
+		perGroup: cfg.MaxRunningPerGroup, worker: cfg.Worker, turns: map[string]string{},
 		jobs: map[uuid.UUID]*drover.RawJob{}, outcomes: map[uuid.UUID]outcome{},
 		unique: map[uuid.UUID]unique{}, dependents: map[uuid.UUID][]edge{}, waiting: map[uuid.UUID]int{},
 	}
@@ -193,13 +205,17 @@ func (m *Memory) Fetches() int {
 	return m.fetches
 }
 
-// Fetch implements drover.Transport, in the order jobs were added.
+// Fetch implements drover.Transport, in the order jobs were added, or with
+// MaxRunningPerGroup a group at a time.
 func (m *Memory) Fetch(ctx context.Context, queue string, limit int) ([]*drover.RawJob, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.fetches++
 	if err := m.exists(queue); err != nil {
 		return nil, err
+	}
+	if m.perGroup > 0 {
+		return m.fetchByGroup(ctx, queue, limit), nil
 	}
 	var out []*drover.RawJob
 	for _, id := range m.order {
@@ -211,6 +227,49 @@ func (m *Memory) Fetch(ctx context.Context, queue string, limit int) ([]*drover.
 		}
 	}
 	return out, nil
+}
+
+// fetchByGroup claims up to limit of the queue's ready jobs, taking the groups in turn from
+// where the last fetch left off, and in each its jobs in the order drover's workers take
+// them until the group has MaxRunningPerGroup running. m.mu must be held.
+func (m *Memory) fetchByGroup(ctx context.Context, queue string, limit int) []*drover.RawJob {
+	after := m.turns[queue]
+	running := map[string]int{}
+	ready := map[string][]*drover.RawJob{}
+	for _, id := range m.order {
+		switch j := m.jobs[id]; {
+		case j.Queue != queue:
+		case j.State == drover.StateRunning:
+			running[j.Group]++
+		case j.State == drover.StateAvailable:
+			ready[j.Group] = append(ready[j.Group], j)
+		}
+	}
+	groups := slices.SortedFunc(maps.Keys(ready), func(a, b string) int { return groupturn.Compare(after, a, b) })
+	var out []*drover.RawJob
+	var taken []string
+	for _, g := range groups {
+		jobs := ready[g]
+		// Stable, so that the order sent breaks ties.
+		slices.SortStableFunc(jobs, func(a, b *drover.RawJob) int {
+			return cmp.Or(cmp.Compare(b.Priority, a.Priority), a.RunAt.Compare(b.RunAt))
+		})
+		room := limit - len(out)
+		if g != "" {
+			room = min(room, m.perGroup-running[g])
+		}
+		for _, j := range jobs[:max(0, min(room, len(jobs)))] {
+			out = append(out, m.claim(ctx, j))
+			taken = append(taken, g)
+		}
+		if len(out) == limit {
+			break
+		}
+	}
+	if len(taken) > 0 {
+		m.turns[queue] = groupturn.Last(after, taken)
+	}
+	return out
 }
 
 // claim starts an attempt of the job and returns a copy of it. m.mu must be held.

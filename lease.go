@@ -17,14 +17,17 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
+	"github.com/shutthegoatup/drover/internal/groupturn"
 )
 
 // Fetch leases up to limit of the queue's ready jobs, highest priority first and then in
-// the order they became ready. Each job carries its lease, which its settle must name.
+// the order they became ready. Each job carries its lease, which its settle must name. In
+// a queue with MaxRunningPerGroup, it takes the groups in turn instead; see there.
 //
 // Within a REPEATABLE READ or SERIALIZABLE transaction, a fetch from a queue with
-// MaxRunning counts running jobs from the transaction's snapshot and can exceed the limit;
-// fetch from such queues outside a transaction or in a READ COMMITTED one.
+// MaxRunning or MaxRunningPerGroup counts running jobs from the transaction's snapshot and
+// can exceed the limit; fetch from such queues outside a transaction or in a READ
+// COMMITTED one.
 //
 // A fetch that races another transaction and fails, as it can on YugabyteDB, is sent again
 // up to Config.FetchRetries times, unless it runs in the caller's transaction. So is a
@@ -36,6 +39,9 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	arg := dbsqlc.ClaimJobsParams{Now: c.clock(), Queue: queue, Max: int32(limit)}
 	if id := WorkerID(ctx); id != "" {
 		arg.Worker = &id
+	}
+	if turn, ok := c.groupTurns.Load(queue); ok {
+		arg.AfterGroup = turn.(string)
 	}
 	var (
 		gate dbsqlc.GateQueueRow
@@ -54,6 +60,13 @@ func (c *Client) Fetch(ctx context.Context, queue string, limit int) ([]*RawJob,
 	jobs := rawJobs(rows)
 	for _, j := range jobs {
 		j.History = gate.History
+	}
+	if gate.Grouped && len(jobs) > 0 {
+		groups := make([]string, len(jobs))
+		for i, j := range jobs {
+			groups[i] = j.Group
+		}
+		c.groupTurns.Store(queue, groupturn.Last(arg.AfterGroup, groups))
 	}
 	slices.SortFunc(jobs, fetchOrder)
 	return jobs, nil

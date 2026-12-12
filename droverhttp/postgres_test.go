@@ -261,7 +261,7 @@ func testSend(t *testing.T, c *drover.Client) {
 	parent := uuid.NewV7()
 	runAt := time.Now().Add(time.Hour).Truncate(time.Millisecond)
 	sent, err := hc.Send(ctx,
-		droverhttp.Message{Queue: "send", ID: parent, Data: map[string]int{"n": 1}, Priority: 7, MaxAttempts: 3, Tags: []string{"x", "y"}},
+		droverhttp.Message{Queue: "send", ID: parent, Data: map[string]int{"n": 1}, Priority: 7, MaxAttempts: 3, Tags: []string{"x", "y"}, Group: "acme"},
 		droverhttp.Message{Queue: "send", Data: json.RawMessage(`"child"`), RunAt: runAt, AfterFinished: []uuid.UUID{parent}},
 		droverhttp.Message{Queue: "send", Data: 3, Unique: droverhttp.Unique{Key: "k", Scope: droverhttp.ScopePeriod, Period: time.Hour}},
 	)
@@ -283,7 +283,7 @@ func testSend(t *testing.T, c *drover.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(p.Data) != `{"n": 1}` || p.Priority != 7 || p.MaxAttempts != 3 || !slices.Equal(p.Tags, []string{"x", "y"}) {
+	if string(p.Data) != `{"n": 1}` || p.Priority != 7 || p.MaxAttempts != 3 || !slices.Equal(p.Tags, []string{"x", "y"}) || p.Group != "acme" {
 		t.Errorf("parent = %+v", p)
 	}
 	child, err := c.GetJob(ctx, sent[1].ID)
