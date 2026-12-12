@@ -105,8 +105,8 @@ func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
 	return c, clock
 }
 
-// awaitLockWait returns once a session is waiting on a lock in a statement that names the
-// client's schema. It watches on a connection of its own: the sessions it waits for hold
+// awaitLockWait returns once a session that holds or awaits a lock on one of the client's
+// schema's tables is waiting on a lock. It watches on a connection of its own: the sessions it waits for hold
 // pool connections until it returns, and on a small pool they can hold them all.
 func awaitLockWait(t testing.TB, c *Client) {
 	t.Helper()
@@ -121,9 +121,16 @@ func awaitLockWait(t testing.TB, c *Client) {
 	defer tick.Stop()
 	for {
 		var waiting bool
+		// By the locks the session holds on the schema's tables, not its query's text, which
+		// pg_stat_activity cuts at track_activity_query_size before a long query names the schema.
 		err := conn.QueryRow(ctx, `SELECT EXISTS (
-			SELECT FROM pg_stat_activity
-			WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0
+			SELECT FROM pg_stat_activity AS a
+			WHERE a.wait_event_type = 'Lock' AND EXISTS (
+				SELECT FROM pg_locks AS l
+				JOIN pg_class AS r ON r.oid = l.relation
+				JOIN pg_namespace AS n ON n.oid = r.relnamespace
+				WHERE l.pid = a.pid AND n.nspname = $1
+			)
 		)`, c.Schema()).Scan(&waiting)
 		if err != nil {
 			t.Fatalf("waiting for a lock wait: %v", err)
