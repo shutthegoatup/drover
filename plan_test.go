@@ -177,8 +177,8 @@ func checkGroupedClaimCost(t *testing.T, conn *pgx.Conn, schema string) {
 		Plan struct {
 			// A fraction from Postgres 18 on.
 			Rows float64 `json:"Actual Rows"`
-			Hit  int `json:"Shared Hit Blocks"`
-			Read int `json:"Shared Read Blocks"`
+			Hit  int     `json:"Shared Hit Blocks"`
+			Read int     `json:"Shared Read Blocks"`
 		}
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || len(out) != 1 {
