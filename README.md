@@ -148,8 +148,26 @@ job := m.Job(sent.ID) // queue, payload, priority, key, dependencies, state
 ```
 
 It applies `Send` and `SendMany`'s options and refusals, dedupe keys and debounce, and
-releases or cancels the jobs that wait for one when it settles. It does not retry or
-schedule: a job sent to run later stays scheduled.
+releases or cancels the jobs that wait for one when it settles. `m.Jobs("emails")` lists a
+queue's jobs, optionally in given states, in the order they were sent. It does not
+schedule: a job sent to run later, snoozed or waiting to retry stays scheduled. Nor does it
+retry unless `MemoryConfig.MaxAttempts` is set; then a failed attempt with attempts left
+leaves the job to run again after the failure's `RetryAfter`.
+
+`Perform` runs a handler once on a job sent with the given data and options, on a real
+worker, so `drover.Logger`, `SetProgress`, `SetOutput` and `Snooze`, `Discard` and
+`RetryAfter` all work, and reports how the attempt was settled. `Drain` runs a queue's ready
+jobs one at a time, by priority as workers take them, until it has none, including those
+that become ready meanwhile; `DrainConfig.Scheduled` runs its scheduled jobs too, as though
+their time had come.
+
+```go
+p, err := drovertest.Perform(ctx, m, "emails", sendEmail, Email{To: "a@example.com"})
+// p.Outcome, p.Output, p.Err, p.Job
+
+d, err := drovertest.Drain(ctx, m, "emails", sendEmail, drovertest.DrainConfig{Scheduled: true})
+// d.Completed, d.Failed, d.Released, d.Cancelled, d.Attempts
+```
 
 ## Observability
 

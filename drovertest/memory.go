@@ -2,6 +2,8 @@
 package drovertest
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,13 +17,16 @@ import (
 
 // Memory is an in-memory drover.Transport for testing handlers and workers without a
 // database, and a sender for testing code that sends jobs. It keeps time with time.Now, so
-// it runs on virtual time inside a testing/synctest bubble. It does not retry or schedule:
-// a failed or released job stays as its settle left it, and a failed job counts as failed
-// for good by the jobs that wait for it.
+// it runs on virtual time inside a testing/synctest bubble. It does not schedule: a job
+// sent to run later, snoozed or waiting to retry stays scheduled, though Drain can run it.
+// Nor does it retry unless MemoryConfig.MaxAttempts is set: a failed attempt fails the job
+// for good, for the jobs that wait for it too.
 type Memory struct {
-	lease     time.Duration
-	timeLimit time.Duration
-	queues    map[string]bool
+	lease       time.Duration
+	timeLimit   time.Duration
+	maxAttempts int
+	queues      map[string]bool
+	worker      drover.WorkerConfig
 
 	mu        sync.Mutex
 	jobs      map[uuid.UUID]*drover.RawJob
@@ -52,6 +57,14 @@ type MemoryConfig struct {
 	// Queues, if set, are the only queues that exist; the rest answer
 	// drover.ErrQueueNotFound. Default: every queue exists.
 	Queues []string
+	// MaxAttempts, if set, makes Memory retry as drover does: an attempt that fails while
+	// the job has attempts left, of its own MaxAttempts or else this many, leaves it to run
+	// again after the failure's RetryAfter, ready at once if that is zero. Default: a failed
+	// attempt fails the job for good.
+	MaxAttempts int
+	// Worker configures the worker Perform and Drain run handlers on, one at a time: its
+	// Concurrency is ignored. Its Hooks.Settled is called as well as theirs.
+	Worker drover.WorkerConfig
 }
 
 // NewMemory returns an empty Memory.
@@ -60,7 +73,7 @@ func NewMemory(cfg MemoryConfig) *Memory {
 		cfg.Lease = time.Minute
 	}
 	m := &Memory{
-		lease: cfg.Lease, timeLimit: cfg.TimeLimit,
+		lease: cfg.Lease, timeLimit: cfg.TimeLimit, maxAttempts: cfg.MaxAttempts, worker: cfg.Worker,
 		jobs: map[uuid.UUID]*drover.RawJob{}, outcomes: map[uuid.UUID]outcome{},
 		unique: map[uuid.UUID]unique{}, dependents: map[uuid.UUID][]edge{}, waiting: map[uuid.UUID]int{},
 	}
@@ -109,8 +122,36 @@ func (m *Memory) Job(id uuid.UUID) *drover.RawJob {
 	if !ok {
 		return nil
 	}
+	return clone(j)
+}
+
+// Jobs returns copies of the queue's jobs in the given states, or in any state if none are
+// given, in the order they were sent or added. An empty queue means every queue.
+func (m *Memory) Jobs(queue string, states ...drover.State) []*drover.RawJob {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*drover.RawJob
+	for _, id := range m.order {
+		j := m.jobs[id]
+		if (queue == "" || j.Queue == queue) && (len(states) == 0 || slices.Contains(states, j.State)) {
+			out = append(out, clone(j))
+		}
+	}
+	return out
+}
+
+// clone copies the job deeply enough that changing the copy leaves the original alone.
+func clone(j *drover.RawJob) *drover.RawJob {
 	c := *j
+	c.Data, c.Progress, c.Output = bytes.Clone(j.Data), bytes.Clone(j.Progress), bytes.Clone(j.Output)
+	c.Error, c.Trace = bytes.Clone(j.Error), bytes.Clone(j.Trace)
+	c.DependsOn = slices.Clone(j.DependsOn)
 	c.Errors = slices.Clone(j.Errors)
+	if j.Origin != nil {
+		o := *j.Origin
+		o.Errors = slices.Clone(o.Errors)
+		c.Origin = &o
+	}
 	return &c
 }
 
@@ -160,31 +201,33 @@ func (m *Memory) Fetch(ctx context.Context, queue string, limit int) ([]*drover.
 	if err := m.exists(queue); err != nil {
 		return nil, err
 	}
-	now := time.Now()
 	var out []*drover.RawJob
 	for _, id := range m.order {
 		if len(out) == limit {
 			break
 		}
-		j := m.jobs[id]
-		if j.Queue != queue || j.State != drover.StateAvailable {
-			continue
+		if j := m.jobs[id]; j.Queue == queue && j.State == drover.StateAvailable {
+			out = append(out, m.claim(ctx, j))
 		}
-		j.State = drover.StateRunning
-		j.Attempt++
-		j.AttemptedAt = now
-		j.AttemptedBy = drover.WorkerID(ctx)
-		j.LeaseExpiresAt = now.Add(m.lease)
-		j.DeadlineAt = time.Time{}
-		if m.timeLimit > 0 {
-			j.DeadlineAt = now.Add(m.timeLimit)
-			j.LeaseExpiresAt = earlier(j.LeaseExpiresAt, j.DeadlineAt)
-		}
-		c := *j
-		c.Errors = slices.Clone(j.Errors)
-		out = append(out, &c)
 	}
 	return out, nil
+}
+
+// claim starts an attempt of the job and returns a copy of it. m.mu must be held.
+func (m *Memory) claim(ctx context.Context, j *drover.RawJob) *drover.RawJob {
+	now := time.Now()
+	j.State = drover.StateRunning
+	j.Attempt++
+	j.AttemptedAt = now
+	j.AttemptedBy = drover.WorkerID(ctx)
+	j.LeaseExpiresAt = now.Add(m.lease)
+	j.DeadlineAt = time.Time{}
+	j.Progress = nil
+	if m.timeLimit > 0 {
+		j.DeadlineAt = now.Add(m.timeLimit)
+		j.LeaseExpiresAt = earlier(j.LeaseExpiresAt, j.DeadlineAt)
+	}
+	return clone(j)
 }
 
 // Extend implements drover.Transport.
@@ -257,13 +300,17 @@ func (m *Memory) Complete(_ context.Context, l drover.Lease, output json.RawMess
 	})
 }
 
-// Fail implements drover.Transport. The job is left failed, and RunAt records when it
-// would retry.
+// Fail implements drover.Transport. Without MaxAttempts the job is left failed, and RunAt
+// records when it would retry.
 func (m *Memory) Fail(_ context.Context, l drover.Lease, f drover.Failure) error {
 	return m.settle(l, "fail", func(j *drover.RawJob) {
-		j.State, j.Error, j.Failures, j.FinishedAt = drover.StateFailed, f.Error, j.Failures+1, time.Now()
-		j.Errors = append(j.Errors, drover.AttemptError{Attempt: j.Attempt, At: j.FinishedAt, Worker: j.AttemptedBy, Error: f.Error})
-		j.RunAt = time.Now().Add(f.RetryAfter)
+		now := time.Now()
+		j.State, j.Error, j.Failures, j.FinishedAt = drover.StateFailed, f.Error, j.Failures+1, now
+		j.Errors = append(j.Errors, drover.AttemptError{Attempt: j.Attempt, At: now, Worker: j.AttemptedBy, Error: f.Error})
+		j.RunAt = now.Add(f.RetryAfter)
+		if limit := cmp.Or(j.MaxAttempts, m.maxAttempts); m.maxAttempts > 0 && j.Failures < limit {
+			j.State, j.FinishedAt = readyAt(j.RunAt, now), time.Time{}
+		}
 	})
 }
 
