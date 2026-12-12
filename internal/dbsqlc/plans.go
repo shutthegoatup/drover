@@ -3,6 +3,7 @@ package dbsqlc
 // JobQueries are the statements on the job table, by name, for tests of their plans.
 var JobQueries = map[string]string{
 	"CancelJob":                   cancelJob,
+	"CancelJobs":                  cancelJobs,
 	"CancelLease":                 cancelLease,
 	"ClaimJobs":                   claimJobs,
 	"CompleteJob":                 completeJob,
@@ -34,4 +35,10 @@ var JobQueries = map[string]string{
 	"ReleaseDependents":           releaseDependents,
 	"ReleaseJob":                  releaseJob,
 	"RetryJob":                    retryJob,
+	"RetryJobs":                   retryJobs,
+	"WalkAvailable":               walkAvailable,
+	"WalkFinished":                walkFinished,
+	"WalkPending":                 walkPending,
+	"WalkRunning":                 walkRunning,
+	"WalkScheduled":               walkScheduled,
 }

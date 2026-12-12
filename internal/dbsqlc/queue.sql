@@ -54,6 +54,17 @@ WHERE name > @after
 ORDER BY name
 LIMIT @max;
 
+-- Keeps the time of the first pause, so pausing again changes nothing.
+-- name: PauseQueue :execrows
+UPDATE /* TEMPLATE: schema */queue
+SET paused_at = coalesce(paused_at, sqlc.narg('now')::timestamptz, statement_timestamp())
+WHERE name = @name;
+
+-- name: ResumeQueue :execrows
+UPDATE /* TEMPLATE: schema */queue
+SET paused_at = NULL
+WHERE name = @name;
+
 -- name: DeleteQueue :execrows
 DELETE FROM /* TEMPLATE: schema */queue
 WHERE name = @name;

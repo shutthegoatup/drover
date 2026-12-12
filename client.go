@@ -70,6 +70,7 @@ type Client struct {
 	logger       *slog.Logger
 	defaults     QueueConfig
 	depthCap     int
+	bulkPage     int
 	fetchRetries int
 	retryWait    func(retry int) time.Duration
 	trace        func(context.Context) json.RawMessage
@@ -122,6 +123,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		logger:       cfg.Logger,
 		defaults:     defaults,
 		depthCap:     cfg.DepthCap,
+		bulkPage:     1000,
 		fetchRetries: max(cfg.FetchRetries, 0),
 		retryWait:    raceRetryWait,
 		trace:        cfg.Trace,

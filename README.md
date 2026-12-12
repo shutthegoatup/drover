@@ -96,6 +96,17 @@ c.Send(ctx, "report", Report{}, drover.AfterFinished(a.ID, b.ID))
 In one `SendMany`, give jobs their ids with `drover.ID` and the others can depend on them.
 A job that waits for others cannot hold a dedupe key.
 
+## Pausing queues and changing jobs in bulk
+
+`PauseQueue` stops every worker, over HTTP too, fetching a queue's jobs until
+`ResumeQueue`; jobs already running finish, and sends are still accepted. `CancelJobs` and
+`RetryJobs` do what `CancelJob` and `RetryJob` do to each of a queue's jobs that match a
+filter, a page at a time:
+
+```go
+n, err := c.RetryJobs(ctx, drover.JobFilter{Queue: "emails", States: []drover.State{drover.StateFailed}})
+```
+
 ## Workers without a database connection
 
 `droverhttp` serves the lease protocol over HTTP and is a client of it, so the same worker

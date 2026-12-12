@@ -224,6 +224,7 @@ type Queue struct {
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	History       bool
+	PausedAt      *time.Time
 }
 
 type Schedule struct {

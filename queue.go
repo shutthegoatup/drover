@@ -114,6 +114,8 @@ type QueueInfo struct {
 	Config    QueueConfig
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	// PausedAt is when PauseQueue paused the queue; zero while it is not paused.
+	PausedAt time.Time
 }
 
 // DeclareQueue creates the queue, or updates its settings if it exists. Settings are read
@@ -186,6 +188,30 @@ func (c *Client) Queues(ctx context.Context) ([]*QueueInfo, error) {
 	}
 }
 
+// PauseQueue stops every worker fetching the queue's jobs until ResumeQueue: Fetch claims
+// none of them, whichever client or HTTP server it reaches. Jobs already running go on and
+// settle as usual, sends are still accepted, and the supervisor still promotes, expires,
+// fires schedules and retains as before. A pause is the queue's state, not its config, so
+// DeclareQueue leaves it as it is. Pausing a paused queue keeps the time it was first paused.
+// The claims of a drover from before PauseQueue, as during a rolling deploy, ignore a pause.
+func (c *Client) PauseQueue(ctx context.Context, name string) error {
+	n, err := c.queries.PauseQueue(ctx, c.conn(), dbsqlc.PauseQueueParams{Name: name, Now: c.clock()})
+	if err == nil && n == 0 {
+		err = fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+	}
+	return err
+}
+
+// ResumeQueue lets workers fetch the queue's jobs again after PauseQueue. Each worker finds
+// them at its next poll.
+func (c *Client) ResumeQueue(ctx context.Context, name string) error {
+	n, err := c.queries.ResumeQueue(ctx, c.conn(), name)
+	if err == nil && n == 0 {
+		err = fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+	}
+	return err
+}
+
 // DeleteQueue deletes the queue and all its jobs, which costs time in proportion to the
 // number of jobs. Stop sending to the queue first: a job sent while it is deleted can be
 // left behind. Jobs elsewhere that waited for one of its unfinished jobs are released as if
@@ -236,7 +262,7 @@ func queueInfo(q dbsqlc.Queue) *QueueInfo {
 	if q.MaxRunning != nil {
 		cfg.MaxRunning = int(*q.MaxRunning)
 	}
-	return &QueueInfo{Name: q.Name, Config: cfg, CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt}
+	return &QueueInfo{Name: q.Name, Config: cfg, CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt, PausedAt: deref(q.PausedAt)}
 }
 
 func positive(d time.Duration) *time.Duration {

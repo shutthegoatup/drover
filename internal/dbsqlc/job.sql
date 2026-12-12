@@ -302,7 +302,8 @@ WITH clock AS (
 settings AS (
     SELECT name, lease, time_limit, max_running
     FROM /* TEMPLATE: schema */queue
-    WHERE name = @queue
+    -- A paused queue has no settings row, so room is empty and nothing is picked.
+    WHERE name = @queue AND paused_at IS NULL
 ),
 room AS (
     SELECT CASE
@@ -747,6 +748,63 @@ FROM /* TEMPLATE: schema */queue AS q, clock AS c
 WHERE j.id = @id AND j.state IN ('failed', 'cancelled') AND q.name = j.queue
 RETURNING j.*;
 
+-- Cancels those of the jobs in one of the states as CancelJob does, locking them in id order
+-- so that two bulk cancels cannot deadlock, and returns the ones it cancelled.
+-- name: CancelJobs :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+),
+prior AS (
+    SELECT p.id, p.state, p.attempt, p.attempted_at, p.attempted_by, coalesce(q.history, false) AS history
+    FROM /* TEMPLATE: schema */job AS p
+    -- Left, as a job can outlive its queue, and must still settle.
+    LEFT JOIN /* TEMPLATE: schema */queue AS q ON q.name = p.queue
+    WHERE p.id = ANY(@id::uuid[])
+        AND p.state::text = ANY(@states::text[])
+        AND p.state IN ('pending', 'scheduled', 'available', 'running')
+    ORDER BY p.id
+    FOR UPDATE OF p
+),
+recorded AS (
+    INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
+    SELECT p.id, p.attempt, p.attempted_at, c.now, 'cancelled', p.attempted_by, NULL::jsonb
+    FROM prior AS p
+    CROSS JOIN clock AS c
+    WHERE p.history AND p.state = 'running'
+    ON CONFLICT DO NOTHING
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'cancelled',
+    finished_at = c.now,
+    lease_expires_at = NULL,
+    waiting = 0
+FROM clock AS c, prior AS p
+WHERE j.id = p.id AND j.id = ANY(@id::uuid[]) AND j.state IN ('pending', 'scheduled', 'available', 'running')
+RETURNING j.id;
+
+-- Retries those of the jobs in one of the states as RetryJob does, and returns the ones it
+-- retried. It fails whole if one would take a key that another job holds.
+-- name: RetryJobs :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */job AS j
+SET
+    state = 'available',
+    run_at = c.now,
+    finished_at = NULL,
+    max_attempts = CASE
+        WHEN j.failures >= coalesce(j.max_attempts, q.max_attempts) THEN j.failures + 1
+        ELSE j.max_attempts
+    END
+FROM /* TEMPLATE: schema */queue AS q, clock AS c
+WHERE j.id = ANY(@id::uuid[])
+    AND j.state::text = ANY(@states::text[])
+    AND j.state IN ('failed', 'cancelled')
+    AND q.name = j.queue
+RETURNING j.id;
+
 -- name: SetJobPriority :one
 UPDATE /* TEMPLATE: schema */job AS j
 SET priority = @priority::integer
@@ -845,6 +903,70 @@ WHERE queue = @queue
     AND (finished_at, id) > (@after_finished_at::timestamptz, @after_id::uuid)
 ORDER BY finished_at, id
 LIMIT @max;
+
+-- A bulk operation walks the queue's jobs in a state with these, a page at a time in the
+-- order its listing above takes, and changes those of each page that match its filter. Each
+-- reads what its listing does, but not the jobs' payloads.
+-- name: WalkAvailable :many
+(
+    SELECT a.id, a.key, a.created_at, a.priority, a.run_at, a.finished_at
+    FROM /* TEMPLATE: schema */job AS a
+    WHERE a.queue = @queue::text
+        AND a.state = 'available'
+        AND a.priority = @after_priority::integer
+        AND (a.run_at, a.id) > (@after_run_at::timestamptz, @after_id::uuid)
+    ORDER BY a.run_at, a.id
+    LIMIT @max::integer
+)
+UNION ALL
+(
+    SELECT b.id, b.key, b.created_at, b.priority, b.run_at, b.finished_at
+    FROM /* TEMPLATE: schema */job AS b
+    WHERE b.queue = @queue::text AND b.state = 'available' AND b.priority < @after_priority::integer
+    ORDER BY b.priority DESC, b.run_at, b.id
+    LIMIT @max::integer
+)
+ORDER BY priority DESC, run_at, id
+LIMIT @max::integer;
+
+-- name: WalkScheduled :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.state = 'scheduled'
+    AND j.queue = @queue
+    AND (j.run_at, j.id) > (@after_run_at::timestamptz, @after_id::uuid)
+ORDER BY j.run_at, j.id
+LIMIT @max;
+
+-- name: WalkPending :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.queue = @queue AND j.state = 'pending' AND j.id > @after_id
+ORDER BY j.id
+LIMIT @max;
+
+-- name: WalkRunning :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.queue = @queue AND j.state = 'running' AND j.id > @after_id
+ORDER BY j.id
+LIMIT @max;
+
+-- Stops at @until, so that a job that finishes again while the walk goes on, as a retried
+-- one can, is not met twice.
+-- name: WalkFinished :many
+SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+FROM /* TEMPLATE: schema */job AS j
+WHERE j.queue = @queue
+    AND j.state = @state
+    AND j.state IN ('completed', 'failed', 'cancelled')
+    AND (j.finished_at, j.id) > (@after_finished_at::timestamptz, @after_id::uuid)
+    AND j.finished_at <= @until::timestamptz
+ORDER BY j.finished_at, j.id
+LIMIT @max;
+
+-- name: DatabaseNow :one
+SELECT statement_timestamp()::timestamptz AS now;
 
 -- name: Depth :one
 SELECT
