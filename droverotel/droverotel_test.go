@@ -416,3 +416,22 @@ func TestHooksRecordUnderAHandlersContext(t *testing.T) {
 		t.Errorf("pass rows %d, want 3", n)
 	}
 }
+
+// A middleware that refuses the job without calling next still has it settled in the
+// attempt's span, not the span around Run.
+func TestSettleJoinsTheSpanWhenAMiddlewareShortCircuits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSetup(t, Config{})
+		cfg := drover.WorkerConfig{Middleware: []drover.Middleware{func(drover.Handler) drover.Handler {
+			return func(context.Context, *drover.RawJob) error { return errors.New("refused") }
+		}}}
+		tr, _, run := s.work(t, cfg, func(context.Context, *drover.RawJob) error { return nil })
+		sp := s.processSpan(t)
+		if len(tr.settles) != 1 {
+			t.Fatalf("%d settles, want 1", len(tr.settles))
+		}
+		if got := tr.settles[0].SpanID(); got != sp.SpanContext().SpanID() {
+			t.Errorf("settled in span %v, want the attempt's %v (Run's is %v)", got, sp.SpanContext().SpanID(), run.SpanID())
+		}
+	})
+}
