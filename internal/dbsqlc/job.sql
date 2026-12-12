@@ -19,12 +19,13 @@ input AS (
         unnest(@unique_scope::text[]) AS unique_scope,
         unnest(@unique_period::interval[]) AS unique_period,
         unnest(@trace::jsonb[]) AS trace,
-        unnest(@tags::jsonb[]) AS tags
+        unnest(@tags::jsonb[]) AS tags,
+        unnest(@group_key::text[]) AS group_key
 ),
 inserted AS (
     INSERT INTO /* TEMPLATE: schema */job AS j (
         id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, unique_slot,
-        trace, tags, created_at
+        trace, tags, group_key, created_at
     )
     SELECT
         i.id,
@@ -41,6 +42,7 @@ inserted AS (
         CASE WHEN jsonb_array_length(i.tags) > 0 THEN ARRAY(
             SELECT g.tag FROM jsonb_array_elements_text(i.tags) WITH ORDINALITY AS g (tag, n) ORDER BY g.n
         ) END,
+        i.group_key,
         c.now
     FROM input AS i
     JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
@@ -88,7 +90,8 @@ input AS (
         unnest(@unique_scope::text[]) AS unique_scope,
         unnest(@unique_period::interval[]) AS unique_period,
         unnest(@trace::jsonb[]) AS trace,
-        unnest(@tags::jsonb[]) AS tags
+        unnest(@tags::jsonb[]) AS tags,
+        unnest(@group_key::text[]) AS group_key
 ),
 deps AS (
     SELECT
@@ -135,7 +138,7 @@ tally AS (
 inserted AS (
     INSERT INTO /* TEMPLATE: schema */job AS j (
         id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, unique_slot,
-        trace, tags, created_at, depends_on, waiting, finished_at, error
+        trace, tags, group_key, created_at, depends_on, waiting, finished_at, error
     )
     SELECT
         i.id,
@@ -157,6 +160,7 @@ inserted AS (
         CASE WHEN jsonb_array_length(i.tags) > 0 THEN ARRAY(
             SELECT g.tag FROM jsonb_array_elements_text(i.tags) WITH ORDINALITY AS g (tag, n) ORDER BY g.n
         ) END,
+        i.group_key,
         c.now,
         d.depends_on,
         CASE WHEN d.broken IS NULL THEN coalesce(d.waiting, 0) ELSE 0 END,
@@ -236,8 +240,8 @@ SELECT
 FROM input AS i
 ORDER BY i.ord;
 
--- A debounced send replaces the payload, run time and tags of the job that holds its key
--- until first claimed, or inserts a new one.
+-- A debounced send replaces the payload, run time, tags and group of the job that holds its
+-- key until first claimed, or inserts a new one.
 -- name: DebounceJob :one
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
@@ -245,7 +249,7 @@ WITH clock AS (
 upserted AS (
     INSERT INTO /* TEMPLATE: schema */job AS j (
         id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, trace, tags,
-        created_at
+        group_key, created_at
     )
     SELECT
         @id::uuid,
@@ -259,6 +263,7 @@ upserted AS (
         'queued',
         sqlc.narg('trace')::jsonb,
         sqlc.narg('tags')::text[],
+        @group_key::text,
         c.now
     FROM /* TEMPLATE: schema */queue AS q
     CROSS JOIN clock AS c
@@ -278,7 +283,8 @@ upserted AS (
         run_at = excluded.run_at,
         max_attempts = excluded.max_attempts,
         trace = excluded.trace,
-        tags = excluded.tags
+        tags = excluded.tags,
+        group_key = excluded.group_key
     WHERE j.unique_scope = 'queued' AND j.attempt = 0
     RETURNING j.id
 )
@@ -288,13 +294,15 @@ SELECT
     )::boolean AS queue_exists,
     coalesce((SELECT u.id FROM upserted AS u), '00000000-0000-0000-0000-000000000000')::uuid AS id;
 
--- Runs before ClaimJobs in the same transaction. On a queue with max_running it takes the
--- queue's row lock, so that ClaimJobs, a later statement, counts every earlier claim.
+-- Runs before ClaimJobs in the same transaction. On a queue with max_running or
+-- max_running_per_group it takes the queue's row lock, so that ClaimJobs, a later
+-- statement, counts every earlier claim.
 -- name: GateQueue :one
 WITH locked AS (
-    SELECT l.name
+    SELECT l.name, l.max_running_per_group
     FROM /* TEMPLATE: schema */queue AS l
-    WHERE l.name = @queue::text AND l.max_running IS NOT NULL
+    WHERE l.name = @queue::text
+        AND (l.max_running IS NOT NULL OR l.max_running_per_group IS NOT NULL)
     FOR NO KEY UPDATE
 )
 SELECT
@@ -304,14 +312,24 @@ SELECT
     EXISTS (SELECT 1 FROM locked)::boolean AS limited,
     EXISTS (
         SELECT 1 FROM /* TEMPLATE: schema */queue AS h WHERE h.name = @queue::text AND h.history
-    )::boolean AS history;
+    )::boolean AS history,
+    EXISTS (
+        SELECT 1 FROM locked AS g WHERE g.max_running_per_group IS NOT NULL
+    )::boolean AS grouped;
 
+-- A queue without max_running_per_group takes its ready jobs in order. One with it takes
+-- them a group at a time, from the first group after @after_group around to it, unkeyed
+-- jobs being the group ''. Each step finds the next group with one probe of
+-- job_available_group however many jobs the last one has waiting, counts that group's
+-- running jobs, and takes its first jobs up to its room. A group with room yields a job,
+-- so a claim takes as many steps as the jobs it takes and the groups it finds full, which
+-- cannot outnumber the queue's running jobs.
 -- name: ClaimJobs :many
-WITH clock AS (
+WITH RECURSIVE clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 ),
 settings AS (
-    SELECT name, lease, time_limit, max_running
+    SELECT name, lease, time_limit, max_running, max_running_per_group
     FROM /* TEMPLATE: schema */queue
     -- A paused queue has no settings row, so room is empty and nothing is picked.
     WHERE name = @queue AND paused_at IS NULL
@@ -324,16 +342,129 @@ room AS (
             FROM /* TEMPLATE: schema */job AS r
             WHERE r.queue = s.name AND r.state = 'running'
         )::integer))
-    END AS n
+    END AS n,
+    s.max_running_per_group AS per_group
     FROM settings AS s
 ),
-picked AS (
+in_order AS (
     SELECT p.id
     FROM /* TEMPLATE: schema */job AS p
     WHERE p.queue = @queue AND p.state = 'available'
     ORDER BY p.priority DESC, p.run_at, p.id
-    LIMIT coalesce((SELECT n FROM room), 0)
+    LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NULL), 0)
     FOR UPDATE SKIP LOCKED
+),
+-- The groups with ready jobs, in claim order. Wrapped says the walk has passed the last
+-- group and begun again from the first, and it stops at the first group past @after_group.
+-- Each OFFSET 0 keeps the planner from inlining a subquery whose probes it would then run
+-- once for each reference to their result.
+walk (group_key, wrapped) AS (
+    SELECT n.group_key, n.wrapped
+    FROM room AS r
+    CROSS JOIN LATERAL (
+        SELECT
+            coalesce(a.next, (
+                SELECT g.group_key
+                FROM /* TEMPLATE: schema */job AS g
+                WHERE g.queue = @queue AND g.state = 'available'
+                ORDER BY g.group_key
+                LIMIT 1
+            )) AS group_key,
+            a.next IS NULL AS wrapped
+        FROM (
+            SELECT (
+                SELECT g.group_key
+                FROM /* TEMPLATE: schema */job AS g
+                WHERE g.queue = @queue AND g.state = 'available' AND g.group_key > @after_group::text
+                ORDER BY g.group_key
+                LIMIT 1
+            ) AS next
+            OFFSET 0
+        ) AS a
+        OFFSET 0
+    ) AS n
+    WHERE r.per_group IS NOT NULL
+        AND n.group_key IS NOT NULL
+        AND (NOT n.wrapped OR n.group_key <= @after_group::text)
+    UNION ALL
+    SELECT n.group_key, n.wrapped
+    FROM walk AS w
+    CROSS JOIN LATERAL (
+        SELECT
+            CASE WHEN a.next IS NULL AND NOT w.wrapped THEN (
+                SELECT g.group_key
+                FROM /* TEMPLATE: schema */job AS g
+                WHERE g.queue = @queue AND g.state = 'available'
+                ORDER BY g.group_key
+                LIMIT 1
+            ) ELSE a.next END AS group_key,
+            w.wrapped OR a.next IS NULL AS wrapped
+        FROM (
+            SELECT (
+                SELECT g.group_key
+                FROM /* TEMPLATE: schema */job AS g
+                WHERE g.queue = @queue AND g.state = 'available' AND g.group_key > w.group_key
+                ORDER BY g.group_key
+                LIMIT 1
+            ) AS next
+            OFFSET 0
+        ) AS a
+        OFFSET 0
+    ) AS n
+    WHERE n.group_key IS NOT NULL AND (NOT n.wrapped OR n.group_key <= @after_group::text)
+),
+-- Unkeyed jobs are limited only by the queue's room. The <> '' lets job_running_group,
+-- which holds only grouped jobs, count a group's. Materialized, so that each group's
+-- running jobs are counted once; it is still read only as far as candidates needs.
+slots AS MATERIALIZED (
+    SELECT w.group_key, CASE
+        WHEN w.group_key = '' THEN @max::integer
+        ELSE r.per_group - (
+            SELECT count(*)
+            FROM (
+                SELECT 1
+                FROM /* TEMPLATE: schema */job AS b
+                WHERE b.queue = @queue
+                    AND b.state = 'running'
+                    AND b.group_key <> ''
+                    AND b.group_key = w.group_key
+                LIMIT r.per_group
+            ) AS busy
+        )::integer
+    END AS room
+    FROM walk AS w
+    CROSS JOIN room AS r
+),
+-- Read without locks, so that a group whose next job is locked, by a cancel say, is passed
+-- over rather than served out of order.
+candidates AS (
+    SELECT k.id
+    FROM slots AS w
+    CROSS JOIN LATERAL (
+        SELECT h.id
+        FROM /* TEMPLATE: schema */job AS h
+        WHERE h.queue = @queue AND h.state = 'available' AND h.group_key = w.group_key
+        ORDER BY h.priority DESC, h.run_at, h.id
+        LIMIT w.room
+    ) AS k
+    LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NOT NULL), 0)
+),
+-- One candidate at a time by its id: with the queue's whole set of ready ids in reach, the
+-- planner would AND them with the few ids looked up and read the queue's backlog to do it.
+by_group AS (
+    SELECT l.id
+    FROM candidates AS c
+    CROSS JOIN LATERAL (
+        SELECT p.id
+        FROM /* TEMPLATE: schema */job AS p
+        WHERE p.id = c.id AND p.state = 'available'
+        FOR UPDATE SKIP LOCKED
+    ) AS l
+),
+picked AS (
+    SELECT o.id FROM in_order AS o
+    UNION ALL
+    SELECT g.id FROM by_group AS g
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -491,7 +622,7 @@ failed AS (
         AND (NOT @expired_only::boolean OR j.lease_expires_at <= c.now)
     RETURNING
         j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.errors,
-        j.trace, j.tags, j.attempt, j.attempted_at, j.attempted_by, j.outcome, t.exhausted,
+        j.trace, j.tags, j.group_key, j.attempt, j.attempted_at, j.attempted_by, j.outcome, t.exhausted,
         t.dead_letter, t.dead_letter_id
 ),
 recorded AS (
@@ -505,12 +636,12 @@ recorded AS (
 ),
 dead AS (
     INSERT INTO /* TEMPLATE: schema */job (
-        id, queue, state, priority, data, run_at, trace, tags, origin_id, origin_queue,
+        id, queue, state, priority, data, run_at, trace, tags, group_key, origin_id, origin_queue,
         origin_error, origin_errors, created_at
     )
     SELECT
         f.dead_letter_id, f.dead_letter, 'available', f.priority, f.data, c.now, f.trace, f.tags,
-        f.id, f.queue, f.error, f.errors, c.now
+        f.group_key, f.id, f.queue, f.error, f.errors, c.now
     FROM failed AS f
     CROSS JOIN clock AS c
     WHERE f.exhausted AND f.dead_letter IS NOT NULL

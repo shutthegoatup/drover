@@ -75,6 +75,9 @@ type Client struct {
 	retryWait    func(retry int) time.Duration
 	trace        func(context.Context) json.RawMessage
 	now          func() time.Time
+	// groupTurns holds, by queue, the group a fetch from a queue with MaxRunningPerGroup
+	// took its last job from, for the next fetch to start after.
+	groupTurns *sync.Map
 }
 
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
@@ -128,6 +131,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		retryWait:    raceRetryWait,
 		trace:        cfg.Trace,
 		now:          cfg.Now,
+		groupTurns:   &sync.Map{},
 	}, nil
 }
 

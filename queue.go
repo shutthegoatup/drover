@@ -45,6 +45,21 @@ type QueueConfig struct {
 	// Default no limit. Negative: no limit.
 	MaxRunning int
 
+	// MaxRunningPerGroup bounds how many of the queue's jobs sent with the same Group run at
+	// once across every worker; 1 runs each group's jobs one at a time. Jobs without a group
+	// are not bounded by it, though MaxRunning still bounds them with the rest. Default no
+	// limit. Negative: no limit.
+	//
+	// Within a group, jobs start in the order the queue serves them, highest priority first
+	// and then by run time; a retried job rejoins that order when it is ready again, so a
+	// later one of its group can start while it waits. Fetch takes the groups in turn rather
+	// than comparing priorities across them, so a backlog in one cannot hold back the others,
+	// and its cost grows with the jobs it takes and the groups it finds at their limit, not
+	// with the jobs waiting. Like MaxRunning, the limit counts leases: a job whose lease ran
+	// out no longer counts, though its handler may still run. The fetches of a drover from
+	// before MaxRunningPerGroup, as during a rolling deploy, ignore it.
+	MaxRunningPerGroup int
+
 	// History keeps a record of each of a job's attempts, read with Client.Attempts: when
 	// it started and ended, how, on which worker, and its error. It costs a row written as
 	// each attempt ends. Set in either this config or the client's QueueDefaults.
@@ -96,6 +111,9 @@ func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
 	if cfg.MaxRunning == 0 {
 		cfg.MaxRunning = defaults.MaxRunning
 	}
+	if cfg.MaxRunningPerGroup == 0 {
+		cfg.MaxRunningPerGroup = defaults.MaxRunningPerGroup
+	}
 	cfg.History = cfg.History || defaults.History
 	switch {
 	case cfg.MaxAttempts < 0:
@@ -137,18 +155,19 @@ func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig)
 		cfg.DeadLetter = ""
 	}
 	err = c.queries.DeclareQueue(ctx, c.conn(), dbsqlc.DeclareQueueParams{
-		Name:          name,
-		MaxAttempts:   int32(cfg.MaxAttempts),
-		RetryDelay:    max(cfg.RetryDelay, 0),
-		RetryBackoff:  cfg.Backoff == Exponential,
-		RetryDelayMax: positive(cfg.RetryDelayMax),
-		Lease:         cfg.Lease,
-		TimeLimit:     positive(cfg.TimeLimit),
-		Retention:     nonNegative(cfg.Retention),
-		DeadLetter:    nonEmpty(cfg.DeadLetter),
-		MaxRunning:    positiveInt(cfg.MaxRunning),
-		History:       cfg.History,
-		Now:           c.clock(),
+		Name:               name,
+		MaxAttempts:        int32(cfg.MaxAttempts),
+		RetryDelay:         max(cfg.RetryDelay, 0),
+		RetryBackoff:       cfg.Backoff == Exponential,
+		RetryDelayMax:      positive(cfg.RetryDelayMax),
+		Lease:              cfg.Lease,
+		TimeLimit:          positive(cfg.TimeLimit),
+		Retention:          nonNegative(cfg.Retention),
+		DeadLetter:         nonEmpty(cfg.DeadLetter),
+		MaxRunning:         positiveInt(cfg.MaxRunning),
+		MaxRunningPerGroup: positiveInt(cfg.MaxRunningPerGroup),
+		History:            cfg.History,
+		Now:                c.clock(),
 	})
 	if pgCode(err) == foreignKeyViolation {
 		return fmt.Errorf("%w: dead-letter queue %q of %q", ErrQueueNotFound, cfg.DeadLetter, name)
@@ -258,9 +277,12 @@ func queueInfo(q dbsqlc.Queue) *QueueInfo {
 	if q.RetryBackoff {
 		cfg.Backoff = Exponential
 	}
-	cfg.MaxRunning = -1
+	cfg.MaxRunning, cfg.MaxRunningPerGroup = -1, -1
 	if q.MaxRunning != nil {
 		cfg.MaxRunning = int(*q.MaxRunning)
+	}
+	if q.MaxRunningPerGroup != nil {
+		cfg.MaxRunningPerGroup = int(*q.MaxRunningPerGroup)
 	}
 	return &QueueInfo{Name: q.Name, Config: cfg, CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt, PausedAt: deref(q.PausedAt)}
 }

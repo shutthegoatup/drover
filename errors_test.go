@@ -33,6 +33,8 @@ func TestBadArgumentsAreErrInvalid(t *testing.T) {
 		"PutSchedule zone":         c.PutSchedule(ctx, with(func(s *Schedule) { s.TimeZone = "Nowhere/Nope" })),
 		"PutSchedule data":         c.PutSchedule(ctx, with(func(s *Schedule) { s.Data = bad })),
 		"PutSchedule tags":         c.PutSchedule(ctx, with(func(s *Schedule) { s.Tags = []string{""} })),
+		"PutSchedule group":        c.PutSchedule(ctx, with(func(s *Schedule) { s.Group = "\x00" })),
+		"Send group":               second(c.Send(ctx, "q", 1, Group(""))),
 		"Fetch limit":              second(c.Fetch(ctx, "q", 0)),
 		"ListJobs limit":           second(c.ListJobs(ctx, "q", StateAvailable, ListOptions{Limit: -1})),
 		"ListJobs cursor":          second(c.ListJobs(ctx, "q", StateAvailable, ListOptions{After: "!"})),

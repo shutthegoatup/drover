@@ -30,7 +30,7 @@ func duration(ms int64) time.Duration { return time.Duration(ms) * time.Millisec
 func toWire(j *drover.RawJob) wire.Job {
 	w := wire.Job{
 		ID: j.ID, Queue: j.Queue, Attempt: j.Attempt, Failures: j.Failures,
-		MaxAttempts: j.MaxAttempts, Priority: j.Priority, Key: j.Key, Tags: j.Tags, Data: j.Data,
+		MaxAttempts: j.MaxAttempts, Priority: j.Priority, Key: j.Key, Tags: j.Tags, Group: j.Group, Data: j.Data,
 		Trace: j.Trace, CreatedAt: j.CreatedAt, DependsOn: j.DependsOn,
 		LeaseMS: millis(j.LeaseExpiresAt.Sub(j.AttemptedAt)), Errors: errorsToWire(j.Errors), History: j.History,
 	}
@@ -63,7 +63,7 @@ func errorsFromWire(errs []wire.AttemptError) []drover.AttemptError {
 func fromWire(w wire.Job, sent time.Time) *drover.RawJob {
 	j := &drover.RawJob{
 		ID: w.ID, Queue: w.Queue, State: drover.StateRunning, Data: w.Data, Priority: w.Priority,
-		Attempt: w.Attempt, Failures: w.Failures, MaxAttempts: w.MaxAttempts, Key: w.Key, Tags: w.Tags,
+		Attempt: w.Attempt, Failures: w.Failures, MaxAttempts: w.MaxAttempts, Key: w.Key, Tags: w.Tags, Group: w.Group,
 		CreatedAt: w.CreatedAt, AttemptedAt: sent, LeaseExpiresAt: sent.Add(duration(w.LeaseMS)),
 		Trace: w.Trace, DependsOn: w.DependsOn, Errors: errorsFromWire(w.Errors), History: w.History,
 	}

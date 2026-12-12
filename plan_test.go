@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/shutthegoatup/drover/internal/dbsqlc"
 )
 
@@ -28,12 +30,14 @@ func TestPlans(t *testing.T) {
 	p := pool(t)
 	s := c.Schema()
 
-	// One queue holds most jobs, 999 others share the rest. Most jobs are finished.
+	// One queue holds most jobs, 999 others share the rest. Most jobs are finished. A third
+	// are in one of 997 groups.
 	load := fmt.Sprintf(`
 		INSERT INTO %[1]s.queue (name, max_attempts, retry_delay, retry_backoff, lease, created_at, updated_at)
 		SELECT 'q' || n, 5, '10s', true, '1m', now(), now() FROM generate_series(0, 999) AS n;
 		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at, attempt,
-			attempted_at, lease_expires_at, finished_at, key, unique_scope, unique_slot, waiting)
+			attempted_at, lease_expires_at, finished_at, key, unique_scope, unique_slot, waiting,
+			group_key)
 		SELECT
 			gen_random_uuid(),
 			CASE WHEN n %% 10 < 6 THEN 'q0' ELSE 'q' || (n %% 999 + 1) END,
@@ -49,7 +53,8 @@ func TestPlans(t *testing.T) {
 			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN 'k' || n END,
 			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN 'period'::%[1]s.unique_scope END,
 			CASE WHEN n %% 5 = 0 AND st <> 'pending' THEN now() END,
-			CASE WHEN st = 'pending' THEN 1 ELSE 0 END
+			CASE WHEN st = 'pending' THEN 1 ELSE 0 END,
+			CASE WHEN n %% 3 = 0 THEN 'g' || (n %% 997) ELSE '' END
 		FROM generate_series(1, 1000000) AS n
 		CROSS JOIN LATERAL (SELECT (CASE
 			WHEN n %% 100 < 70 THEN 'completed'
@@ -131,6 +136,59 @@ func TestPlans(t *testing.T) {
 			}
 		})
 		t.Logf("%-16s %s", name, strings.Join(scans, ", "))
+	}
+	checkGroupedClaimCost(t, conn.Conn(), s)
+}
+
+// checkGroupedClaimCost runs the claim on a queue of its own whose first group, at its limit,
+// has a backlog at the head of the queue, and checks that the claim reads past it, not
+// through it. The queue's other groups have room, so the claim passes one full group only.
+func checkGroupedClaimCost(t *testing.T, conn *pgx.Conn, schema string) {
+	ctx := t.Context()
+	backlog := fmt.Sprintf(`
+		INSERT INTO %[1]s.queue (name, max_attempts, retry_delay, retry_backoff, lease, created_at,
+			updated_at, max_running_per_group)
+		VALUES ('grouped', 5, '10s', true, '1m', now(), now(), 1);
+		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at, group_key)
+		SELECT gen_random_uuid(), 'grouped', 'available', 5, '{}', now(), now(), 'aaa'
+		FROM generate_series(1, 300000);
+		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at, attempt,
+			attempted_at, lease_expires_at, group_key)
+		VALUES (gen_random_uuid(), 'grouped', 'running', 5, '{}', now(), now(), 1, now(),
+			now() + interval '1 minute', 'aaa');
+		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at, group_key)
+		SELECT gen_random_uuid(), 'grouped', 'available', 0, '{}', now(), now(), 'zzz' || n
+		FROM generate_series(1, 20) AS n;
+		ANALYZE %[1]s.job;`, schema)
+	if _, err := conn.Exec(ctx, backlog); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var raw json.RawMessage
+	err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE plan_claimjobs(NULL, NULL, 'grouped', 10, '')").Scan(&raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []struct {
+		Plan struct {
+			// A fraction from Postgres 18 on.
+			Rows float64 `json:"Actual Rows"`
+			Hit  int     `json:"Shared Hit Blocks"`
+			Read int     `json:"Shared Read Blocks"`
+		}
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || len(out) != 1 {
+		t.Fatalf("reading the plan: %v", err)
+	}
+	p := out[0].Plan
+	t.Logf("grouped claim: %v jobs, %d blocks hit, %d read", p.Rows, p.Hit, p.Read)
+	// Reading through the backlog would visit a heap page for each of its 300,000 jobs.
+	if p.Rows != 10 || p.Hit+p.Read > 2000 {
+		t.Errorf("grouped claim took %v jobs reading %d blocks; want 10, reading past the full group's backlog\n%s", p.Rows, p.Hit+p.Read, raw)
 	}
 }
 

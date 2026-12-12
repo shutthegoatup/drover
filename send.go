@@ -32,6 +32,8 @@ type sendOptions struct {
 	debounce    bool
 	deps        []dependency
 	tags        []string
+	group       string
+	grouped     bool
 }
 
 type dependency struct {
@@ -115,6 +117,32 @@ func tagsJSON(tags []string) []byte {
 	return raw
 }
 
+// Group puts the job in a group, such as the tenant or account it works for, so that the
+// queue's QueueConfig.MaxRunningPerGroup bounds how many of the group's jobs run at once
+// across every worker. With a limit of 1 the group's jobs run one at a time, starting in
+// the order the queue serves them. A group is not a dedupe key, and the two can be given
+// together. It is kept through the job's retries and on its copy in a dead-letter queue, a
+// Debounce replaces it with its own, and it means nothing in a queue without the limit. A
+// group is 1 to 128 bytes of UTF-8 text; the last Group given wins.
+func Group(name string) SendOption {
+	return func(o *sendOptions) { o.group, o.grouped = name, true }
+}
+
+const maxGroupLen = 128
+
+// checkGroup returns an error saying what is wrong with a group set by Group, or nil.
+func checkGroup(g string) error {
+	switch {
+	case g == "":
+		return errors.New("an empty group")
+	case len(g) > maxGroupLen:
+		return fmt.Errorf("group %.20q... is longer than %d bytes", g, maxGroupLen)
+	case !utf8.ValidString(g) || strings.ContainsRune(g, 0):
+		return fmt.Errorf("group %q is not text Postgres can store", g)
+	}
+	return nil
+}
+
 // ID gives the job an id chosen up front, so the sender can record it first. Sending a job
 // whose id exists already is a duplicate. By default each job gets a new UUIDv7.
 func ID(id uuid.UUID) SendOption { return func(o *sendOptions) { o.id = id } }
@@ -154,7 +182,7 @@ func UniqueWhileUnfinished(key string) SendOption {
 	return unique(key, dbsqlc.UniqueScopeUnfinished, 0, false)
 }
 
-// Debounce replaces the payload, priority, run time and tags of the job with the key that no
+// Debounce replaces the payload, priority, run time, tags and group of the job with the key that no
 // worker has claimed yet, or sends a new one. Combined with After, the newest payload runs
 // once the sends stop for that long.
 func Debounce(key string) SendOption {
@@ -314,6 +342,11 @@ func message(msg Message) (prepared, error) {
 	if err := checkTags(o.tags); err != nil {
 		return prepared{}, invalidf("drover: %w", err)
 	}
+	if o.grouped {
+		if err := checkGroup(o.group); err != nil {
+			return prepared{}, invalidf("drover: %w", err)
+		}
+	}
 	if o.id == (uuid.UUID{}) {
 		o.id = uuid.NewV7()
 	}
@@ -386,6 +419,7 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 		arg.UniquePeriod = append(arg.UniquePeriod, o.period)
 		arg.Trace = append(arg.Trace, trace)
 		arg.Tags = append(arg.Tags, tagsJSON(o.tags))
+		arg.GroupKey = append(arg.GroupKey, o.group)
 		for _, d := range o.deps {
 			arg.DepOrd = append(arg.DepOrd, int32(len(arg.DepOrd)))
 			arg.DepJob = append(arg.DepJob, o.id)
@@ -491,7 +525,7 @@ func (c *Client) insertRows(ctx context.Context, db templated, arg dbsqlc.Insert
 		Now: arg.Now, ID: arg.ID, Queue: arg.Queue, Priority: arg.Priority, Data: arg.Data,
 		RunAt: arg.RunAt, Absolute: arg.Absolute, Delay: arg.Delay, MaxAttempts: arg.MaxAttempts,
 		Key: arg.Key, UniqueScope: arg.UniqueScope, UniquePeriod: arg.UniquePeriod, Trace: arg.Trace,
-		Tags: arg.Tags,
+		Tags: arg.Tags, GroupKey: arg.GroupKey,
 	})
 	out := make([]dbsqlc.InsertDependentJobsRow, len(rows))
 	for i, r := range rows {
@@ -545,6 +579,7 @@ func (c *Client) debounce(ctx context.Context, m prepared, trace []byte) (Sent, 
 		Key:         o.key,
 		Trace:       trace,
 		Tags:        o.tags,
+		GroupKey:    o.group,
 		Absolute:    o.absolute,
 		RunAt:       o.runAt,
 		Delay:       o.delay,

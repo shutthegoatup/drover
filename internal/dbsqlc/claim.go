@@ -6,13 +6,13 @@ import "github.com/jackc/pgx/v5"
 // transaction and one round trip. Read their results with ReadClaim.
 func QueueClaim(b *pgx.Batch, rewrite func(string) string, arg ClaimJobsParams) {
 	b.Queue(rewrite(gateQueue), arg.Queue)
-	b.Queue(rewrite(claimJobs), arg.Worker, arg.Now, arg.Queue, arg.Max)
+	b.Queue(rewrite(claimJobs), arg.Worker, arg.Now, arg.Queue, arg.Max, arg.AfterGroup)
 }
 
 // ReadClaim reads the results of the statements QueueClaim added.
 func ReadClaim(br pgx.BatchResults) (GateQueueRow, []Job, error) {
 	var gate GateQueueRow
-	if err := br.QueryRow().Scan(&gate.QueueExists, &gate.Limited, &gate.History); err != nil {
+	if err := br.QueryRow().Scan(&gate.QueueExists, &gate.Limited, &gate.History, &gate.Grouped); err != nil {
 		return gate, nil, err
 	}
 	rows, err := br.Query()

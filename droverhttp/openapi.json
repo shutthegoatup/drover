@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.7.0",
+    "version": "0.8.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -13,7 +13,7 @@
     "/queues/{queue}/fetch": {
       "post": {
         "operationId": "fetchJobs",
-        "summary": "Lease up to limit ready jobs, highest priority first, then oldest first.",
+        "summary": "Lease up to limit ready jobs, highest priority first, then oldest first; from a queue with a per-group limit, a group at a time.",
         "parameters": [
           {
             "$ref": "#/components/parameters/queue"
@@ -488,6 +488,10 @@
               "type": "string"
             }
           },
+          "group": {
+            "type": "string",
+            "description": "The job's group, absent if it has none. Servers before 0.8.0 leave it out."
+          },
           "data": {
             "$ref": "#/components/schemas/AnyJSON"
           },
@@ -816,6 +820,12 @@
               "description": "At most 128 bytes of UTF-8, which a tag of 128 characters may exceed."
             }
           },
+          "group": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The group the job runs in, such as a tenant: a queue with a per-group limit runs at most that many of a group's jobs at once. Kept through its retries and on its dead-letter copy; a debounce replaces that of the job it replaces. At most 128 bytes of UTF-8. Servers before 0.8.0 ignore it."
+          },
           "run_at": {
             "type": "string",
             "format": "date-time",
@@ -830,7 +840,7 @@
           "debounce": {
             "type": "string",
             "minLength": 1,
-            "description": "A key: the send replaces the payload, priority, run time and tags of the queue's unclaimed job with the key, or adds a new one."
+            "description": "A key: the send replaces the payload, priority, run time, tags and group of the queue's unclaimed job with the key, or adds a new one."
           },
           "depends_on": {
             "type": "array",

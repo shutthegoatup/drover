@@ -40,6 +40,10 @@ type Schedule struct {
 	// Tags are given to each job the schedule sends, as the Tags option gives them.
 	Tags []string
 
+	// Group, if set, puts each job the schedule sends in that group, as the Group option
+	// does. A supervisor older than Group sends them without one.
+	Group string
+
 	// NextRunAt is when the schedule next fires; zero until the supervisor has worked it out.
 	NextRunAt time.Time
 }
@@ -58,6 +62,11 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	}
 	if err := checkTags(s.Tags); err != nil {
 		return invalidf("drover: schedule %q: %w", s.Name, err)
+	}
+	if s.Group != "" {
+		if err := checkGroup(s.Group); err != nil {
+			return invalidf("drover: schedule %q: %w", s.Name, err)
+		}
 	}
 	if s.TimeZone == "" {
 		s.TimeZone = "UTC"
@@ -92,7 +101,8 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	return c.queries.PutSchedule(ctx, c.conn(), dbsqlc.PutScheduleParams{
 		Name: s.Name, Queue: s.Queue, Cron: s.Cron, TimeZone: s.TimeZone,
 		Priority: int32(s.Priority), Data: data, RunOnStart: s.RunOnStart, MaxAttempts: maxAttempts,
-		UniqueWhileUnfinished: s.UniqueWhileUnfinished, Tags: nilIfEmpty(s.Tags), Now: c.clock(),
+		UniqueWhileUnfinished: s.UniqueWhileUnfinished, Tags: nilIfEmpty(s.Tags), GroupKey: s.Group,
+		Now: c.clock(),
 	})
 }
 
@@ -117,7 +127,7 @@ func (c *Client) Schedules(ctx context.Context) ([]Schedule, error) {
 			Name: r.Name, Queue: r.Queue, Cron: r.Cron, TimeZone: r.TimeZone,
 			Data: json.RawMessage(r.Data), Priority: int(r.Priority), RunOnStart: r.RunOnStart,
 			MaxAttempts: int(deref(r.MaxAttempts)), UniqueWhileUnfinished: r.UniqueWhileUnfinished,
-			Tags: r.Tags, NextRunAt: deref(r.NextRunAt),
+			Tags: r.Tags, Group: r.GroupKey, NextRunAt: deref(r.NextRunAt),
 		}
 	}
 	return out, nil

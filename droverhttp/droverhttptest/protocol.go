@@ -171,6 +171,8 @@ func TestProtocol(t *testing.T, p Protocol) {
 			sendOne(x, `,"max_attempts":0`),
 			sendOne(x, `,"tags":[""]`),
 			sendOne(x, `,"tags":["a","a"]`),
+			sendOne(x, `,"group":""`),
+			sendOne(x, fmt.Sprintf(`,"group":%q`, strings.Repeat("g", 129))),
 			cycle,
 		} {
 			c.call(t, "sendJobs", "POST", "/jobs", body).problem(t, 400, "bad_request")
@@ -192,6 +194,33 @@ func TestProtocol(t *testing.T, p Protocol) {
 			}
 		}
 		t.Fatalf("job %s was not fetched", id)
+	})
+
+	t.Run("send with a group, fetched with it", func(t *testing.T) {
+		grouped, plain := uuid.NewV7(), uuid.NewV7()
+		c.call(t, "sendJobs", "POST", "/jobs", sendOne(grouped, `,"group":"tenant-1"`)).status(t, 200)
+		c.call(t, "sendJobs", "POST", "/jobs", sendOne(plain, "")).status(t, 200)
+		resp := c.call(t, "fetchJobs", "POST", queue+"/fetch", `{"limit":100}`)
+		resp.status(t, 200)
+		seen := 0
+		for _, j := range resp.array(t, "jobs") {
+			job := object(t, j)
+			switch job["id"] {
+			case grouped.String():
+				seen++
+				if job["group"] != "tenant-1" {
+					t.Errorf("group = %v, want the one sent", job["group"])
+				}
+			case plain.String():
+				seen++
+				if g, ok := job["group"]; ok {
+					t.Errorf("a job sent without a group has group %v", g)
+				}
+			}
+		}
+		if seen != 2 {
+			t.Fatalf("fetched %d of the 2 jobs sent", seen)
+		}
 	})
 }
 

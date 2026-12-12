@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 	"time"
 	"uuid"
@@ -28,6 +29,46 @@ var parityQueues = []string{"a", "b", "f1", "f2", "f", "batch", "gen"}
 // TestMemoryMatchesClient runs the same sends on Postgres and on Memory, and requires the
 // same results from each: what each send reported, and each job's state and error.
 func TestMemoryMatchesClient(t *testing.T) {
+	c := parityClient(t, parityQueues, drover.QueueConfig{MaxAttempts: 1})
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: parityQueues})
+
+	ids := make([]uuid.UUID, 12)
+	for i := range ids {
+		ids[i] = uuid.NewV7()
+	}
+	pg, mem := scenario(t, c, ids), scenario(t, m, ids)
+	sameResults(t, pg, mem)
+}
+
+// TestMemoryMatchesClientGroups fetches from a queue with MaxRunningPerGroup on Postgres and
+// on Memory, and requires each fetch to take the same jobs.
+func TestMemoryMatchesClientGroups(t *testing.T) {
+	c := parityClient(t, []string{"g"}, drover.QueueConfig{MaxAttempts: 1, MaxRunningPerGroup: 2})
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"g"}, MaxRunningPerGroup: 2})
+
+	ids := make([]uuid.UUID, 7)
+	for i := range ids {
+		ids[i] = uuid.NewV7()
+	}
+	pg, mem := groupScenario(t, c, ids), groupScenario(t, m, ids)
+	sameResults(t, pg, mem)
+}
+
+func sameResults(t *testing.T, pg, mem []string) {
+	t.Helper()
+	if len(pg) != len(mem) {
+		t.Fatalf("Postgres recorded %d results, Memory %d", len(pg), len(mem))
+	}
+	for i := range pg {
+		if pg[i] != mem[i] {
+			t.Errorf("result %d: Postgres %s, Memory %s", i, pg[i], mem[i])
+		}
+	}
+}
+
+// parityClient returns a client on a schema of its own, with the queues declared.
+func parityClient(t *testing.T, queues []string, cfg drover.QueueConfig) *drover.Client {
+	t.Helper()
 	url := os.Getenv("DROVER_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("DROVER_TEST_DATABASE_URL is not set")
@@ -51,26 +92,60 @@ func TestMemoryMatchesClient(t *testing.T) {
 	if err := c.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range parityQueues {
-		if err := c.DeclareQueue(ctx, q, drover.QueueConfig{MaxAttempts: 1}); err != nil {
+	for _, q := range queues {
+		if err := c.DeclareQueue(ctx, q, cfg); err != nil {
 			t.Fatal(err)
 		}
 	}
-	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: parityQueues})
+	return c
+}
 
-	ids := make([]uuid.UUID, 12)
-	for i := range ids {
-		ids[i] = uuid.NewV7()
-	}
-	pg, mem := scenario(t, c, ids), scenario(t, m, ids)
-	if len(pg) != len(mem) {
-		t.Fatalf("Postgres recorded %d results, Memory %d", len(pg), len(mem))
-	}
-	for i := range pg {
-		if pg[i] != mem[i] {
-			t.Errorf("result %d: Postgres %s, Memory %s", i, pg[i], mem[i])
+// groupScenario sends jobs in groups to b's queue "g", whose limit is 2 a group, and records
+// which jobs each fetch took.
+func groupScenario(t *testing.T, b backend, ids []uuid.UUID) []string {
+	ctx := t.Context()
+	for i, opts := range [][]drover.SendOption{
+		{drover.Group("a")},
+		{drover.Group("a")},
+		{drover.Group("a"), drover.Priority(5)},
+		{drover.Group("b")},
+		{},
+		{drover.Group("c")},
+		{drover.Group("c")},
+	} {
+		if _, err := b.Send(ctx, "g", i, append(opts, drover.ID(ids[i]))...); err != nil {
+			t.Fatal(err)
 		}
 	}
+	var out []string
+	running := map[uuid.UUID]*drover.RawJob{}
+	fetch := func() {
+		t.Helper()
+		jobs, err := b.Fetch(ctx, "g", 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var took []string
+		for _, j := range jobs {
+			running[j.ID] = j
+			took = append(took, fmt.Sprintf("%d:%q", slices.Index(ids, j.ID), j.Group))
+		}
+		slices.Sort(took)
+		out = append(out, fmt.Sprintf("took %v", took))
+	}
+	fetch()
+	fetch()
+	fetch()
+	first, ok := running[ids[0]]
+	if !ok {
+		t.Fatal("the first job sent did not run")
+	}
+	if err := b.Complete(ctx, first.Lease(), nil); err != nil {
+		t.Fatal(err)
+	}
+	fetch()
+	fetch()
+	return out
 }
 
 // scenario sends the same jobs, with the same ids, to b, and records what happened.

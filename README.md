@@ -11,8 +11,8 @@ so.
   settles with the same lease. Once another attempt has claimed the job, the old lease
   cannot settle it, so a job is never finished twice.
 - Retries with backoff, dead-letter queues, time limits, dedupe keys and debounce, queues
-  limited to N running jobs across the cluster, cron schedules in any time zone, and
-  retention.
+  limited to N running jobs across the cluster, or N per tenant, cron schedules in any time
+  zone, and retention.
 - Jobs that wait for other jobs: run after they complete, or after they finish however
   they ended, for pipelines and fan-in.
 - Every operation's cost is bounded by what it touches, not by the size of the table.
@@ -96,6 +96,36 @@ c.Send(ctx, "report", Report{}, drover.AfterFinished(a.ID, b.ID))
 In one `SendMany`, give jobs their ids with `drover.ID` and the others can depend on them.
 A job that waits for others cannot hold a dedupe key.
 
+## Limits per tenant
+
+`QueueConfig.MaxRunningPerGroup` bounds how many of a queue's jobs in one group run at once
+across the cluster. Name a job's group, such as its tenant, with `drover.Group`; with a
+limit of 1 each group's jobs run one at a time.
+
+```go
+c.DeclareQueue(ctx, "sync", drover.QueueConfig{MaxRunningPerGroup: 1})
+c.Send(ctx, "sync", Sync{Account: 42}, drover.Group("account:42"))
+```
+
+- Jobs without a group are not bounded by it. `MaxRunning` still bounds the whole queue.
+- Within a group, jobs start in the order the queue serves them: by priority, then run
+  time. A failed attempt rejoins that order when it is ready to retry, so with a limit of 1
+  the group's next job can run while it waits: the limit is on what runs at once, not a
+  promise that each job finishes before the next starts. A job that another statement has
+  locked as a fetch claims, as `CancelJob` or `SetJobPriority` do, waits for the next fetch
+  without giving its place to the job behind it.
+- A fetch takes the groups in turn, a group at a time in byte order from where that
+  `Client`'s last fetch left off, with the jobs without a group taking their turn as one
+  more group. A backlog in one group cannot hold back the others, but priorities are not
+  compared between groups.
+- A fetch steps from group to group along an index, so its cost grows with the jobs it
+  takes and the groups it passes at their limit, which cannot outnumber the queue's running
+  jobs, not with how many jobs wait in them. Like `MaxRunning`, fetches from the queue take
+  its row lock in turn, so two workers can never start more than the limit between them.
+- The limit counts leases: a job whose lease ran out stops counting, though its handler
+  may still be running. During a rolling deploy, fetches by a drover from before groups
+  ignore the limit, and its supervisor sends a `Schedule`'s jobs without its `Group`.
+
 ## Pausing queues and changing jobs in bulk
 
 `PauseQueue` stops every worker, over HTTP too, fetching a queue's jobs until
@@ -149,7 +179,7 @@ handlers, or pass it where your code sends jobs to see what it sent:
 ```go
 m := drovertest.NewMemory(drovertest.MemoryConfig{})
 sent, _ := m.Send(ctx, "emails", email, drover.UniqueWhileQueued(email.To))
-job := m.Job(sent.ID) // queue, payload, priority, key, tags, dependencies, state
+job := m.Job(sent.ID) // queue, payload, priority, key, tags, group, dependencies, state
 ```
 
 It applies `Send` and `SendMany`'s options and refusals, dedupe keys and debounce, and
@@ -157,7 +187,8 @@ releases or cancels the jobs that wait for one when it settles. `m.Jobs("emails"
 queue's jobs, optionally in given states, in the order they were sent. It does not
 schedule: a job sent to run later, snoozed or waiting to retry stays scheduled. Nor does it
 retry unless `MemoryConfig.MaxAttempts` is set; then a failed attempt with attempts left
-leaves the job to run again after the failure's `RetryAfter`.
+leaves the job to run again after the failure's `RetryAfter`. `MemoryConfig.MaxRunningPerGroup`
+gives every queue that limit, and its fetches take the groups in turn as a `Client`'s do.
 
 `Perform` runs a handler once on a job sent with the given data and options, on a real
 worker, so `drover.Logger`, `SetProgress`, `SetOutput` and `Snooze`, `Discard` and
@@ -271,8 +302,9 @@ Some steps alter the `job` table, which waits for every open transaction that ha
 it, and every query on `job` then queues behind the step. Sending jobs inside your own
 transactions makes such waits likely, so run `Migrate` on a connection with a
 `lock_timeout` (`options=-c lock_timeout=5s` in its URL), or set one before the files run,
-and retry when it fails. Step 4 also builds an index while it holds that lock, so on a large
-table reads wait for the build too; its file says how to build the index concurrently instead.
+and retry when it fails. Steps 4 and 13 also build indexes while they hold that lock, so on
+a large table reads wait for the build too; their files say how to build the indexes
+concurrently instead.
 
 ## What to expect
 

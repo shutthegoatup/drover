@@ -54,6 +54,8 @@ func TestPreviousRelease(t *testing.T) {
 		t.Fatalf("Migrate over %s's schema: %v", version, err)
 	}
 	parent := send(t, c, "previous", "sent by this drover").ID
+	// The old drover claims and settles a job in a group, though it knows nothing of them.
+	send(t, c, "previous", "grouped", Group("g"))
 	// A job waiting among those the old drover works, released an hour later than it is so
 	// that it does not count as available when it is.
 	child := send(t, c, "previous", "waits", AfterFinished(parent), After(time.Hour)).ID
@@ -79,8 +81,8 @@ func TestPreviousRelease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(jobs) != 4 {
-			t.Fatalf("this drover fetched %d of the jobs, want 4", len(jobs))
+		if len(jobs) != 5 {
+			t.Fatalf("this drover fetched %d of the jobs, want 5", len(jobs))
 		}
 	case code != 0:
 		t.Fatalf("%s after this drover migrated: exit %d\n%s", version, code, out)

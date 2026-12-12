@@ -358,6 +358,9 @@ func (s *Supervisor) fire(ctx context.Context, c *Client, r dbsqlc.LockDueSchedu
 	if r.UniqueWhileUnfinished {
 		opts = append(opts, UniqueWhileUnfinished(scheduleKey(r.Name)))
 	}
+	if r.GroupKey != "" {
+		opts = append(opts, Group(r.GroupKey))
+	}
 	sent, err := c.Send(ctx, r.Queue, json.RawMessage(r.Data), opts...)
 	switch {
 	case errors.Is(err, ErrQueueNotFound):

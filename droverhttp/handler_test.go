@@ -300,6 +300,31 @@ func TestTagsOverHTTP(t *testing.T) {
 	}
 }
 
+func TestGroupOverHTTP(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}, MaxRunningPerGroup: 1})
+	h := droverhttp.NewHandler(m, droverhttp.HandlerConfig{Send: true})
+	c, err := droverhttp.NewClient("http://drover.test", droverhttp.ClientConfig{
+		HTTPClient: &http.Client{Transport: handlerTransport{h}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := c.Send(t.Context(),
+		droverhttp.Message{Queue: "q", Data: 1, Group: "acme"},
+		droverhttp.Message{Queue: "q", Data: 2, Group: "acme"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := m.Job(sent[1].ID); j.Group != "acme" {
+		t.Errorf("sent group %q, want acme", j.Group)
+	}
+	jobs, err := c.Fetch(t.Context(), "q", 5)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != sent[0].ID || jobs[0].Group != "acme" {
+		t.Fatalf("fetched %v, %v; want the group's first job alone, with its group", jobs, err)
+	}
+}
+
 // A fetch is retried only on a 503 overloaded, and a Retry-After past the longest retry
 // wait ends the retries.
 func TestClientRetryLimits(t *testing.T) {
