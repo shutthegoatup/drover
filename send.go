@@ -344,15 +344,14 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 		}
 	}
 	var rows []dbsqlc.InsertDependentJobsRow
-	if !dependsWithin(batch) {
-		var err error
-		if rows, err = c.insertRows(ctx, c.conn(), arg); err != nil {
-			return nil, err
+	err := c.retryRaces(ctx, func() (err error) {
+		if !dependsWithin(batch) {
+			rows, err = c.insertRows(ctx, c.conn(), arg)
+			return err
 		}
-	} else {
 		// A job the batch inserts cancelled, because a job it needs already failed, leaves
 		// those of the batch waiting for it to be released by a later statement.
-		err := c.inTx(ctx, func(tx templated) error {
+		return c.inTx(ctx, func(tx templated) error {
 			var err error
 			if rows, err = c.insertRows(ctx, tx, arg); err != nil {
 				return err
@@ -365,9 +364,9 @@ func (c *Client) insert(ctx context.Context, batch []prepared, trace []byte) ([]
 			}
 			return c.releaseDependents(ctx, tx, cancelled)
 		})
-		if err != nil {
-			return nil, err
-		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	byID := make(map[uuid.UUID]dbsqlc.InsertDependentJobsRow, len(rows))
 	for _, r := range rows {

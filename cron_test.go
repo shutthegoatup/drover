@@ -152,6 +152,8 @@ func TestCronDaylightSavingBothSidesOfUTC(t *testing.T) {
 		{"30 2 * * *", "Europe/Berlin", "2026-10-24T12:00:00Z", "2026-10-25T00:30:00Z"},
 		{"30 2 * * *", "Australia/Sydney", "2026-04-04T00:00:00Z", "2026-04-04T15:30:00Z"},
 		{"30 1 * * *", "America/New_York", "2026-10-31T12:00:00Z", "2026-11-01T05:30:00Z"},
+		// Samoa skipped all of 30 December 2011, moving from UTC-10 to UTC+14.
+		{"0 * 31 12 *", "Pacific/Apia", "2011-12-29T12:00:00Z", "2011-12-30T10:00:00Z"},
 	} {
 		expr, err := parseCron(tc.cron)
 		if err != nil {

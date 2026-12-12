@@ -231,21 +231,26 @@ func wallClock(y int, m time.Month, d, h, mi, s int, loc *time.Location) time.Ti
 	t := time.Date(y, m, d, h, mi, s, 0, loc)
 	wall := time.Date(y, m, d, h, mi, s, 0, time.UTC)
 	start, _ := t.ZoneBounds()
-	if t.Hour() == h && t.Minute() == mi {
+	if wallOf(t).Equal(wall) {
 		if start.IsZero() {
 			return t
 		}
 		_, prev := start.Add(-time.Second).Zone()
-		if earlier := wall.Add(-time.Duration(prev) * time.Second); earlier.Before(t) && earlier.In(loc).Hour() == h && earlier.In(loc).Minute() == mi {
+		if earlier := wall.Add(-time.Duration(prev) * time.Second); earlier.Before(t) && wallOf(earlier.In(loc)).Equal(wall) {
 			return earlier
 		}
 		return t
 	}
 	// Read the skipped time with the offset in force before the skip.
 	before := t
-	if time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC).After(wall) {
+	if wallOf(t).After(wall) {
 		before = start.Add(-time.Second)
 	}
 	_, offset := before.Zone()
 	return wall.Add(-time.Duration(offset) * time.Second)
+}
+
+// wallOf returns t's wall-clock time as the same reading in UTC.
+func wallOf(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
 }

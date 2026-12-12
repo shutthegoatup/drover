@@ -391,3 +391,28 @@ func sum(t *testing.T, r *sdkmetric.ManualReader, name string) int64 {
 	}
 	return n
 }
+
+// A worker run from inside a handler of the same instrumentation still records its own
+// fetches and passes.
+func TestHooksRecordUnderAHandlersContext(t *testing.T) {
+	s := newSetup(t, Config{})
+	cfg := s.otl.Worker(drover.WorkerConfig{})
+	var handlerCtx context.Context
+	h := cfg.Middleware[0](func(ctx context.Context, _ *drover.RawJob) error {
+		handlerCtx = ctx
+		return nil
+	})
+	job := &drover.RawJob{Queue: "q"}
+	if err := h(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Hooks.Settled(handlerCtx, drover.SettleInfo{Job: job, Outcome: drover.OutcomeCompleted})
+	cfg.Hooks.Fetched(handlerCtx, drover.FetchInfo{Queue: "q", Jobs: 2})
+	cfg.Supervisor.OnPass(handlerCtx, drover.PassInfo{Pass: drover.PassExpire, Rows: 3})
+	if n := sum(t, s.metrics, "messaging.client.consumed.messages"); n != 2 {
+		t.Errorf("consumed messages %d, want 2", n)
+	}
+	if n := sum(t, s.metrics, "drover.supervisor.pass.rows"); n != 3 {
+		t.Errorf("pass rows %d, want 3", n)
+	}
+}

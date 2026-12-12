@@ -209,16 +209,20 @@ func (i *Instrumentation) Supervisor(cfg drover.SupervisorConfig) drover.Supervi
 	return cfg
 }
 
-// installed marks a context as inside the instrumentation's middleware or one of its hooks.
+// installed marks a handler's context as inside the instrumentation's middleware.
 type installed struct{ *Instrumentation }
+
+// hooked marks a context as inside one of the instrumentation's hooks. It is not installed,
+// so that a worker run from inside a handler still records its own fetches and passes.
+type hooked struct{ *Instrumentation }
 
 // mark reports whether ctx is not yet inside one of i's hooks, and returns it marked as
 // inside one. Worker applied twice wraps i's hooks in i's hooks, which must record once.
 func (i *Instrumentation) mark(ctx context.Context) (context.Context, bool) {
-	if ctx.Value(installed{i}) != nil {
+	if ctx.Value(hooked{i}) != nil {
 		return ctx, false
 	}
-	return context.WithValue(ctx, installed{i}, true), true
+	return context.WithValue(ctx, hooked{i}, true), true
 }
 
 func (i *Instrumentation) middleware(next drover.Handler) drover.Handler {

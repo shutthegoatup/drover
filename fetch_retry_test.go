@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -359,6 +360,57 @@ func TestSettleRetriesARace(t *testing.T) {
 			j, err := c.GetJob(ctx, sent.ID)
 			if err != nil || j.State != tc.want {
 				t.Fatalf("job %+v, err %v; want %s", j, err, tc.want)
+			}
+		})
+	}
+}
+
+// A send can lose a deadlock to a settle that locks the same jobs the other way round, and
+// is sent again as the settle is.
+func TestSendRetriesARace(t *testing.T) {
+	t.Parallel()
+	skipOnYugabyte(t, "has no constraint triggers")
+	for name, msgs := range map[string]func() []Message{
+		"independent": func() []Message { return []Message{{Queue: "q", Data: 1}} },
+		"dependent within the batch": func() []Message {
+			a := uuid.NewV7()
+			return []Message{
+				{Queue: "q", Data: 1, Options: []SendOption{ID(a)}},
+				{Queue: "q", Data: 2, Options: []SendOption{DependsOn(a)}},
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			c, _ := newClient(t, Config{})
+			declare(t, c, "q", QueueConfig{})
+			schema := c.Schema()
+			for _, stmt := range []string{
+				"CREATE SEQUENCE " + schema + ".inserts",
+				`CREATE FUNCTION ` + schema + `.deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF nextval('` + schema + `.inserts') = 1 THEN
+						RAISE EXCEPTION USING ERRCODE = '40P01', MESSAGE = 'deadlock detected';
+					END IF;
+					RETURN NULL;
+				END
+				$$`,
+				"CREATE CONSTRAINT TRIGGER deadlock_once AFTER INSERT ON " + schema + ".job " +
+					"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + schema + ".deadlock_once()",
+			} {
+				if _, err := pool(t).Exec(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sent, err := c.SendMany(ctx, msgs()...)
+			if err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			for _, s := range sent {
+				if _, err := c.GetJob(ctx, s.ID); err != nil {
+					t.Fatalf("job %s after the retry: %v", s.ID, err)
+				}
 			}
 		})
 	}
