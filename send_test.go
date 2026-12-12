@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -277,6 +280,12 @@ func TestSendRejects(t *testing.T) {
 		{"invalid JSON", "q", json.RawMessage(`{`), nil},
 		{"negative attempts", "q", 1, []SendOption{MaxAttempts(-1)}},
 		{"unencodable data", "q", func() {}, nil},
+		{"empty tag", "q", 1, []SendOption{Tags("a", "")}},
+		{"tag given twice", "q", 1, []SendOption{Tags("a"), Tags("a")}},
+		{"tag too long", "q", 1, []SendOption{Tags(strings.Repeat("t", maxTagLen+1))}},
+		{"too many tags", "q", 1, []SendOption{Tags(manyTags(maxTags + 1)...)}},
+		{"tag not UTF-8", "q", 1, []SendOption{Tags("\xff")}},
+		{"tag with NUL", "q", 1, []SendOption{Tags("a\x00")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -288,6 +297,79 @@ func TestSendRejects(t *testing.T) {
 	_, err := c.Send(t.Context(), "missing", 1)
 	if !errors.Is(err, ErrQueueNotFound) || errors.Is(err, ErrInvalid) {
 		t.Errorf("unknown queue: err = %v, want ErrQueueNotFound alone", err)
+	}
+}
+
+func manyTags(n int) []string {
+	tags := make([]string, n)
+	for i := range tags {
+		tags[i] = fmt.Sprint("t", i)
+	}
+	return tags
+}
+
+// Tags are kept in the order sent, by each way of sending, and through retries.
+func TestSendTags(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{MaxAttempts: 2, RetryDelay: -1})
+	one := send(t, c, "q", 1, Tags("b", "a"), Tags("c"))
+	most := send(t, c, "q", 2, Tags(manyTags(maxTags-1)...), Tags(strings.Repeat("é", maxTagLen/2)))
+	untagged := send(t, c, "q", 3)
+	sent, err := c.SendMany(ctx,
+		Message{Queue: "q", Data: 4, Options: []SendOption{Tags("many")}},
+		Message{Queue: "q", Data: 5, Options: []SendOption{Tags("dependent"), DependsOn(one.ID)}},
+		Message{Queue: "q", Data: 6},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		id   uuid.UUID
+		want []string
+	}{
+		{one.ID, []string{"b", "a", "c"}},
+		{untagged.ID, nil},
+		{sent[0].ID, []string{"many"}},
+		{sent[1].ID, []string{"dependent"}},
+		{sent[2].ID, nil},
+	} {
+		if j := getJob(t, c, tt.id); !slices.Equal(j.Tags, tt.want) {
+			t.Errorf("job %s has tags %q, want %q", tt.id, j.Tags, tt.want)
+		}
+	}
+	if j := getJob(t, c, most.ID); len(j.Tags) != maxTags || j.Tags[maxTags-1] != strings.Repeat("é", maxTagLen/2) {
+		t.Errorf("job sent with the most tags has %q", j.Tags)
+	}
+
+	j := fetchOne(t, c, "q")
+	if j.ID != one.ID || !slices.Equal(j.Tags, []string{"b", "a", "c"}) {
+		t.Fatalf("fetched %+v, want job %s with its tags", j, one.ID)
+	}
+	if err := c.Fail(ctx, j.Lease(), Failure{}); err != nil {
+		t.Fatal(err)
+	}
+	if j := wantState(t, c, one.ID, StateAvailable); !slices.Equal(j.Tags, []string{"b", "a", "c"}) {
+		t.Errorf("retried job has tags %q", j.Tags)
+	}
+}
+
+func TestDebounceReplacesTags(t *testing.T) {
+	t.Parallel()
+	c, _ := newClient(t, Config{})
+	declare(t, c, "q", QueueConfig{})
+	first := send(t, c, "q", 1, Debounce("k"), Tags("old"))
+	if j := getJob(t, c, first.ID); !slices.Equal(j.Tags, []string{"old"}) {
+		t.Fatalf("debounced job has tags %q", j.Tags)
+	}
+	send(t, c, "q", 2, Debounce("k"), Tags("new"))
+	if j := getJob(t, c, first.ID); !slices.Equal(j.Tags, []string{"new"}) {
+		t.Errorf("replaced job has tags %q, want the newest send's", j.Tags)
+	}
+	send(t, c, "q", 3, Debounce("k"))
+	if j := getJob(t, c, first.ID); j.Tags != nil {
+		t.Errorf("job replaced by a send without tags has tags %q", j.Tags)
 	}
 }
 

@@ -34,13 +34,18 @@ func TestSendKeepsOptions(t *testing.T) {
 	m := drovertest.NewMemory(drovertest.MemoryConfig{})
 	at := time.Now().Add(time.Hour)
 	id := uuid.NewV7()
-	s := send(t, m, "q", map[string]int{"n": 1}, drover.ID(id), drover.Priority(3), drover.MaxAttempts(2), drover.At(at))
+	s := send(t, m, "q", map[string]int{"n": 1}, drover.ID(id), drover.Priority(3), drover.MaxAttempts(2), drover.At(at), drover.Tags("b", "a"))
 	if s.ID != id || s.Duplicate {
 		t.Fatalf("sent = %+v, want %s", s, id)
 	}
 	j := m.Job(id)
-	if string(j.Data) != `{"n":1}` || j.Priority != 3 || j.MaxAttempts != 2 || !j.RunAt.Equal(at) || j.State != drover.StateScheduled {
+	if string(j.Data) != `{"n":1}` || j.Priority != 3 || j.MaxAttempts != 2 || !j.RunAt.Equal(at) || j.State != drover.StateScheduled ||
+		!slices.Equal(j.Tags, []string{"b", "a"}) {
 		t.Fatalf("job = %+v", j)
+	}
+	j.Tags[0] = "changed"
+	if m.Job(id).Tags[0] != "b" {
+		t.Error("changing a copy's tags changed the job's")
 	}
 	if now := send(t, m, "q", 1); m.Job(now.ID).State != drover.StateAvailable {
 		t.Fatal("a job sent to run now is not ready")
@@ -81,11 +86,11 @@ func TestSendDuplicates(t *testing.T) {
 func TestSendDebounce(t *testing.T) {
 	m := drovertest.NewMemory(drovertest.MemoryConfig{})
 	first := send(t, m, "q", 1, drover.Debounce("k"))
-	second := send(t, m, "q", 2, drover.Debounce("k"), drover.Priority(5))
+	second := send(t, m, "q", 2, drover.Debounce("k"), drover.Priority(5), drover.Tags("new"))
 	if !second.Duplicate || second.ID != first.ID {
 		t.Fatalf("second debounce = %+v, want it to replace %s", second, first.ID)
 	}
-	if j := m.Job(first.ID); string(j.Data) != "2" || j.Priority != 5 {
+	if j := m.Job(first.ID); string(j.Data) != "2" || j.Priority != 5 || !slices.Equal(j.Tags, []string{"new"}) {
 		t.Fatalf("debounced job = %+v, want the newest payload", j)
 	}
 	claim(t, m, "q")
@@ -157,6 +162,9 @@ func TestSendRefuses(t *testing.T) {
 	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
 	if _, err := m.Send(ctx, "q", 1, drover.UniqueFor("k", 0)); !errors.Is(err, drover.ErrInvalid) {
 		t.Errorf("a period of zero: err = %v, want ErrInvalid", err)
+	}
+	if _, err := m.Send(ctx, "q", 1, drover.Tags("a", "a")); !errors.Is(err, drover.ErrInvalid) {
+		t.Errorf("a tag given twice: err = %v, want ErrInvalid", err)
 	}
 	if _, err := m.Send(ctx, "missing", 1); !errors.Is(err, drover.ErrQueueNotFound) {
 		t.Errorf("unknown queue: err = %v, want ErrQueueNotFound", err)

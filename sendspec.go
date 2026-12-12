@@ -24,7 +24,7 @@ func init() {
 			out[i] = sendspec.Message{
 				Queue: m.queue, Data: m.data, ID: o.id, RunAt: o.runAt, Absolute: o.absolute,
 				Delay: o.delay, Priority: o.priority, MaxAttempts: o.maxAttempts, Key: o.key,
-				Scope: string(o.scope), Period: o.period, Debounce: o.debounce,
+				Scope: string(o.scope), Period: o.period, Debounce: o.debounce, Tags: o.tags,
 			}
 			for _, d := range o.deps {
 				out[i].Deps = append(out[i].Deps, sendspec.Dep{ID: d.id, Required: d.required})

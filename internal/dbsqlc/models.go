@@ -178,6 +178,7 @@ type Job struct {
 	Errors         []byte
 	OriginErrors   []byte
 	AttemptedBy    *string
+	Tags           []string
 }
 
 type JobAttempt struct {
@@ -240,6 +241,7 @@ type Schedule struct {
 	RunOnStart            bool
 	MaxAttempts           *int32
 	UniqueWhileUnfinished bool
+	Tags                  []string
 }
 
 type Supervisor struct {

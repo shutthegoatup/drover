@@ -43,7 +43,7 @@ func (q *Queries) DeleteSchedule(ctx context.Context, db DBTX, name string) (int
 }
 
 const listSchedules = `-- name: ListSchedules :many
-SELECT name, queue, cron, time_zone, priority, data, next_run_at, created_at, updated_at, run_on_start, max_attempts, unique_while_unfinished
+SELECT name, queue, cron, time_zone, priority, data, next_run_at, created_at, updated_at, run_on_start, max_attempts, unique_while_unfinished, tags
 FROM /* TEMPLATE: schema */schedule
 ORDER BY name
 `
@@ -70,6 +70,7 @@ func (q *Queries) ListSchedules(ctx context.Context, db DBTX) ([]Schedule, error
 			&i.RunOnStart,
 			&i.MaxAttempts,
 			&i.UniqueWhileUnfinished,
+			&i.Tags,
 		); err != nil {
 			return nil, err
 		}
@@ -87,7 +88,7 @@ WITH clock AS (
 )
 SELECT
     s.name, s.queue, s.cron, s.time_zone, s.priority, s.data, s.next_run_at, s.run_on_start,
-    s.max_attempts, s.unique_while_unfinished, c.now::timestamptz AS now
+    s.max_attempts, s.unique_while_unfinished, s.tags, c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */schedule AS s
 CROSS JOIN clock AS c
 WHERE s.next_run_at IS NULL OR s.next_run_at <= c.now
@@ -112,6 +113,7 @@ type LockDueSchedulesRow struct {
 	RunOnStart            bool
 	MaxAttempts           *int32
 	UniqueWhileUnfinished bool
+	Tags                  []string
 	Now                   time.Time
 }
 
@@ -135,6 +137,7 @@ func (q *Queries) LockDueSchedules(ctx context.Context, db DBTX, arg LockDueSche
 			&i.RunOnStart,
 			&i.MaxAttempts,
 			&i.UniqueWhileUnfinished,
+			&i.Tags,
 			&i.Now,
 		); err != nil {
 			return nil, err
@@ -149,11 +152,11 @@ func (q *Queries) LockDueSchedules(ctx context.Context, db DBTX, arg LockDueSche
 
 const putSchedule = `-- name: PutSchedule :exec
 WITH clock AS (
-    SELECT coalesce($10::timestamptz, statement_timestamp()) AS now
+    SELECT coalesce($11::timestamptz, statement_timestamp()) AS now
 )
 INSERT INTO /* TEMPLATE: schema */schedule AS s (
     name, queue, cron, time_zone, priority, data, run_on_start, max_attempts,
-    unique_while_unfinished, created_at, updated_at
+    unique_while_unfinished, tags, created_at, updated_at
 )
 SELECT
     $1::text,
@@ -165,6 +168,7 @@ SELECT
     $7::boolean,
     $8::integer,
     $9::boolean,
+    $10::text[],
     c.now,
     c.now
 FROM clock AS c
@@ -177,16 +181,17 @@ ON CONFLICT (name) DO UPDATE SET
     run_on_start = excluded.run_on_start,
     max_attempts = excluded.max_attempts,
     unique_while_unfinished = excluded.unique_while_unfinished,
+    tags = excluded.tags,
     next_run_at = CASE
         WHEN s.cron = excluded.cron AND s.time_zone = excluded.time_zone THEN s.next_run_at
     END,
     updated_at = excluded.updated_at
 WHERE (
     s.queue, s.cron, s.time_zone, s.priority, s.data, s.run_on_start, s.max_attempts,
-    s.unique_while_unfinished
+    s.unique_while_unfinished, s.tags
 ) IS DISTINCT FROM (
     excluded.queue, excluded.cron, excluded.time_zone, excluded.priority, excluded.data,
-    excluded.run_on_start, excluded.max_attempts, excluded.unique_while_unfinished
+    excluded.run_on_start, excluded.max_attempts, excluded.unique_while_unfinished, excluded.tags
 )
 `
 
@@ -200,6 +205,7 @@ type PutScheduleParams struct {
 	RunOnStart            bool
 	MaxAttempts           *int32
 	UniqueWhileUnfinished bool
+	Tags                  []string
 	Now                   *time.Time
 }
 
@@ -216,6 +222,7 @@ func (q *Queries) PutSchedule(ctx context.Context, db DBTX, arg PutScheduleParam
 		arg.RunOnStart,
 		arg.MaxAttempts,
 		arg.UniqueWhileUnfinished,
+		arg.Tags,
 		arg.Now,
 	)
 	return err

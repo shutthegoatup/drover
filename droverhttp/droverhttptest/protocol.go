@@ -169,10 +169,29 @@ func TestProtocol(t *testing.T, p Protocol) {
 			sendOne(x, `,"unique":{"key":"k","scope":"queued"},"debounce":"k"`),
 			sendOne(x, `,"unique":{"key":"k","scope":"period"}`),
 			sendOne(x, `,"max_attempts":0`),
+			sendOne(x, `,"tags":[""]`),
+			sendOne(x, `,"tags":["a","a"]`),
 			cycle,
 		} {
 			c.call(t, "sendJobs", "POST", "/jobs", body).problem(t, 400, "bad_request")
 		}
+	})
+
+	t.Run("send with tags, fetched with them", func(t *testing.T) {
+		id := uuid.NewV7()
+		c.call(t, "sendJobs", "POST", "/jobs", sendOne(id, `,"tags":["b","a"]`)).status(t, 200)
+		// Earlier subtests leave ready jobs behind.
+		resp := c.call(t, "fetchJobs", "POST", queue+"/fetch", `{"limit":100}`)
+		resp.status(t, 200)
+		for _, j := range resp.array(t, "jobs") {
+			if job := object(t, j); job["id"] == id.String() {
+				if tags, _ := json.Marshal(job["tags"]); string(tags) != `["b","a"]` {
+					t.Errorf("tags = %s, want those sent", tags)
+				}
+				return
+			}
+		}
+		t.Fatalf("job %s was not fetched", id)
 	})
 }
 

@@ -56,6 +56,8 @@ type Job[T any] struct {
 	MaxAttempts int
 	// Key is the job's dedupe key, if it has one.
 	Key string
+	// Tags are the job's tags, in the order sent; see Tags.
+	Tags []string
 	// DependsOn lists the jobs the job was sent to wait for, by DependsOn or AfterFinished.
 	DependsOn []uuid.UUID
 	CreatedAt time.Time
@@ -166,7 +168,7 @@ func Decode[T any](j *RawJob) (*Job[T], error) {
 	return &Job[T]{
 		ID: j.ID, Queue: j.Queue, State: j.State, Data: data, Priority: j.Priority,
 		RunAt: j.RunAt, Attempt: j.Attempt, Failures: j.Failures, MaxAttempts: j.MaxAttempts,
-		Key: j.Key, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, AttemptedBy: j.AttemptedBy, DeadlineAt: j.DeadlineAt,
+		Key: j.Key, Tags: j.Tags, DependsOn: j.DependsOn, CreatedAt: j.CreatedAt, AttemptedAt: j.AttemptedAt, AttemptedBy: j.AttemptedBy, DeadlineAt: j.DeadlineAt,
 		LeaseExpiresAt: j.LeaseExpiresAt, FinishedAt: j.FinishedAt, Progress: j.Progress,
 		Output: j.Output, Error: j.Error, Errors: j.Errors, Trace: j.Trace, Origin: j.Origin,
 	}, nil
@@ -184,6 +186,7 @@ func rawJob(r dbsqlc.Job) *RawJob {
 		Failures:       int(r.Failures),
 		MaxAttempts:    int(deref(r.MaxAttempts)),
 		Key:            deref(r.Key),
+		Tags:           r.Tags,
 		DependsOn:      r.DependsOn,
 		CreatedAt:      r.CreatedAt,
 		AttemptedAt:    deref(r.AttemptedAt),

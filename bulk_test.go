@@ -3,6 +3,7 @@ package drover
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 	"uuid"
@@ -86,6 +87,36 @@ func TestCancelJobsFilter(t *testing.T) {
 	wantState(t, c, scheduled, StateCancelled)
 	wantState(t, c, recent, StateCancelled)
 	wantState(t, c, unkeyed, StateAvailable)
+}
+
+func TestBulkFilterTags(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newClient(t, Config{})
+	c.bulkPage = 2
+	declare(t, c, "q", QueueConfig{})
+	both := send(t, c, "q", 1, Tags("a", "b")).ID
+	onlyA := send(t, c, "q", 2, Tags("a")).ID
+	untagged := send(t, c, "q", 3).ID
+	scheduled := send(t, c, "q", 4, Tags("b", "a"), After(time.Hour)).ID
+
+	if n, err := c.CancelJobs(ctx, JobFilter{Queue: "q", Tags: []string{"b", "a"}}); err != nil || n != 2 {
+		t.Fatalf("CancelJobs tagged a and b = %d, %v; want 2", n, err)
+	}
+	wantState(t, c, both, StateCancelled)
+	wantState(t, c, scheduled, StateCancelled)
+	wantState(t, c, onlyA, StateAvailable)
+	wantState(t, c, untagged, StateAvailable)
+
+	if n, err := c.RetryJobs(ctx, JobFilter{Queue: "q", Tags: []string{"c"}}); err != nil || n != 0 {
+		t.Fatalf("RetryJobs tagged c = %d, %v; want none", n, err)
+	}
+	if n, err := c.RetryJobs(ctx, JobFilter{Queue: "q", Tags: []string{"b"}}); err != nil || n != 2 {
+		t.Fatalf("RetryJobs tagged b = %d, %v; want 2", n, err)
+	}
+	if j := wantState(t, c, both, StateAvailable); !slices.Equal(j.Tags, []string{"a", "b"}) {
+		t.Errorf("retried job has tags %q", j.Tags)
+	}
 }
 
 func TestBulkRejects(t *testing.T) {
