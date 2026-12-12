@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "drover lease protocol",
-    "version": "0.6.0",
+    "version": "0.7.0",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -481,6 +481,13 @@
           "key": {
             "type": "string"
           },
+          "tags": {
+            "type": "array",
+            "description": "The job's tags, in the order sent. Servers before 0.7.0 leave it out.",
+            "items": {
+              "type": "string"
+            }
+          },
           "data": {
             "$ref": "#/components/schemas/AnyJSON"
           },
@@ -797,6 +804,18 @@
             "maximum": 2147483647,
             "description": "Overrides the queue's."
           },
+          "tags": {
+            "type": "array",
+            "description": "Labels for the job, kept through its retries and on its dead-letter copy. A debounce replaces those of the job it replaces. Servers before 0.7.0 ignore them.",
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "At most 128 bytes of UTF-8, which a tag of 128 characters may exceed."
+            }
+          },
           "run_at": {
             "type": "string",
             "format": "date-time",
@@ -811,7 +830,7 @@
           "debounce": {
             "type": "string",
             "minLength": 1,
-            "description": "A key: the send replaces the payload, priority and run time of the queue's unclaimed job with the key, or adds a new one."
+            "description": "A key: the send replaces the payload, priority, run time and tags of the queue's unclaimed job with the key, or adds a new one."
           },
           "depends_on": {
             "type": "array",

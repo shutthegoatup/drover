@@ -37,6 +37,9 @@ type Schedule struct {
 	// keys with that prefix are drover's.
 	UniqueWhileUnfinished bool
 
+	// Tags are given to each job the schedule sends, as the Tags option gives them.
+	Tags []string
+
 	// NextRunAt is when the schedule next fires; zero until the supervisor has worked it out.
 	NextRunAt time.Time
 }
@@ -52,6 +55,9 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	}
 	if s.MaxAttempts < 0 || s.MaxAttempts > math.MaxInt32 {
 		return invalidf("drover: schedule %q: MaxAttempts %d out of range", s.Name, s.MaxAttempts)
+	}
+	if err := checkTags(s.Tags); err != nil {
+		return invalidf("drover: schedule %q: %w", s.Name, err)
 	}
 	if s.TimeZone == "" {
 		s.TimeZone = "UTC"
@@ -86,7 +92,7 @@ func (c *Client) PutSchedule(ctx context.Context, s Schedule) error {
 	return c.queries.PutSchedule(ctx, c.conn(), dbsqlc.PutScheduleParams{
 		Name: s.Name, Queue: s.Queue, Cron: s.Cron, TimeZone: s.TimeZone,
 		Priority: int32(s.Priority), Data: data, RunOnStart: s.RunOnStart, MaxAttempts: maxAttempts,
-		UniqueWhileUnfinished: s.UniqueWhileUnfinished, Now: c.clock(),
+		UniqueWhileUnfinished: s.UniqueWhileUnfinished, Tags: nilIfEmpty(s.Tags), Now: c.clock(),
 	})
 }
 
@@ -111,8 +117,17 @@ func (c *Client) Schedules(ctx context.Context) ([]Schedule, error) {
 			Name: r.Name, Queue: r.Queue, Cron: r.Cron, TimeZone: r.TimeZone,
 			Data: json.RawMessage(r.Data), Priority: int(r.Priority), RunOnStart: r.RunOnStart,
 			MaxAttempts: int(deref(r.MaxAttempts)), UniqueWhileUnfinished: r.UniqueWhileUnfinished,
-			NextRunAt: deref(r.NextRunAt),
+			Tags: r.Tags, NextRunAt: deref(r.NextRunAt),
 		}
 	}
 	return out, nil
+}
+
+// nilIfEmpty stores no tags as NULL, as a job's are, so that a schedule given an empty slice
+// is unchanged from one given none.
+func nilIfEmpty(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	return tags
 }

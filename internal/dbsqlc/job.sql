@@ -18,12 +18,13 @@ input AS (
         unnest(@key::text[]) AS key,
         unnest(@unique_scope::text[]) AS unique_scope,
         unnest(@unique_period::interval[]) AS unique_period,
-        unnest(@trace::jsonb[]) AS trace
+        unnest(@trace::jsonb[]) AS trace,
+        unnest(@tags::jsonb[]) AS tags
 ),
 inserted AS (
     INSERT INTO /* TEMPLATE: schema */job AS j (
         id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, unique_slot,
-        trace, created_at
+        trace, tags, created_at
     )
     SELECT
         i.id,
@@ -37,6 +38,9 @@ inserted AS (
         nullif(i.unique_scope, '')::/* TEMPLATE: schema */unique_scope,
         CASE WHEN i.unique_scope = 'period' THEN date_bin(i.unique_period, c.now, 'epoch') END,
         i.trace,
+        CASE WHEN jsonb_array_length(i.tags) > 0 THEN ARRAY(
+            SELECT g.tag FROM jsonb_array_elements_text(i.tags) WITH ORDINALITY AS g (tag, n) ORDER BY g.n
+        ) END,
         c.now
     FROM input AS i
     JOIN /* TEMPLATE: schema */queue AS q ON q.name = i.queue
@@ -83,7 +87,8 @@ input AS (
         unnest(@key::text[]) AS key,
         unnest(@unique_scope::text[]) AS unique_scope,
         unnest(@unique_period::interval[]) AS unique_period,
-        unnest(@trace::jsonb[]) AS trace
+        unnest(@trace::jsonb[]) AS trace,
+        unnest(@tags::jsonb[]) AS tags
 ),
 deps AS (
     SELECT
@@ -130,7 +135,7 @@ tally AS (
 inserted AS (
     INSERT INTO /* TEMPLATE: schema */job AS j (
         id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, unique_slot,
-        trace, created_at, depends_on, waiting, finished_at, error
+        trace, tags, created_at, depends_on, waiting, finished_at, error
     )
     SELECT
         i.id,
@@ -149,6 +154,9 @@ inserted AS (
         nullif(i.unique_scope, '')::/* TEMPLATE: schema */unique_scope,
         CASE WHEN i.unique_scope = 'period' THEN date_bin(i.unique_period, c.now, 'epoch') END,
         i.trace,
+        CASE WHEN jsonb_array_length(i.tags) > 0 THEN ARRAY(
+            SELECT g.tag FROM jsonb_array_elements_text(i.tags) WITH ORDINALITY AS g (tag, n) ORDER BY g.n
+        ) END,
         c.now,
         d.depends_on,
         CASE WHEN d.broken IS NULL THEN coalesce(d.waiting, 0) ELSE 0 END,
@@ -228,7 +236,7 @@ SELECT
 FROM input AS i
 ORDER BY i.ord;
 
--- A debounced send replaces the payload and run time of the job that holds its key
+-- A debounced send replaces the payload, run time and tags of the job that holds its key
 -- until first claimed, or inserts a new one.
 -- name: DebounceJob :one
 WITH clock AS (
@@ -236,7 +244,8 @@ WITH clock AS (
 ),
 upserted AS (
     INSERT INTO /* TEMPLATE: schema */job AS j (
-        id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, trace, created_at
+        id, queue, state, priority, data, run_at, max_attempts, key, unique_scope, trace, tags,
+        created_at
     )
     SELECT
         @id::uuid,
@@ -249,6 +258,7 @@ upserted AS (
         @key::text,
         'queued',
         sqlc.narg('trace')::jsonb,
+        sqlc.narg('tags')::text[],
         c.now
     FROM /* TEMPLATE: schema */queue AS q
     CROSS JOIN clock AS c
@@ -267,7 +277,8 @@ upserted AS (
         data = excluded.data,
         run_at = excluded.run_at,
         max_attempts = excluded.max_attempts,
-        trace = excluded.trace
+        trace = excluded.trace,
+        tags = excluded.tags
     WHERE j.unique_scope = 'queued' AND j.attempt = 0
     RETURNING j.id
 )
@@ -480,8 +491,8 @@ failed AS (
         AND (NOT @expired_only::boolean OR j.lease_expires_at <= c.now)
     RETURNING
         j.id, j.queue, j.state, j.run_at, j.failures, j.priority, j.data, j.error, j.errors,
-        j.trace, j.attempt, j.attempted_at, j.attempted_by, j.outcome, t.exhausted, t.dead_letter,
-        t.dead_letter_id
+        j.trace, j.tags, j.attempt, j.attempted_at, j.attempted_by, j.outcome, t.exhausted,
+        t.dead_letter, t.dead_letter_id
 ),
 recorded AS (
     INSERT INTO /* TEMPLATE: schema */job_attempt (job_id, attempt, started_at, ended_at, outcome, worker, error)
@@ -494,12 +505,12 @@ recorded AS (
 ),
 dead AS (
     INSERT INTO /* TEMPLATE: schema */job (
-        id, queue, state, priority, data, run_at, trace, origin_id, origin_queue, origin_error,
-        origin_errors, created_at
+        id, queue, state, priority, data, run_at, trace, tags, origin_id, origin_queue,
+        origin_error, origin_errors, created_at
     )
     SELECT
-        f.dead_letter_id, f.dead_letter, 'available', f.priority, f.data, c.now, f.trace, f.id,
-        f.queue, f.error, f.errors, c.now
+        f.dead_letter_id, f.dead_letter, 'available', f.priority, f.data, c.now, f.trace, f.tags,
+        f.id, f.queue, f.error, f.errors, c.now
     FROM failed AS f
     CROSS JOIN clock AS c
     WHERE f.exhausted AND f.dead_letter IS NOT NULL
@@ -909,7 +920,7 @@ LIMIT @max;
 -- reads what its listing does, but not the jobs' payloads.
 -- name: WalkAvailable :many
 (
-    SELECT a.id, a.key, a.created_at, a.priority, a.run_at, a.finished_at
+    SELECT a.id, a.key, a.tags, a.created_at, a.priority, a.run_at, a.finished_at
     FROM /* TEMPLATE: schema */job AS a
     WHERE a.queue = @queue::text
         AND a.state = 'available'
@@ -920,7 +931,7 @@ LIMIT @max;
 )
 UNION ALL
 (
-    SELECT b.id, b.key, b.created_at, b.priority, b.run_at, b.finished_at
+    SELECT b.id, b.key, b.tags, b.created_at, b.priority, b.run_at, b.finished_at
     FROM /* TEMPLATE: schema */job AS b
     WHERE b.queue = @queue::text AND b.state = 'available' AND b.priority < @after_priority::integer
     ORDER BY b.priority DESC, b.run_at, b.id
@@ -930,7 +941,7 @@ ORDER BY priority DESC, run_at, id
 LIMIT @max::integer;
 
 -- name: WalkScheduled :many
-SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+SELECT j.id, j.key, j.tags, j.created_at, j.priority, j.run_at, j.finished_at
 FROM /* TEMPLATE: schema */job AS j
 WHERE j.state = 'scheduled'
     AND j.queue = @queue
@@ -939,14 +950,14 @@ ORDER BY j.run_at, j.id
 LIMIT @max;
 
 -- name: WalkPending :many
-SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+SELECT j.id, j.key, j.tags, j.created_at, j.priority, j.run_at, j.finished_at
 FROM /* TEMPLATE: schema */job AS j
 WHERE j.queue = @queue AND j.state = 'pending' AND j.id > @after_id
 ORDER BY j.id
 LIMIT @max;
 
 -- name: WalkRunning :many
-SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+SELECT j.id, j.key, j.tags, j.created_at, j.priority, j.run_at, j.finished_at
 FROM /* TEMPLATE: schema */job AS j
 WHERE j.queue = @queue AND j.state = 'running' AND j.id > @after_id
 ORDER BY j.id
@@ -955,7 +966,7 @@ LIMIT @max;
 -- Stops at @until, so that a job that finishes again while the walk goes on, as a retried
 -- one can, is not met twice.
 -- name: WalkFinished :many
-SELECT j.id, j.key, j.created_at, j.priority, j.run_at, j.finished_at
+SELECT j.id, j.key, j.tags, j.created_at, j.priority, j.run_at, j.finished_at
 FROM /* TEMPLATE: schema */job AS j
 WHERE j.queue = @queue
     AND j.state = @state

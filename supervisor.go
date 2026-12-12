@@ -354,7 +354,7 @@ func (s *Supervisor) cron(ctx context.Context) (int, error) {
 
 // fire sends the schedule's job and reports whether it sent one.
 func (s *Supervisor) fire(ctx context.Context, c *Client, r dbsqlc.LockDueSchedulesRow) (bool, error) {
-	opts := []SendOption{Priority(int(r.Priority)), MaxAttempts(int(deref(r.MaxAttempts)))}
+	opts := []SendOption{Priority(int(r.Priority)), MaxAttempts(int(deref(r.MaxAttempts))), Tags(r.Tags...)}
 	if r.UniqueWhileUnfinished {
 		opts = append(opts, UniqueWhileUnfinished(scheduleKey(r.Name)))
 	}

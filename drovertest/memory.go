@@ -145,7 +145,7 @@ func clone(j *drover.RawJob) *drover.RawJob {
 	c := *j
 	c.Data, c.Progress, c.Output = bytes.Clone(j.Data), bytes.Clone(j.Progress), bytes.Clone(j.Output)
 	c.Error, c.Trace = bytes.Clone(j.Error), bytes.Clone(j.Trace)
-	c.DependsOn = slices.Clone(j.DependsOn)
+	c.DependsOn, c.Tags = slices.Clone(j.DependsOn), slices.Clone(j.Tags)
 	c.Errors = slices.Clone(j.Errors)
 	if j.Origin != nil {
 		o := *j.Origin

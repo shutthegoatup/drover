@@ -203,6 +203,9 @@ type Job struct {
 	Priority int     `json:"priority"`
 	Queue    string  `json:"queue"`
 
+	// Tags The job's tags, in the order sent. Servers before 0.7.0 leave it out.
+	Tags []string `json:"tags,omitempty,omitzero"`
+
 	// Trace Any JSON value.
 	Trace AnyJSON `json:"trace,omitzero"`
 }
@@ -264,7 +267,7 @@ type SendJob struct {
 	// Data Any JSON value.
 	Data AnyJSON `json:"data,omitzero"`
 
-	// Debounce A key: the send replaces the payload, priority and run time of the queue's unclaimed job with the key, or adds a new one.
+	// Debounce A key: the send replaces the payload, priority, run time and tags of the queue's unclaimed job with the key, or adds a new one.
 	Debounce string `json:"debounce,omitempty,omitzero"`
 	DelayMS  Millis `json:"delay_ms,omitempty,omitzero"`
 
@@ -283,6 +286,9 @@ type SendJob struct {
 
 	// RunAt When the job becomes ready.
 	RunAt time.Time `json:"run_at,omitempty,omitzero"`
+
+	// Tags Labels for the job, kept through its retries and on its dead-letter copy. A debounce replaces those of the job it replaces. Servers before 0.7.0 ignore them.
+	Tags []string `json:"tags,omitempty,omitzero"`
 
 	// Unique Makes the job a duplicate of another holding the key: one sent in the same period, one not yet claimed, or one not yet finished.
 	Unique Unique `json:"unique,omitempty,omitzero"`

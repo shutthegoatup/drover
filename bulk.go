@@ -20,6 +20,8 @@ type JobFilter struct {
 	States []State
 	// Key, if set, narrows them to those holding this dedupe key.
 	Key string
+	// Tags, if set, narrows them to those tagged with every one of these.
+	Tags []string
 	// CreatedBefore, if set, narrows them to those sent before it.
 	CreatedBefore time.Time
 }
@@ -31,8 +33,8 @@ type JobFilter struct {
 // It walks the queue's jobs in each state as ListJobs lists them, a page of 1000 at a time,
 // and cancels the matching jobs of each page in a transaction of its own (a savepoint in the
 // caller's), so it costs time in proportion to the jobs it reads, not to the job table: the
-// queue's jobs in those states, and every queue's scheduled jobs if it walks those. Key and
-// CreatedBefore narrow what it changes, not what it reads. A job that changes state while it
+// queue's jobs in those states, and every queue's scheduled jobs if it walks those. Key, Tags
+// and CreatedBefore narrow what it changes, not what it reads. A job that changes state while it
 // walks can be missed: one whose attempt fails while it walks running jobs, say. If it fails
 // or ctx ends, the pages before stay cancelled, and the count includes them.
 func (c *Client) CancelJobs(ctx context.Context, f JobFilter) (int, error) {
@@ -126,6 +128,7 @@ func stateNames(states []State) []string {
 type walked struct {
 	ID         uuid.UUID
 	Key        *string
+	Tags       []string
 	CreatedAt  time.Time
 	Priority   int32
 	RunAt      time.Time
@@ -178,6 +181,7 @@ func (c *Client) bulk(ctx context.Context, f JobFilter, states []State, op func(
 func (f JobFilter) matches(j walked, until time.Time) bool {
 	return !j.CreatedAt.After(until) &&
 		(f.Key == "" || deref(j.Key) == f.Key) &&
+		!slices.ContainsFunc(f.Tags, func(t string) bool { return !slices.Contains(j.Tags, t) }) &&
 		(f.CreatedBefore.IsZero() || j.CreatedAt.Before(f.CreatedBefore))
 }
 

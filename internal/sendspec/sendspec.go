@@ -25,6 +25,7 @@ type Message struct {
 	Period   time.Duration
 	Debounce bool
 	Deps     []Dep
+	Tags     []string
 }
 
 // Dep is a job a message waits for; Required unless sent with AfterFinished.

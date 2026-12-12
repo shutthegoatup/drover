@@ -6,7 +6,7 @@ WITH clock AS (
 )
 INSERT INTO /* TEMPLATE: schema */schedule AS s (
     name, queue, cron, time_zone, priority, data, run_on_start, max_attempts,
-    unique_while_unfinished, created_at, updated_at
+    unique_while_unfinished, tags, created_at, updated_at
 )
 SELECT
     @name::text,
@@ -18,6 +18,7 @@ SELECT
     @run_on_start::boolean,
     sqlc.narg('max_attempts')::integer,
     @unique_while_unfinished::boolean,
+    sqlc.narg('tags')::text[],
     c.now,
     c.now
 FROM clock AS c
@@ -30,16 +31,17 @@ ON CONFLICT (name) DO UPDATE SET
     run_on_start = excluded.run_on_start,
     max_attempts = excluded.max_attempts,
     unique_while_unfinished = excluded.unique_while_unfinished,
+    tags = excluded.tags,
     next_run_at = CASE
         WHEN s.cron = excluded.cron AND s.time_zone = excluded.time_zone THEN s.next_run_at
     END,
     updated_at = excluded.updated_at
 WHERE (
     s.queue, s.cron, s.time_zone, s.priority, s.data, s.run_on_start, s.max_attempts,
-    s.unique_while_unfinished
+    s.unique_while_unfinished, s.tags
 ) IS DISTINCT FROM (
     excluded.queue, excluded.cron, excluded.time_zone, excluded.priority, excluded.data,
-    excluded.run_on_start, excluded.max_attempts, excluded.unique_while_unfinished
+    excluded.run_on_start, excluded.max_attempts, excluded.unique_while_unfinished, excluded.tags
 );
 
 -- name: DeleteSchedule :execrows
@@ -68,7 +70,7 @@ WITH clock AS (
 )
 SELECT
     s.name, s.queue, s.cron, s.time_zone, s.priority, s.data, s.next_run_at, s.run_on_start,
-    s.max_attempts, s.unique_while_unfinished, c.now::timestamptz AS now
+    s.max_attempts, s.unique_while_unfinished, s.tags, c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */schedule AS s
 CROSS JOIN clock AS c
 WHERE s.next_run_at IS NULL OR s.next_run_at <= c.now

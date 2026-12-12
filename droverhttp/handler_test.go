@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -272,6 +273,31 @@ func TestWorkerOverHTTP(t *testing.T) {
 			t.Errorf("%d heartbeats over a 55s job renewed every 10s, want 5", n)
 		}
 	})
+}
+
+func TestTagsOverHTTP(t *testing.T) {
+	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"q"}})
+	h := droverhttp.NewHandler(m, droverhttp.HandlerConfig{Send: true})
+	c, err := droverhttp.NewClient("http://drover.test", droverhttp.ClientConfig{
+		HTTPClient: &http.Client{Transport: handlerTransport{h}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := c.Send(t.Context(), droverhttp.Message{Queue: "q", Data: 1, Tags: []string{"b", "a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := m.Job(sent[0].ID); !slices.Equal(j.Tags, []string{"b", "a"}) {
+		t.Errorf("sent tags %v, want b, a", j.Tags)
+	}
+	jobs, err := c.Fetch(t.Context(), "q", 1)
+	if err != nil || len(jobs) != 1 || !slices.Equal(jobs[0].Tags, []string{"b", "a"}) {
+		t.Fatalf("fetched %v, %v; want the job with its tags", jobs, err)
+	}
+	if _, err := c.Send(t.Context(), droverhttp.Message{Queue: "q", Tags: []string{strings.Repeat("é", 100)}}); !errors.Is(err, drover.ErrInvalid) {
+		t.Errorf("a tag of 200 bytes: err = %v, want ErrInvalid", err)
+	}
 }
 
 // A fetch is retried only on a 503 overloaded, and a Retry-After past the longest retry
