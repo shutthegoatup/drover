@@ -72,6 +72,10 @@ func TestPreviousRelease(t *testing.T) {
 	// The old drover may refuse only a schema that a migration marked as requiring a newer
 	// drover than it is, or if it predates that marking and the schema is newer at all.
 	mayRefuse := requires > known || (refusesNewerSchemas[version] && knownVersions(t) > known)
+	if !mayRefuse {
+		// The old drover's fetches ignore a rate limit, and are not counted.
+		declare(t, c, "previous", QueueConfig{RateLimit: 1, RatePeriod: time.Hour})
+	}
 
 	out, code := run("after", c.Schema())
 	switch {
@@ -103,5 +107,10 @@ func TestPreviousRelease(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantState(t, c, child, StateScheduled)
+		send(t, c, "previous", "rated")
+		send(t, c, "previous", "rated")
+		if jobs := fetch(t, c, "previous", 10); len(jobs) != 1 {
+			t.Fatalf("this drover fetched %d jobs after %s's, want the rate's 1", len(jobs), version)
+		}
 	}
 }

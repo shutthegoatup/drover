@@ -27,7 +27,8 @@ import (
 // Within a REPEATABLE READ or SERIALIZABLE transaction, a fetch from a queue with
 // MaxRunning or MaxRunningPerGroup counts running jobs from the transaction's snapshot and
 // can exceed the limit; fetch from such queues outside a transaction or in a READ
-// COMMITTED one.
+// COMMITTED one. One from a queue with RateLimit fails with a serialization error instead
+// if another fetch took jobs from the queue since the transaction's snapshot.
 //
 // A fetch that races another transaction and fails, as it can on YugabyteDB, is sent again
 // up to Config.FetchRetries times, unless it runs in the caller's transaction. So is a

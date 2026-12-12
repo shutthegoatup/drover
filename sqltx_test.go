@@ -134,7 +134,7 @@ func TestClientInSQLTx(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	tx := beginSQL(t, sqlDB(t))
 	bound := c.With(SQLTx(tx))
-	cfg := QueueConfig{Lease: 45 * time.Second, TimeLimit: time.Hour, MaxRunning: 2, MaxRunningPerGroup: 1}
+	cfg := QueueConfig{Lease: 45 * time.Second, TimeLimit: time.Hour, MaxRunning: 2, MaxRunningPerGroup: 1, RateLimit: 1, RatePeriod: time.Hour}
 	if err := bound.DeclareQueue(ctx, "q", cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,8 @@ func TestClientInSQLTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.Config.Lease != cfg.Lease || q.Config.TimeLimit != cfg.TimeLimit || q.Config.MaxRunning != 2 || q.Config.MaxRunningPerGroup != 1 {
+	if q.Config.Lease != cfg.Lease || q.Config.TimeLimit != cfg.TimeLimit || q.Config.MaxRunning != 2 || q.Config.MaxRunningPerGroup != 1 ||
+		q.Config.RateLimit != 1 || q.Config.RatePeriod != time.Hour {
 		t.Fatalf("queue = %+v", q.Config)
 	}
 	sent, err := bound.Send(ctx, "q", 1, Group("g"))
@@ -158,6 +159,12 @@ func TestClientInSQLTx(t *testing.T) {
 	}
 	if _, err := bound.GetJob(ctx, jobs[0].Lease().ID); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := bound.Send(ctx, "q", 2); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := bound.Fetch(ctx, "q", 5); err != nil || len(jobs) != 0 {
+		t.Fatalf("fetched %d jobs past the rate, %v", len(jobs), err)
 	}
 	if _, err := c.GetJob(ctx, sent.ID); !errors.Is(err, ErrJobNotFound) {
 		t.Fatalf("a job sent in an open transaction is visible outside it: %v", err)
@@ -179,7 +186,7 @@ func TestSQLTxReadsMatchPgx(t *testing.T) {
 	declare(t, c, "q", QueueConfig{
 		MaxAttempts: 1, RetryDelay: 3*time.Second + 1500*time.Microsecond, RetryDelayMax: 49 * time.Hour,
 		Lease: 36*time.Hour + time.Microsecond, TimeLimit: 400 * 24 * time.Hour, Retention: -1,
-		DeadLetter: "dead", MaxRunning: 3, MaxRunningPerGroup: 2,
+		DeadLetter: "dead", MaxRunning: 3, MaxRunningPerGroup: 2, RateLimit: 50, RatePeriod: 90 * time.Minute,
 	})
 	failed := send(t, c, "q", map[string]string{"a": "bé"}, UniqueWhileQueued("k"))
 	j := fetchOne(t, c, "q")

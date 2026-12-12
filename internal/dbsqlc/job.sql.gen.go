@@ -226,22 +226,30 @@ WITH RECURSIVE clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 ),
 settings AS (
-    SELECT name, lease, time_limit, max_running, max_running_per_group
-    FROM /* TEMPLATE: schema */queue
+    SELECT
+        t.name, t.lease, t.time_limit, t.max_running, t.max_running_per_group, t.rate_limit,
+        t.rate_period, t.rate_ends, t.rate_counts
+    FROM /* TEMPLATE: schema */queue AS t
     -- A paused queue has no settings row, so room is empty and nothing is picked.
-    WHERE name = $3 AND paused_at IS NULL
+    WHERE t.name = $3 AND t.paused_at IS NULL
 ),
 room AS (
-    SELECT CASE
-        WHEN s.max_running IS NULL THEN $4::integer
-        ELSE greatest(0, least($4::integer, s.max_running - (
+    SELECT greatest(0, least(
+        $4::integer,
+        CASE WHEN s.max_running IS NOT NULL THEN s.max_running - (
             SELECT count(*)
             FROM /* TEMPLATE: schema */job AS r
             WHERE r.queue = s.name AND r.state = 'running'
-        )::integer))
-    END AS n,
+        )::integer END,
+        CASE WHEN s.rate_limit IS NOT NULL THEN s.rate_limit - (
+            SELECT coalesce(sum(s.rate_counts[i]), 0)
+            FROM generate_subscripts(s.rate_ends, 1) AS i
+            WHERE s.rate_ends[i] > c.now - s.rate_period
+        )::integer END
+    )) AS n,
     s.max_running_per_group AS per_group
     FROM settings AS s
+    CROSS JOIN clock AS c
 ),
 in_order AS (
     SELECT p.id
@@ -351,6 +359,35 @@ picked AS (
     SELECT o.id FROM in_order AS o
     UNION ALL
     SELECT g.id FROM by_group AS g
+),
+rated AS (
+    UPDATE /* TEMPLATE: schema */queue AS q
+    SET (rate_ends, rate_counts) = (
+        SELECT
+            coalesce(array_agg(x.ends ORDER BY x.ends), '{}'),
+            coalesce(array_agg(x.n ORDER BY x.ends), '{}')
+        FROM (
+            SELECT
+                q.rate_ends[i] AS ends,
+                q.rate_counts[i] + CASE
+                    WHEN q.rate_ends[i] = l.ends AND l.ends > k.now THEN k.n ELSE 0
+                END AS n
+            FROM generate_subscripts(q.rate_ends, 1) AS i
+            CROSS JOIN (SELECT max(e) AS ends FROM unnest(q.rate_ends) AS e) AS l
+            WHERE q.rate_ends[i] > k.now - q.rate_period
+            UNION ALL
+            SELECT k.now + q.rate_period / 60, k.n
+            FROM (SELECT max(e) AS ends FROM unnest(q.rate_ends) AS e) AS l
+            WHERE l.ends IS NULL OR l.ends <= k.now
+        ) AS x
+    )
+    FROM (
+        SELECT c.now, count(*)::integer AS n
+        FROM picked AS p
+        CROSS JOIN clock AS c
+        GROUP BY c.now
+    ) AS k
+    WHERE q.name = $3 AND q.rate_limit IS NOT NULL
 )
 UPDATE /* TEMPLATE: schema */job AS j
 SET
@@ -382,6 +419,7 @@ type ClaimJobsParams struct {
 // running jobs, and takes its first jobs up to its room. A group with room yields a job,
 // so a claim takes as many steps as the jobs it takes and the groups it finds full, which
 // cannot outnumber the queue's running jobs.
+// Starts count against rate_limit until their slot ended a rate_period ago.
 // The groups with ready jobs, in claim order. Wrapped says the walk has passed the last
 // group and begun again from the first, and it stops at the first group past @after_group.
 // Each OFFSET 0 keeps the planner from inlining a subquery whose probes it would then run
@@ -393,6 +431,9 @@ type ClaimJobsParams struct {
 // over rather than served out of order.
 // One candidate at a time by its id: with the queue's whole set of ready ids in reach, the
 // planner would AND them with the few ids looked up and read the queue's backlog to do it.
+// Records the starts in the latest slot while it is open, else in a new one, and drops the
+// slots that no longer count. It reads the row as updated, not settings, so that no claim's
+// starts are lost even should the queue gain its rate_limit after GateQueue looked.
 func (q *Queries) ClaimJobs(ctx context.Context, db DBTX, arg ClaimJobsParams) ([]Job, error) {
 	rows, err := db.Query(ctx, claimJobs,
 		arg.Worker,
@@ -1262,7 +1303,11 @@ WITH locked AS (
     SELECT l.name, l.max_running_per_group
     FROM /* TEMPLATE: schema */queue AS l
     WHERE l.name = $1::text
-        AND (l.max_running IS NOT NULL OR l.max_running_per_group IS NOT NULL)
+        AND (
+            l.max_running IS NOT NULL
+            OR l.max_running_per_group IS NOT NULL
+            OR l.rate_limit IS NOT NULL
+        )
     FOR NO KEY UPDATE
 )
 SELECT
@@ -1285,9 +1330,9 @@ type GateQueueRow struct {
 	Grouped     bool
 }
 
-// Runs before ClaimJobs in the same transaction. On a queue with max_running or
-// max_running_per_group it takes the queue's row lock, so that ClaimJobs, a later
-// statement, counts every earlier claim.
+// Runs before ClaimJobs in the same transaction. On a queue with max_running,
+// max_running_per_group or rate_limit it takes the queue's row lock, so that ClaimJobs, a
+// later statement, counts every earlier claim.
 func (q *Queries) GateQueue(ctx context.Context, db DBTX, queue string) (GateQueueRow, error) {
 	row := db.QueryRow(ctx, gateQueue, queue)
 	var i GateQueueRow

@@ -60,6 +60,25 @@ type QueueConfig struct {
 	// before MaxRunningPerGroup, as during a rolling deploy, ignore it.
 	MaxRunningPerGroup int
 
+	// RateLimit bounds how many of the queue's jobs start in any RatePeriod across every
+	// worker: in no span of time RatePeriod long do more than RateLimit start. Each attempt
+	// counts as it starts, retries too, however it ends: one released, snoozed or whose lease
+	// ran out still counts. A start goes on counting for up to a sixtieth of RatePeriod past
+	// the period, since starts are kept in slots that wide; so a queue kept busy starts
+	// RateLimit jobs in a little over each RatePeriod, never more. Default no limit.
+	// Negative: no limit.
+	//
+	// A fetch from a queue at its rate takes fewer jobs, or none, and a worker that finds
+	// none waits PollInterval, then up to PollIntervalMax, before it tries again. Like
+	// MaxRunning, fetches from the queue take its row lock in turn, and each that takes jobs
+	// writes the queue's row; its cost does not grow with the jobs waiting. The fetches of a
+	// drover from before RateLimit, as during a rolling deploy, ignore it and are not counted.
+	RateLimit int
+
+	// RatePeriod is the span of time RateLimit counts starts in, at least a millisecond. It
+	// must be set with RateLimit. Changing it leaves the starts already counted as they are.
+	RatePeriod time.Duration
+
 	// History keeps a record of each of a job's attempts, read with Client.Attempts: when
 	// it started and ended, how, on which worker, and its error. It costs a row written as
 	// each attempt ends. Set in either this config or the client's QueueDefaults.
@@ -114,6 +133,10 @@ func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
 	if cfg.MaxRunningPerGroup == 0 {
 		cfg.MaxRunningPerGroup = defaults.MaxRunningPerGroup
 	}
+	if cfg.RateLimit == 0 {
+		cfg.RateLimit = defaults.RateLimit
+	}
+	fill(&cfg.RatePeriod, defaults.RatePeriod)
 	cfg.History = cfg.History || defaults.History
 	switch {
 	case cfg.MaxAttempts < 0:
@@ -122,6 +145,8 @@ func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
 		return cfg, fmt.Errorf("unknown Backoff %d", cfg.Backoff)
 	case cfg.Lease < 0:
 		return cfg, errors.New("negative Lease")
+	case cfg.RateLimit > 0 && cfg.RatePeriod < time.Millisecond:
+		return cfg, fmt.Errorf("RateLimit needs a RatePeriod of at least 1ms, not %v", cfg.RatePeriod)
 	}
 	return cfg, nil
 }
@@ -166,6 +191,8 @@ func (c *Client) DeclareQueue(ctx context.Context, name string, cfg QueueConfig)
 		DeadLetter:         nonEmpty(cfg.DeadLetter),
 		MaxRunning:         positiveInt(cfg.MaxRunning),
 		MaxRunningPerGroup: positiveInt(cfg.MaxRunningPerGroup),
+		RateLimit:          positiveInt(cfg.RateLimit),
+		RatePeriod:         ratePeriod(cfg),
 		History:            cfg.History,
 		Now:                c.clock(),
 	})
@@ -284,6 +311,10 @@ func queueInfo(q dbsqlc.Queue) *QueueInfo {
 	if q.MaxRunningPerGroup != nil {
 		cfg.MaxRunningPerGroup = int(*q.MaxRunningPerGroup)
 	}
+	cfg.RateLimit = -1
+	if q.RateLimit != nil && q.RatePeriod != nil {
+		cfg.RateLimit, cfg.RatePeriod = int(*q.RateLimit), *q.RatePeriod
+	}
 	return &QueueInfo{Name: q.Name, Config: cfg, CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt, PausedAt: deref(q.PausedAt)}
 }
 
@@ -292,6 +323,14 @@ func positive(d time.Duration) *time.Duration {
 		return nil
 	}
 	return &d
+}
+
+// ratePeriod is the period to store: none without a limit, which the schema requires.
+func ratePeriod(cfg QueueConfig) *time.Duration {
+	if cfg.RateLimit <= 0 {
+		return nil
+	}
+	return &cfg.RatePeriod
 }
 
 func nonNegative(d time.Duration) *time.Duration {

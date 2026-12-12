@@ -15,9 +15,11 @@ import (
 func TestQueueDefaults(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	c, _ := newClient(t, Config{QueueDefaults: QueueConfig{MaxAttempts: 2, Lease: 2 * time.Minute, MaxRunningPerGroup: 3}})
+	c, _ := newClient(t, Config{QueueDefaults: QueueConfig{
+		MaxAttempts: 2, Lease: 2 * time.Minute, MaxRunningPerGroup: 3, RatePeriod: time.Second,
+	}})
 	declare(t, c, "dead", QueueConfig{})
-	declare(t, c, "q", QueueConfig{Lease: 30 * time.Second, Backoff: Constant, DeadLetter: "dead", MaxRunning: 4})
+	declare(t, c, "q", QueueConfig{Lease: 30 * time.Second, Backoff: Constant, DeadLetter: "dead", MaxRunning: 4, RateLimit: 10})
 	q, err := c.Queue(ctx, "q")
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +35,8 @@ func TestQueueDefaults(t *testing.T) {
 		DeadLetter:         "dead",
 		MaxRunning:         4,
 		MaxRunningPerGroup: 3,
+		RateLimit:          10,
+		RatePeriod:         time.Second,
 	}
 	if q.Config != want {
 		t.Fatalf("config = %+v, want %+v", q.Config, want)

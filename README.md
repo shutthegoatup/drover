@@ -126,6 +126,30 @@ c.Send(ctx, "sync", Sync{Account: 42}, drover.Group("account:42"))
   may still be running. During a rolling deploy, fetches by a drover from before groups
   ignore the limit, and its supervisor sends a `Schedule`'s jobs without its `Group`.
 
+## Rate limits
+
+`QueueConfig.RateLimit` bounds how many of a queue's jobs start in any `RatePeriod`, across
+the cluster, such as to stay within a partner API's quota:
+
+```go
+c.DeclareQueue(ctx, "partner", drover.QueueConfig{RateLimit: 60, RatePeriod: time.Minute})
+```
+
+- The window slides: in no span of time `RatePeriod` long do more than `RateLimit` jobs
+  start, wherever it falls, not just in each aligned minute. Starts are kept in slots a
+  sixtieth of the period wide, and one counts until its slot ended a period ago, so a busy
+  queue starts `RateLimit` jobs in at most a period and a sixtieth, never more.
+- Every attempt counts as it starts, retries included, however it ends: an attempt
+  released, snoozed or whose lease ran out still counts.
+- It combines with `MaxRunning`, `MaxRunningPerGroup` and `PauseQueue`: a fetch takes the
+  fewest any of them allows. Fetches from the queue take its row lock in turn and count the
+  starts on it, so two workers can never start more than the limit between them, and a
+  fetch costs the same however many jobs wait.
+- A worker whose fetch finds the queue at its rate waits as for an empty queue,
+  `PollInterval` and then up to `PollIntervalMax`, before it tries again.
+- During a rolling deploy, fetches by a drover from before rate limits ignore the limit, and
+  their starts are not counted.
+
 ## Pausing queues and changing jobs in bulk
 
 `PauseQueue` stops every worker, over HTTP too, fetching a queue's jobs until
@@ -188,7 +212,8 @@ queue's jobs, optionally in given states, in the order they were sent. It does n
 schedule: a job sent to run later, snoozed or waiting to retry stays scheduled. Nor does it
 retry unless `MemoryConfig.MaxAttempts` is set; then a failed attempt with attempts left
 leaves the job to run again after the failure's `RetryAfter`. `MemoryConfig.MaxRunningPerGroup`
-gives every queue that limit, and its fetches take the groups in turn as a `Client`'s do.
+gives every queue that limit, and its fetches take the groups in turn as a `Client`'s do;
+`MemoryConfig.RateLimit` and `RatePeriod` give every queue that rate.
 
 `Perform` runs a handler once on a job sent with the given data and options, on a real
 worker, so `drover.Logger`, `SetProgress`, `SetOutput` and `Snooze`, `Discard` and
