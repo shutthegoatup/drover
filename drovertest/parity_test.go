@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
@@ -54,6 +55,26 @@ func TestMemoryMatchesClientGroups(t *testing.T) {
 	sameResults(t, pg, mem)
 }
 
+// TestMemoryMatchesClientRateLimit fetches from a queue with RateLimit on Postgres and on
+// Memory as their clocks move alike, and requires each fetch to take the same jobs.
+func TestMemoryMatchesClientRateLimit(t *testing.T) {
+	cfg := drover.QueueConfig{MaxAttempts: 1, RateLimit: 3, RatePeriod: time.Minute}
+	var now time.Time
+	c := parityClientConfig(t, []string{"r"}, cfg, drover.Config{Now: func() time.Time { return now }})
+	ids := make([]uuid.UUID, 12)
+	for i := range ids {
+		ids[i] = uuid.NewV7()
+	}
+	now = time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	pg := rateScenario(t, c, ids, func(d time.Duration) { now = now.Add(d) })
+	var mem []string
+	synctest.Test(t, func(t *testing.T) {
+		m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"r"}, RateLimit: 3, RatePeriod: time.Minute})
+		mem = rateScenario(t, m, ids, time.Sleep)
+	})
+	sameResults(t, pg, mem)
+}
+
 func sameResults(t *testing.T, pg, mem []string) {
 	t.Helper()
 	if len(pg) != len(mem) {
@@ -69,6 +90,11 @@ func sameResults(t *testing.T, pg, mem []string) {
 // parityClient returns a client on a schema of its own, with the queues declared.
 func parityClient(t *testing.T, queues []string, cfg drover.QueueConfig) *drover.Client {
 	t.Helper()
+	return parityClientConfig(t, queues, cfg, drover.Config{})
+}
+
+func parityClientConfig(t *testing.T, queues []string, cfg drover.QueueConfig, config drover.Config) *drover.Client {
+	t.Helper()
 	url := os.Getenv("DROVER_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("DROVER_TEST_DATABASE_URL is not set")
@@ -80,7 +106,8 @@ func parityClient(t *testing.T, queues []string, cfg drover.QueueConfig) *drover
 	}
 	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("drovertest_test_%x", rand.Uint64())
-	c, err := drover.New(pool, drover.Config{Schema: schema})
+	config.Schema = schema
+	c, err := drover.New(pool, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +172,45 @@ func groupScenario(t *testing.T, b backend, ids []uuid.UUID) []string {
 	}
 	fetch()
 	fetch()
+	return out
+}
+
+// rateScenario sends jobs to b's queue "r", whose limit is 3 a minute, and records which
+// jobs each fetch took as advance moves the clock.
+func rateScenario(t *testing.T, b backend, ids []uuid.UUID, advance func(time.Duration)) []string {
+	ctx := t.Context()
+	for i, id := range ids {
+		if _, err := b.Send(ctx, "r", i, drover.ID(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out []string
+	fetch := func(n int) {
+		t.Helper()
+		jobs, err := b.Fetch(ctx, "r", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var took []int
+		for _, j := range jobs {
+			took = append(took, slices.Index(ids, j.ID))
+			if err := b.Complete(ctx, j.Lease(), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out = append(out, fmt.Sprintf("took %v", took))
+	}
+	for _, step := range []struct {
+		wait time.Duration
+		n    int
+	}{
+		{0, 2}, {30 * time.Second, 5}, {30 * time.Second, 5}, {time.Second - time.Microsecond, 5},
+		{time.Microsecond, 5}, {500 * time.Millisecond, 1}, {29 * time.Second, 5},
+		{time.Minute, 5}, {2 * time.Minute, 2},
+	} {
+		advance(step.wait)
+		fetch(step.n)
+	}
 	return out
 }
 

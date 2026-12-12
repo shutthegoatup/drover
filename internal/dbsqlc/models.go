@@ -228,6 +228,10 @@ type Queue struct {
 	History            bool
 	PausedAt           *time.Time
 	MaxRunningPerGroup *int32
+	RateLimit          *int32
+	RatePeriod         *time.Duration
+	RateEnds           []time.Time
+	RateCounts         []int32
 }
 
 type Schedule struct {

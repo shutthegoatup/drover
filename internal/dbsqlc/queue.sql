@@ -4,7 +4,8 @@ WITH clock AS (
 )
 INSERT INTO /* TEMPLATE: schema */queue AS q (
     name, max_attempts, retry_delay, retry_backoff, retry_delay_max, lease, time_limit, retention,
-    dead_letter, max_running, max_running_per_group, history, created_at, updated_at
+    dead_letter, max_running, max_running_per_group, rate_limit, rate_period, history,
+    created_at, updated_at
 )
 SELECT
     @name::text,
@@ -18,6 +19,8 @@ SELECT
     sqlc.narg('dead_letter')::text,
     sqlc.narg('max_running')::integer,
     sqlc.narg('max_running_per_group')::integer,
+    sqlc.narg('rate_limit')::integer,
+    sqlc.narg('rate_period')::interval,
     @history::boolean,
     c.now,
     c.now
@@ -33,15 +36,19 @@ ON CONFLICT (name) DO UPDATE SET
     dead_letter = excluded.dead_letter,
     max_running = excluded.max_running,
     max_running_per_group = excluded.max_running_per_group,
+    rate_limit = excluded.rate_limit,
+    rate_period = excluded.rate_period,
     history = excluded.history,
     updated_at = excluded.updated_at
 WHERE (
     q.max_attempts, q.retry_delay, q.retry_backoff, q.retry_delay_max, q.lease, q.time_limit,
-    q.retention, q.dead_letter, q.max_running, q.max_running_per_group, q.history
+    q.retention, q.dead_letter, q.max_running, q.max_running_per_group, q.rate_limit,
+    q.rate_period, q.history
 ) IS DISTINCT FROM (
     excluded.max_attempts, excluded.retry_delay, excluded.retry_backoff, excluded.retry_delay_max,
     excluded.lease, excluded.time_limit, excluded.retention, excluded.dead_letter,
-    excluded.max_running, excluded.max_running_per_group, excluded.history
+    excluded.max_running, excluded.max_running_per_group, excluded.rate_limit,
+    excluded.rate_period, excluded.history
 );
 
 -- name: GetQueue :one

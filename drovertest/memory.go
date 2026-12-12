@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -28,6 +29,8 @@ type Memory struct {
 	timeLimit   time.Duration
 	maxAttempts int
 	perGroup    int
+	rateLimit   int
+	ratePeriod  time.Duration
 	queues      map[string]bool
 	worker      drover.WorkerConfig
 
@@ -46,6 +49,14 @@ type Memory struct {
 	waiting    map[uuid.UUID]int
 	// turns holds, by queue, the group the last fetch took its last job from.
 	turns map[string]string
+	// rates holds, by queue, the starts RateLimit counts.
+	rates map[string][]rateSlot
+}
+
+// rateSlot counts starts before end, as drover's queue row does.
+type rateSlot struct {
+	end time.Time
+	n   int
 }
 
 type outcome struct {
@@ -73,6 +84,12 @@ type MemoryConfig struct {
 	// group already running that many. Default: no limit, and Fetch takes the queue's jobs
 	// in the order they were sent.
 	MaxRunningPerGroup int
+	// RateLimit and RatePeriod, if set, are every queue's drover.QueueConfig.RateLimit and
+	// RatePeriod: Fetch starts no more of a queue's jobs in any RatePeriod than RateLimit,
+	// counting them as a drover.Client does. NewMemory panics given a RateLimit without a
+	// RatePeriod. Default: no limit.
+	RateLimit  int
+	RatePeriod time.Duration
 	// Worker configures the worker Perform and Drain run handlers on, one at a time: its
 	// Concurrency is ignored. Its Hooks.Settled is called as well as theirs.
 	Worker drover.WorkerConfig
@@ -83,9 +100,13 @@ func NewMemory(cfg MemoryConfig) *Memory {
 	if cfg.Lease <= 0 {
 		cfg.Lease = time.Minute
 	}
+	if cfg.RateLimit > 0 && cfg.RatePeriod <= 0 {
+		panic("drovertest: RateLimit without a RatePeriod")
+	}
 	m := &Memory{
 		lease: cfg.Lease, timeLimit: cfg.TimeLimit, maxAttempts: cfg.MaxAttempts,
 		perGroup: cfg.MaxRunningPerGroup, worker: cfg.Worker, turns: map[string]string{},
+		rateLimit: cfg.RateLimit, ratePeriod: cfg.RatePeriod, rates: map[string][]rateSlot{},
 		jobs: map[uuid.UUID]*drover.RawJob{}, outcomes: map[uuid.UUID]outcome{},
 		unique: map[uuid.UUID]unique{}, dependents: map[uuid.UUID][]edge{}, waiting: map[uuid.UUID]int{},
 	}
@@ -214,8 +235,20 @@ func (m *Memory) Fetch(ctx context.Context, queue string, limit int) ([]*drover.
 	if err := m.exists(queue); err != nil {
 		return nil, err
 	}
+	now := time.Now()
+	limit = min(limit, m.rateRoom(queue, now))
+	if limit <= 0 {
+		return nil, nil
+	}
+	out := m.fetchUpTo(ctx, queue, limit)
+	m.rated(queue, now, len(out))
+	return out, nil
+}
+
+// fetchUpTo claims up to limit of the queue's ready jobs. m.mu must be held.
+func (m *Memory) fetchUpTo(ctx context.Context, queue string, limit int) []*drover.RawJob {
 	if m.perGroup > 0 {
-		return m.fetchByGroup(ctx, queue, limit), nil
+		return m.fetchByGroup(ctx, queue, limit)
 	}
 	var out []*drover.RawJob
 	for _, id := range m.order {
@@ -226,7 +259,38 @@ func (m *Memory) Fetch(ctx context.Context, queue string, limit int) ([]*drover.
 			out = append(out, m.claim(ctx, j))
 		}
 	}
-	return out, nil
+	return out
+}
+
+// rateRoom is how many of the queue's jobs RateLimit lets start at now. m.mu must be held.
+func (m *Memory) rateRoom(queue string, now time.Time) int {
+	if m.rateLimit <= 0 {
+		return math.MaxInt
+	}
+	room := m.rateLimit
+	for _, s := range m.rates[queue] {
+		if s.end.After(now.Add(-m.ratePeriod)) {
+			room -= s.n
+		}
+	}
+	return room
+}
+
+// rated counts n starts at now in the latest slot while it is open, or else in a new one a
+// sixtieth of RatePeriod wide, and drops the slots that no longer count. m.mu must be held.
+func (m *Memory) rated(queue string, now time.Time, n int) {
+	if m.rateLimit <= 0 || n == 0 {
+		return
+	}
+	slots := slices.DeleteFunc(m.rates[queue], func(s rateSlot) bool {
+		return !s.end.After(now.Add(-m.ratePeriod))
+	})
+	if last := len(slots) - 1; last >= 0 && slots[last].end.After(now) {
+		slots[last].n += n
+	} else {
+		slots = append(slots, rateSlot{end: now.Add(m.ratePeriod / 60), n: n})
+	}
+	m.rates[queue] = slots
 }
 
 // fetchByGroup claims up to limit of the queue's ready jobs, taking the groups in turn from

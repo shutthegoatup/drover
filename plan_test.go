@@ -138,6 +138,7 @@ func TestPlans(t *testing.T) {
 		t.Logf("%-16s %s", name, strings.Join(scans, ", "))
 	}
 	checkGroupedClaimCost(t, conn.Conn(), s)
+	checkRateLimitedClaimCost(t, conn.Conn(), s)
 }
 
 // checkGroupedClaimCost runs the claim on a queue of its own whose first group, at its limit,
@@ -163,13 +164,59 @@ func checkGroupedClaimCost(t *testing.T, conn *pgx.Conn, schema string) {
 	if _, err := conn.Exec(ctx, backlog); err != nil {
 		t.Fatal(err)
 	}
+	rows, blocks, raw := explainClaim(t, conn, "grouped", 10)
+	t.Logf("grouped claim: %v jobs, %d blocks", rows, blocks)
+	// Reading through the backlog would visit a heap page for each of its 300,000 jobs.
+	if rows != 10 || blocks > 2000 {
+		t.Errorf("grouped claim took %v jobs reading %d blocks; want 10, reading past the full group's backlog\n%s", rows, blocks, raw)
+	}
+}
+
+// checkRateLimitedClaimCost runs the claim on rate-limited queues with a backlog and a
+// period's worth of slots, one with room and one at its rate, and checks that neither reads
+// the backlog.
+func checkRateLimitedClaimCost(t *testing.T, conn *pgx.Conn, schema string) {
+	ctx := t.Context()
+	backlog := fmt.Sprintf(`
+		INSERT INTO %[1]s.queue (name, max_attempts, retry_delay, retry_backoff, lease, created_at,
+			updated_at, rate_limit, rate_period, rate_ends, rate_counts)
+		SELECT q.name, 5, '10s', true, '1m', now(), now(), q.rate_limit, '1 hour',
+			array(SELECT now() - n * interval '1 minute' FROM generate_series(59, 0, -1) AS n),
+			array_fill(10, ARRAY[60])
+		FROM (VALUES ('rated', 1000), ('rated_full', 600)) AS q (name, rate_limit);
+		INSERT INTO %[1]s.job (id, queue, state, priority, data, run_at, created_at)
+		SELECT gen_random_uuid(), q, 'available', n %% 3, '{}', now(), now()
+		FROM generate_series(1, 150000) AS n
+		CROSS JOIN (VALUES ('rated'), ('rated_full')) AS v (q);
+		ANALYZE %[1]s.job;
+		ANALYZE %[1]s.queue;`, schema)
+	if _, err := conn.Exec(ctx, backlog); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		name string
+		want float64
+	}{{"rated", 10}, {"rated_full", 0}} {
+		rows, blocks, raw := explainClaim(t, conn, q.name, 10)
+		t.Logf("%s claim: %v jobs, %d blocks", q.name, rows, blocks)
+		if rows != q.want || blocks > 200 {
+			t.Errorf("%s claim took %v jobs reading %d blocks; want %v, reading little\n%s", q.name, rows, blocks, q.want, raw)
+		}
+	}
+}
+
+// explainClaim runs the prepared claim on the queue in a transaction it rolls back, and
+// returns how many jobs it took, the blocks it read, and its plan.
+func explainClaim(t *testing.T, conn *pgx.Conn, queue string, limit int) (float64, int, json.RawMessage) {
+	ctx := t.Context()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
 	var raw json.RawMessage
-	err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE plan_claimjobs(NULL, NULL, 'grouped', 10, '')").Scan(&raw)
+	explain := fmt.Sprintf("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE plan_claimjobs(NULL, NULL, '%s', %d, '')", queue, limit)
+	err = tx.QueryRow(ctx, explain).Scan(&raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,11 +232,7 @@ func checkGroupedClaimCost(t *testing.T, conn *pgx.Conn, schema string) {
 		t.Fatalf("reading the plan: %v", err)
 	}
 	p := out[0].Plan
-	t.Logf("grouped claim: %v jobs, %d blocks hit, %d read", p.Rows, p.Hit, p.Read)
-	// Reading through the backlog would visit a heap page for each of its 300,000 jobs.
-	if p.Rows != 10 || p.Hit+p.Read > 2000 {
-		t.Errorf("grouped claim took %v jobs reading %d blocks; want 10, reading past the full group's backlog\n%s", p.Rows, p.Hit+p.Read, raw)
-	}
+	return p.Rows, p.Hit + p.Read, raw
 }
 
 func walkPlan(raw json.RawMessage, visit func(map[string]any)) {
