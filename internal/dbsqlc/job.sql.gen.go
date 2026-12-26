@@ -253,11 +253,10 @@ room AS (
 in_order AS (
     SELECT p.id
     FROM /* TEMPLATE: schema */job AS p
-    CROSS JOIN clock AS c
-    WHERE p.queue = $3 AND p.state = 'available' AND p.run_at <= c.now
+    WHERE p.queue = $3 AND p.state = 'available' AND p.run_at <= (SELECT k.now FROM clock AS k)
     ORDER BY p.priority DESC, p.run_at, p.id
     LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NULL), 0)
-    FOR UPDATE OF p SKIP LOCKED
+    FOR UPDATE SKIP LOCKED
 ),
 walk (group_key, wrapped) AS (
     SELECT n.group_key, n.wrapped
@@ -340,6 +339,7 @@ candidates AS (
         SELECT h.id
         FROM /* TEMPLATE: schema */job AS h
         WHERE h.queue = $3 AND h.state = 'available' AND h.group_key = w.group_key
+            AND h.run_at <= (SELECT k.now FROM clock AS k)
         ORDER BY h.priority DESC, h.run_at, h.id
         LIMIT w.room
     ) AS k
@@ -351,9 +351,8 @@ by_group AS (
     CROSS JOIN LATERAL (
         SELECT p.id
         FROM /* TEMPLATE: schema */job AS p
-        CROSS JOIN clock AS k
-        WHERE p.id = c.id AND p.state = 'available' AND p.run_at <= k.now
-        FOR UPDATE OF p SKIP LOCKED
+        WHERE p.id = c.id AND p.state = 'available' AND p.run_at <= (SELECT k.now FROM clock AS k)
+        FOR UPDATE SKIP LOCKED
     ) AS l
 ),
 picked AS (
