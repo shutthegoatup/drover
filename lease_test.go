@@ -726,3 +726,37 @@ func TestFailOutlivesItsQueue(t *testing.T) {
 		})
 	}
 }
+
+// A fetch whose clock was read before the job it finds became due, as by a worker held up
+// between reading it and claiming, leaves the job: its lease would have run out already.
+func TestAFetchLeavesWhatIsntDueByItsClock(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		cfg  QueueConfig
+		opts []SendOption
+	}{
+		{"in order", QueueConfig{Lease: time.Minute}, nil},
+		{"by group", QueueConfig{Lease: time.Minute, MaxRunningPerGroup: 1}, []SendOption{Group("g")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, clock := newClient(t, Config{})
+			declare(t, c, "q", tc.cfg)
+			read := clock.Now()
+			behind, _ := newClient(t, Config{Schema: c.Schema(), Now: func() time.Time { return read }})
+			clock.Advance(time.Minute)
+			sent := send(t, c, "q", map[string]int{"n": 1}, tc.opts...)
+			if j := getJob(t, c, sent.ID); j.State != StateAvailable {
+				t.Fatalf("sent %+v, want it available", j)
+			}
+			if jobs := fetch(t, behind, "q", 10); len(jobs) != 0 {
+				t.Fatalf("a fetch a minute behind took %+v, its lease out at %v", jobs[0], jobs[0].LeaseExpiresAt)
+			}
+			jobs := fetch(t, c, "q", 10)
+			if len(jobs) != 1 || !jobs[0].LeaseExpiresAt.Equal(clock.Now().Add(time.Minute)) {
+				t.Fatalf("fetched %+v once due, want it with a minute's lease", jobs)
+			}
+		})
+	}
+}

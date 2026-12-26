@@ -349,13 +349,16 @@ room AS (
     FROM settings AS s
     CROSS JOIN clock AS c
 ),
+-- A job is taken only once due by this claim's clock, which may have been read before the
+-- statement that made the job available: a lease from a clock behind would have run out.
 in_order AS (
     SELECT p.id
     FROM /* TEMPLATE: schema */job AS p
-    WHERE p.queue = @queue AND p.state = 'available'
+    CROSS JOIN clock AS c
+    WHERE p.queue = @queue AND p.state = 'available' AND p.run_at <= c.now
     ORDER BY p.priority DESC, p.run_at, p.id
     LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NULL), 0)
-    FOR UPDATE SKIP LOCKED
+    FOR UPDATE OF p SKIP LOCKED
 ),
 -- The groups with ready jobs, in claim order. Wrapped says the walk has passed the last
 -- group and begun again from the first, and it stops at the first group past @after_group.
@@ -460,8 +463,9 @@ by_group AS (
     CROSS JOIN LATERAL (
         SELECT p.id
         FROM /* TEMPLATE: schema */job AS p
-        WHERE p.id = c.id AND p.state = 'available'
-        FOR UPDATE SKIP LOCKED
+        CROSS JOIN clock AS k
+        WHERE p.id = c.id AND p.state = 'available' AND p.run_at <= k.now
+        FOR UPDATE OF p SKIP LOCKED
     ) AS l
 ),
 picked AS (

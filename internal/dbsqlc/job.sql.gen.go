@@ -253,10 +253,11 @@ room AS (
 in_order AS (
     SELECT p.id
     FROM /* TEMPLATE: schema */job AS p
-    WHERE p.queue = $3 AND p.state = 'available'
+    CROSS JOIN clock AS c
+    WHERE p.queue = $3 AND p.state = 'available' AND p.run_at <= c.now
     ORDER BY p.priority DESC, p.run_at, p.id
     LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NULL), 0)
-    FOR UPDATE SKIP LOCKED
+    FOR UPDATE OF p SKIP LOCKED
 ),
 walk (group_key, wrapped) AS (
     SELECT n.group_key, n.wrapped
@@ -350,8 +351,9 @@ by_group AS (
     CROSS JOIN LATERAL (
         SELECT p.id
         FROM /* TEMPLATE: schema */job AS p
-        WHERE p.id = c.id AND p.state = 'available'
-        FOR UPDATE SKIP LOCKED
+        CROSS JOIN clock AS k
+        WHERE p.id = c.id AND p.state = 'available' AND p.run_at <= k.now
+        FOR UPDATE OF p SKIP LOCKED
     ) AS l
 ),
 picked AS (
@@ -419,6 +421,8 @@ type ClaimJobsParams struct {
 // so a claim takes as many steps as the jobs it takes and the groups it finds full, which
 // cannot outnumber the queue's running jobs.
 // Starts count against rate_limit until their slot ended a rate_period ago.
+// A job is taken only once due by this claim's clock, which may have been read before the
+// statement that made the job available: a lease from a clock behind would have run out.
 // The groups with ready jobs, in claim order. Wrapped says the walk has passed the last
 // group and begun again from the first, and it stops at the first group past @after_group.
 // Each OFFSET 0 keeps the planner from inlining a subquery whose probes it would then run
