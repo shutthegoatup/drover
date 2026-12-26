@@ -301,8 +301,9 @@ func TestRateLimitClockBehind(t *testing.T) {
 	t.Parallel()
 	c, clock := newClient(t, Config{})
 	declare(t, c, "q", QueueConfig{RateLimit: 2, RatePeriod: time.Minute})
+	// Due by the clock behind as well, which takes only what it finds due.
 	for i := range 4 {
-		send(t, c, "q", i)
+		send(t, c, "q", i, At(clock.Now().Add(-10*time.Minute)))
 	}
 	fetchN(t, c, "q", 1, 1)
 	clock.Advance(-10 * time.Minute)

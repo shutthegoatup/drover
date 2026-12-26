@@ -349,10 +349,12 @@ room AS (
     FROM settings AS s
     CROSS JOIN clock AS c
 ),
+-- A job is taken only once due by this claim's clock, which may have been read before the
+-- statement that made the job available: a lease from a clock behind would have run out.
 in_order AS (
     SELECT p.id
     FROM /* TEMPLATE: schema */job AS p
-    WHERE p.queue = @queue AND p.state = 'available'
+    WHERE p.queue = @queue AND p.state = 'available' AND p.run_at <= (SELECT k.now FROM clock AS k)
     ORDER BY p.priority DESC, p.run_at, p.id
     LIMIT coalesce((SELECT r.n FROM room AS r WHERE r.per_group IS NULL), 0)
     FOR UPDATE SKIP LOCKED
@@ -447,6 +449,7 @@ candidates AS (
         SELECT h.id
         FROM /* TEMPLATE: schema */job AS h
         WHERE h.queue = @queue AND h.state = 'available' AND h.group_key = w.group_key
+            AND h.run_at <= (SELECT k.now FROM clock AS k)
         ORDER BY h.priority DESC, h.run_at, h.id
         LIMIT w.room
     ) AS k
@@ -460,7 +463,7 @@ by_group AS (
     CROSS JOIN LATERAL (
         SELECT p.id
         FROM /* TEMPLATE: schema */job AS p
-        WHERE p.id = c.id AND p.state = 'available'
+        WHERE p.id = c.id AND p.state = 'available' AND p.run_at <= (SELECT k.now FROM clock AS k)
         FOR UPDATE SKIP LOCKED
     ) AS l
 ),
