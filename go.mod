@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/getkin/kin-openapi v0.154.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/oapi-codegen/runtime v1.10.0
+	github.com/oapi-codegen/runtime v1.10.1
 )
 
 require (
