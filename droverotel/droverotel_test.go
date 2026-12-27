@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverpg"
 	"github.com/shutthegoatup/drover/drovertest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -266,8 +267,8 @@ func TestSupervisorPassesAreMeasured(t *testing.T) {
 	s := newSetup(t, Config{})
 	own := 0
 	// Applied twice, as Worker does to a worker's supervisor config that was already measured.
-	cfg := s.otl.Supervisor(s.otl.Supervisor(drover.SupervisorConfig{OnPass: func(context.Context, drover.PassInfo) { own++ }}))
-	cfg.OnPass(t.Context(), drover.PassInfo{Pass: drover.PassExpire, Rows: 3, Took: time.Second})
+	cfg := s.otl.Supervisor(s.otl.Supervisor(droverpg.SupervisorConfig{OnPass: func(context.Context, droverpg.PassInfo) { own++ }}))
+	cfg.OnPass(t.Context(), droverpg.PassInfo{Pass: droverpg.PassExpire, Rows: 3, Took: time.Second})
 	if own != 1 {
 		t.Errorf("own OnPass called %d times, want 1", own)
 	}
@@ -278,7 +279,7 @@ func TestSupervisorPassesAreMeasured(t *testing.T) {
 	if len(dp) != 1 || dp[0].Sum != 1 {
 		t.Fatalf("pass durations %v, want one of 1s", dp)
 	}
-	if v, _ := dp[0].Attributes.Value("drover.pass"); v.AsString() != string(drover.PassExpire) {
+	if v, _ := dp[0].Attributes.Value("drover.pass"); v.AsString() != string(droverpg.PassExpire) {
 		t.Errorf("drover.pass = %q", v.AsString())
 	}
 }
@@ -408,7 +409,7 @@ func TestHooksRecordUnderAHandlersContext(t *testing.T) {
 	}
 	cfg.Hooks.Settled(handlerCtx, drover.SettleInfo{Job: job, Outcome: drover.OutcomeCompleted})
 	cfg.Hooks.Fetched(handlerCtx, drover.FetchInfo{Queue: "q", Jobs: 2})
-	cfg.Supervisor.OnPass(handlerCtx, drover.PassInfo{Pass: drover.PassExpire, Rows: 3})
+	s.otl.Supervisor(droverpg.SupervisorConfig{}).OnPass(handlerCtx, droverpg.PassInfo{Pass: droverpg.PassExpire, Rows: 3})
 	if n := sum(t, s.metrics, "messaging.client.consumed.messages"); n != 2 {
 		t.Errorf("consumed messages %d, want 2", n)
 	}
