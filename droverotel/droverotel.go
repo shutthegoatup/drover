@@ -1,12 +1,15 @@
 // Package droverotel instruments drover with OpenTelemetry.
 //
-// A sender stores its trace context with each job through drover.Config.Trace. Each
+// A sender stores its trace context with each job through droverpg.Config.Trace. Each
 // attempt to work the job gets a consumer span, which starts before the handler and ends
 // after the job is settled, so the settle's own calls join it. The worker's fetches,
 // heartbeats, attempts and supervisor passes are measured too:
 //
 //	otl, err := droverotel.New(droverotel.Config{})
-//	client, err := drover.New(pool, drover.Config{Trace: otl.Trace})
+//	client, err := droverpg.New(pool, droverpg.Config{
+//		Trace:      otl.Trace,
+//		Supervisor: otl.Supervisor(droverpg.SupervisorConfig{}),
+//	})
 //	worker := drover.NewWorker(client, otl.Worker(drover.WorkerConfig{}))
 //
 // Spans and metrics follow OpenTelemetry's messaging conventions, with messaging.system.name
@@ -20,6 +23,7 @@ import (
 	"sync"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverpg"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -139,7 +143,7 @@ func (i *Instrumentation) propagator() propagation.TextMapPropagator {
 	return fallback
 }
 
-// Trace returns the trace context of ctx to store with a job, for drover.Config.Trace.
+// Trace returns the trace context of ctx to store with a job, for droverpg.Config.Trace.
 func (i *Instrumentation) Trace(ctx context.Context) json.RawMessage {
 	carrier := propagation.MapCarrier{}
 	i.propagator().Inject(ctx, carrier)
@@ -155,9 +159,8 @@ func (i *Instrumentation) Trace(ctx context.Context) json.RawMessage {
 
 // Worker returns cfg with the instrumentation installed: its middleware outermost, so that
 // its span covers every other middleware's, and its hooks around cfg's own, which still run.
-// With a supervisor, the supervisor's passes are measured too. Set hooks before calling
-// Worker, not on what it returns: replacing its Settled hook leaves each attempt's span
-// open for good.
+// Set hooks before calling Worker, not on what it returns: replacing its Settled hook leaves
+// each attempt's span open for good.
 func (i *Instrumentation) Worker(cfg drover.WorkerConfig) drover.WorkerConfig {
 	limited := cfg.Concurrency > 0
 	cfg.Middleware = append([]drover.Middleware{i.middleware}, slices.Clone(cfg.Middleware)...)
@@ -187,15 +190,14 @@ func (i *Instrumentation) Worker(cfg drover.WorkerConfig) drover.WorkerConfig {
 		}
 		i.settled(ctx, s)
 	}
-	cfg.Supervisor = i.Supervisor(cfg.Supervisor)
 	return cfg
 }
 
-// Supervisor returns cfg with the supervisor's passes measured, for a supervisor run on its
-// own. Worker does this for a worker's supervisor.
-func (i *Instrumentation) Supervisor(cfg drover.SupervisorConfig) drover.SupervisorConfig {
+// Supervisor returns cfg with the supervisor's passes measured, for droverpg.Config or a
+// supervisor run on its own.
+func (i *Instrumentation) Supervisor(cfg droverpg.SupervisorConfig) droverpg.SupervisorConfig {
 	onPass := cfg.OnPass
-	cfg.OnPass = func(ctx context.Context, p drover.PassInfo) {
+	cfg.OnPass = func(ctx context.Context, p droverpg.PassInfo) {
 		ctx, first := i.mark(ctx)
 		if first {
 			attrs := metric.WithAttributes(append(errorType(p.Err), attribute.String("drover.pass", string(p.Pass)))...)

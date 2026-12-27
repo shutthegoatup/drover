@@ -19,6 +19,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
+	"github.com/shutthegoatup/drover/droverpg"
 )
 
 // Exit statuses TestPreviousRelease tells apart.
@@ -44,23 +46,27 @@ func main() {
 		fail(err)
 	}
 	defer pool.Close()
-	c, err := drover.New(pool, drover.Config{Schema: os.Args[2]})
+	c, err := droverpg.New(pool, droverpg.Config{Schema: os.Args[2]})
+	if err != nil {
+		fail(err)
+	}
+	mg, err := drovermigrate.New(pool, drovermigrate.Config{Schema: os.Args[2]})
 	if err != nil {
 		fail(err)
 	}
 	switch os.Args[1] {
 	case "known":
-		var steps []drover.Migration
-		steps, err = c.Migrations()
+		var steps []drovermigrate.Migration
+		steps, err = mg.Migrations()
 		fmt.Println(len(steps))
 	case "before":
-		err = before(ctx, c)
+		err = before(ctx, mg, c)
 	case "after":
-		err = after(ctx, c)
+		err = after(ctx, mg, c)
 	default:
 		err = fmt.Errorf("unknown phase %q", os.Args[1])
 	}
-	if errors.Is(err, drover.ErrSchemaVersion) {
+	if errors.Is(err, drovermigrate.ErrSchemaVersion) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(exitRefused)
 	}
@@ -69,11 +75,11 @@ func main() {
 	}
 }
 
-func before(ctx context.Context, c *drover.Client) error {
-	if err := c.Migrate(ctx); err != nil {
+func before(ctx context.Context, mg *drovermigrate.Migrator, c *droverpg.Client) error {
+	if err := mg.Migrate(ctx); err != nil {
 		return err
 	}
-	if err := c.DeclareQueue(ctx, queue, drover.QueueConfig{}); err != nil {
+	if err := c.DeclareQueue(ctx, queue, droverpg.QueueConfig{}); err != nil {
 		return err
 	}
 	for i := range 3 {
@@ -85,8 +91,8 @@ func before(ctx context.Context, c *drover.Client) error {
 }
 
 // after works the jobs both drovers sent, settling some each way.
-func after(ctx context.Context, c *drover.Client) error {
-	if err := c.Migrate(ctx); err != nil {
+func after(ctx context.Context, mg *drovermigrate.Migrator, c *droverpg.Client) error {
+	if err := mg.Migrate(ctx); err != nil {
 		return err
 	}
 	if _, err := c.Send(ctx, queue, "sent after"); err != nil {
@@ -113,10 +119,10 @@ func after(ctx context.Context, c *drover.Client) error {
 	if _, err := c.Depth(ctx, queue); err != nil {
 		return fmt.Errorf("depth: %w", err)
 	}
-	if _, err := c.ListJobs(ctx, queue, drover.StateCompleted, drover.ListOptions{}); err != nil {
+	if _, err := c.ListJobs(ctx, queue, drover.StateCompleted, droverpg.ListOptions{}); err != nil {
 		return fmt.Errorf("list: %w", err)
 	}
-	return drover.NewSupervisor(c, drover.SupervisorConfig{}).RunOnce(ctx)
+	return droverpg.NewSupervisor(c, droverpg.SupervisorConfig{}).RunOnce(ctx)
 }
 
 func droverVersion() string {
