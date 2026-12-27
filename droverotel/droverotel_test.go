@@ -266,7 +266,7 @@ func TestWorkerKeepsItsOwnMiddlewareAndHooks(t *testing.T) {
 func TestSupervisorPassesAreMeasured(t *testing.T) {
 	s := newSetup(t, Config{})
 	own := 0
-	// Applied twice, as Worker does to a worker's supervisor config that was already measured.
+	// Applied twice, it still measures each pass once.
 	cfg := s.otl.Supervisor(s.otl.Supervisor(droverpg.SupervisorConfig{OnPass: func(context.Context, droverpg.PassInfo) { own++ }}))
 	cfg.OnPass(t.Context(), droverpg.PassInfo{Pass: droverpg.PassExpire, Rows: 3, Took: time.Second})
 	if own != 1 {
