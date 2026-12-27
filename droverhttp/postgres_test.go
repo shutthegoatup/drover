@@ -21,6 +21,8 @@ import (
 	"github.com/shutthegoatup/drover"
 	"github.com/shutthegoatup/drover/droverhttp"
 	"github.com/shutthegoatup/drover/droverhttp/droverhttptest"
+	"github.com/shutthegoatup/drover/drovermigrate"
+	"github.com/shutthegoatup/drover/droverpg"
 )
 
 func TestProtocolOnPostgres(t *testing.T) {
@@ -37,7 +39,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("droverhttp_test_%x", rand.Uint64())
-	c, err := drover.New(pool, drover.Config{Schema: schema})
+	c, err := droverpg.New(pool, droverpg.Config{Schema: schema})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,14 +48,18 @@ func TestProtocolOnPostgres(t *testing.T) {
 			t.Errorf("dropping schema: %v", err)
 		}
 	})
-	if err := c.Migrate(t.Context()); err != nil {
+	mg, err := drovermigrate.New(pool, drovermigrate.Config{Schema: schema})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DeclareQueue(t.Context(), "q", drover.QueueConfig{}); err != nil {
+	if err := mg.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeclareQueue(t.Context(), "q", droverpg.QueueConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("a job's dependencies cross the wire", func(t *testing.T) {
-		if err := c.DeclareQueue(t.Context(), "deps", drover.QueueConfig{}); err != nil {
+		if err := c.DeclareQueue(t.Context(), "deps", droverpg.QueueConfig{}); err != nil {
 			t.Fatal(err)
 		}
 		parent, err := c.Send(t.Context(), "deps", "parent")
@@ -82,10 +88,10 @@ func TestProtocolOnPostgres(t *testing.T) {
 	})
 	t.Run("attempt errors cross the wire", func(t *testing.T) {
 		ctx := t.Context()
-		if err := c.DeclareQueue(ctx, "dead", drover.QueueConfig{}); err != nil {
+		if err := c.DeclareQueue(ctx, "dead", droverpg.QueueConfig{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.DeclareQueue(ctx, "flaky", drover.QueueConfig{MaxAttempts: 2, RetryDelay: -1, DeadLetter: "dead"}); err != nil {
+		if err := c.DeclareQueue(ctx, "flaky", droverpg.QueueConfig{MaxAttempts: 2, RetryDelay: -1, DeadLetter: "dead"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := c.Send(ctx, "flaky", 1); err != nil {
@@ -120,7 +126,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 	})
 	t.Run("an attempt's log crosses the wire", func(t *testing.T) {
 		ctx := t.Context()
-		if err := c.DeclareQueue(ctx, "logged", drover.QueueConfig{History: true}); err != nil {
+		if err := c.DeclareQueue(ctx, "logged", droverpg.QueueConfig{History: true}); err != nil {
 			t.Fatal(err)
 		}
 		sent, err := c.Send(ctx, "logged", 1)
@@ -151,7 +157,7 @@ func TestProtocolOnPostgres(t *testing.T) {
 	})
 	t.Run("a paused queue serves no jobs over the wire", func(t *testing.T) {
 		ctx := t.Context()
-		if err := c.DeclareQueue(ctx, "paused", drover.QueueConfig{}); err != nil {
+		if err := c.DeclareQueue(ctx, "paused", droverpg.QueueConfig{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := c.Send(ctx, "paused", 1); err != nil {
@@ -235,9 +241,9 @@ func TestProtocolOnPostgres(t *testing.T) {
 	})
 }
 
-func testSend(t *testing.T, c *drover.Client) {
+func testSend(t *testing.T, c *droverpg.Client) {
 	ctx := t.Context()
-	if err := c.DeclareQueue(ctx, "send", drover.QueueConfig{}); err != nil {
+	if err := c.DeclareQueue(ctx, "send", droverpg.QueueConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	// The first send's answer is lost after the server committed it.

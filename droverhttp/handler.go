@@ -21,13 +21,13 @@ import (
 	"github.com/shutthegoatup/drover/droverhttp/internal/wire"
 )
 
-// Backend is what a Handler serves: a *drover.Client, or a *drovertest.Memory in tests.
+// Backend is what a Handler serves: a *droverpg.Client, or a *drovertest.Memory in tests.
 type Backend interface {
 	drover.Transport
 	Depth(ctx context.Context, queue string) (drover.Depth, error)
 }
 
-// Sender is what a Backend also implements to accept sends, as a *drover.Client does. Unless
+// Sender is what a Backend also implements to accept sends, as a *droverpg.Client does. Unless
 // HandlerConfig.Send is set and the Backend is a Sender, the Handler answers a send 404,
 // with code unsupported.
 type Sender interface {

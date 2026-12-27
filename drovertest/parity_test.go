@@ -15,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
+	"github.com/shutthegoatup/drover/droverpg"
 	"github.com/shutthegoatup/drover/drovertest"
 )
 
@@ -30,7 +32,7 @@ var parityQueues = []string{"a", "b", "f1", "f2", "f", "batch", "gen"}
 // TestMemoryMatchesClient runs the same sends on Postgres and on Memory, and requires the
 // same results from each: what each send reported, and each job's state and error.
 func TestMemoryMatchesClient(t *testing.T) {
-	c := parityClient(t, parityQueues, drover.QueueConfig{MaxAttempts: 1})
+	c := parityClient(t, parityQueues, droverpg.QueueConfig{MaxAttempts: 1})
 	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: parityQueues})
 
 	ids := make([]uuid.UUID, 12)
@@ -44,7 +46,7 @@ func TestMemoryMatchesClient(t *testing.T) {
 // TestMemoryMatchesClientGroups fetches from a queue with MaxRunningPerGroup on Postgres and
 // on Memory, and requires each fetch to take the same jobs.
 func TestMemoryMatchesClientGroups(t *testing.T) {
-	c := parityClient(t, []string{"g"}, drover.QueueConfig{MaxAttempts: 1, MaxRunningPerGroup: 2})
+	c := parityClient(t, []string{"g"}, droverpg.QueueConfig{MaxAttempts: 1, MaxRunningPerGroup: 2})
 	m := drovertest.NewMemory(drovertest.MemoryConfig{Queues: []string{"g"}, MaxRunningPerGroup: 2})
 
 	ids := make([]uuid.UUID, 7)
@@ -58,9 +60,9 @@ func TestMemoryMatchesClientGroups(t *testing.T) {
 // TestMemoryMatchesClientRateLimit fetches from a queue with RateLimit on Postgres and on
 // Memory as their clocks move alike, and requires each fetch to take the same jobs.
 func TestMemoryMatchesClientRateLimit(t *testing.T) {
-	cfg := drover.QueueConfig{MaxAttempts: 1, RateLimit: 3, RatePeriod: time.Minute}
+	cfg := droverpg.QueueConfig{MaxAttempts: 1, RateLimit: 3, RatePeriod: time.Minute}
 	var now time.Time
-	c := parityClientConfig(t, []string{"r"}, cfg, drover.Config{Now: func() time.Time { return now }})
+	c := parityClientConfig(t, []string{"r"}, cfg, droverpg.Config{Now: func() time.Time { return now }})
 	ids := make([]uuid.UUID, 12)
 	for i := range ids {
 		ids[i] = uuid.NewV7()
@@ -88,12 +90,12 @@ func sameResults(t *testing.T, pg, mem []string) {
 }
 
 // parityClient returns a client on a schema of its own, with the queues declared.
-func parityClient(t *testing.T, queues []string, cfg drover.QueueConfig) *drover.Client {
+func parityClient(t *testing.T, queues []string, cfg droverpg.QueueConfig) *droverpg.Client {
 	t.Helper()
-	return parityClientConfig(t, queues, cfg, drover.Config{})
+	return parityClientConfig(t, queues, cfg, droverpg.Config{})
 }
 
-func parityClientConfig(t *testing.T, queues []string, cfg drover.QueueConfig, config drover.Config) *drover.Client {
+func parityClientConfig(t *testing.T, queues []string, cfg droverpg.QueueConfig, config droverpg.Config) *droverpg.Client {
 	t.Helper()
 	url := os.Getenv("DROVER_TEST_DATABASE_URL")
 	if url == "" {
@@ -107,7 +109,7 @@ func parityClientConfig(t *testing.T, queues []string, cfg drover.QueueConfig, c
 	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("drovertest_test_%x", rand.Uint64())
 	config.Schema = schema
-	c, err := drover.New(pool, config)
+	c, err := droverpg.New(pool, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +118,11 @@ func parityClientConfig(t *testing.T, queues []string, cfg drover.QueueConfig, c
 			t.Errorf("dropping schema: %v", err)
 		}
 	})
-	if err := c.Migrate(ctx); err != nil {
+	mg, err := drovermigrate.New(pool, drovermigrate.Config{Schema: schema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mg.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range queues {

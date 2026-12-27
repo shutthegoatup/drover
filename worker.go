@@ -14,9 +14,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/shutthegoatup/drover/internal/payload"
 )
 
-// Transport is how a Worker reaches its jobs: *Client over Postgres, or a client of the
+// Transport is how a Worker reaches its jobs: a *droverpg.Client over Postgres, or a client of the
 // HTTP lease protocol. Until v1 it may gain methods in a minor version.
 type Transport interface {
 	Fetch(ctx context.Context, queue string, limit int) ([]*RawJob, error)
@@ -25,6 +27,14 @@ type Transport interface {
 	Fail(ctx context.Context, lease Lease, f Failure) error
 	Release(ctx context.Context, lease Lease, delay time.Duration) error
 	Cancel(ctx context.Context, lease Lease, reason json.RawMessage) error
+}
+
+// Supervised is a Transport whose queues need upkeep, such as taking back jobs whose leases
+// ran out. A Worker runs Supervise while it works, unless WorkerConfig.NoSupervisor is set.
+type Supervised interface {
+	Transport
+	// Supervise keeps the queues up until ctx is done. Several may run at once.
+	Supervise(ctx context.Context) error
 }
 
 // Handler works one job. Returning nil completes it; an error fails the attempt, and the
@@ -81,12 +91,9 @@ type WorkerConfig struct {
 	// Middleware wraps every handler.
 	Middleware []Middleware
 
-	// NoSupervisor stops a worker on *Client from running a Supervisor beside it. Run one
-	// elsewhere instead.
+	// NoSupervisor stops the worker from supervising a Transport that is a Supervised.
+	// Supervise it elsewhere instead.
 	NoSupervisor bool
-
-	// Supervisor configures the Supervisor a worker on *Client runs.
-	Supervisor SupervisorConfig
 
 	// Hooks observe the worker, for metrics.
 	Hooks WorkerHooks
@@ -168,7 +175,7 @@ const (
 	OutcomeReleased  Outcome = "released"
 	OutcomeCancelled Outcome = "cancelled"
 	// OutcomeExpired is an attempt whose lease or time limit ran out before it settled. Only
-	// Client.Attempts reports it.
+	// droverpg.Client.Attempts reports it.
 	OutcomeExpired Outcome = "expired"
 	// OutcomeLeaseLost is an attempt the worker did not settle, because it no longer held
 	// the job.
@@ -177,7 +184,7 @@ const (
 
 // Worker fetches jobs from its queues and runs their handlers, renewing each job's lease
 // while its handler runs. Register handlers with Handle or Work, then call Run. A Worker on
-// a *Client also runs a Supervisor, unless WorkerConfig.NoSupervisor is set.
+// a Supervised is supervised while it works, unless WorkerConfig.NoSupervisor is set.
 type Worker struct {
 	t       Transport
 	cfg     WorkerConfig
@@ -312,13 +319,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	beats.Go(func() { w.heartbeat(beatCtx) })
 
 	var supervising sync.WaitGroup
-	if c, ok := w.t.(*Client); ok && !w.cfg.NoSupervisor {
-		cfg := w.cfg.Supervisor
-		if cfg.Logger == nil {
-			cfg.Logger = w.cfg.Logger
-		}
+	if t, ok := w.t.(Supervised); ok && !w.cfg.NoSupervisor {
 		supervising.Go(func() {
-			if err := NewSupervisor(c, cfg).Run(beatCtx); err != nil {
+			if err := t.Supervise(beatCtx); err != nil {
 				w.cfg.Logger.ErrorContext(ctx, "drover: supervisor stopped", "error", err)
 			}
 		})
@@ -594,7 +597,7 @@ func setOnAttempt(ctx context.Context, v any, set func(*attemptHandle, json.RawM
 	if !ok {
 		return errors.New("drover: not a handler's context")
 	}
-	raw, err := encode(v)
+	raw, err := payload.Encode(v)
 	if err != nil {
 		return err
 	}

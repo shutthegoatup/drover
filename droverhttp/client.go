@@ -299,7 +299,7 @@ const (
 	ScopeUnfinished Scope = Scope(wire.Unfinished)
 )
 
-// Send sends the jobs as drover.Client.SendMany does: all of them, or none, each duplicate
+// Send sends the jobs as droverpg.Client.SendMany does: all of them, or none, each duplicate
 // reporting the job that took its place. Once the client has retried the request, though,
 // it cannot tell a duplicate of a job that already had the id sent from one its own
 // earlier try made, and reports it sent. A debounce is retried only when the server

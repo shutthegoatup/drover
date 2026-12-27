@@ -1,5 +1,5 @@
 // Command drover-migrations writes drover's migrations as the files of another migration
-// tool, for a host that runs its DDL with that tool instead of Client.Migrate:
+// tool, for a host that runs its DDL with that tool instead of drovermigrate:
 //
 //	go run github.com/shutthegoatup/drover/cmd/drover-migrations@latest -format goose -out db/drover
 //
@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
 )
 
 func main() {
@@ -26,14 +26,14 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := write(*out, *schema, drover.MigrationFormat(*format)); err != nil {
+	if err := write(*out, *schema, drovermigrate.Format(*format)); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func write(dir, schema string, format drover.MigrationFormat) error {
-	files, err := drover.MigrationFiles(schema, format)
+func write(dir, schema string, format drovermigrate.Format) error {
+	files, err := drovermigrate.Files(schema, format)
 	if err != nil {
 		return err
 	}
@@ -62,7 +62,7 @@ func write(dir, schema string, format drover.MigrationFormat) error {
 
 func formats() string {
 	var names []string
-	for _, f := range drover.MigrationFormats() {
+	for _, f := range drovermigrate.Formats() {
 		names = append(names, string(f))
 	}
 	return strings.Join(names, ", ")
