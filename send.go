@@ -18,7 +18,8 @@ type SendOptions struct {
 	Priority    int
 	MaxAttempts int
 	Unique      *Unique
-	// Debounce makes the job replace the one holding Unique's key.
+	// Debounce makes the job replace the one holding Unique's key, whose scope must be
+	// UniqueQueued.
 	Debounce     bool
 	Dependencies []Dependency
 	// Group is nil unless Group was given.

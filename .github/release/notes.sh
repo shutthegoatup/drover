@@ -54,7 +54,7 @@ while IFS= read -r -d '' commit; do
 done < <(git log --first-parent --reverse --format='%s%n%b%x00' "$range" -- "${paths[@]}")
 
 schema=
-if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
+if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- 'migrations/*.sql'; then
   schema='This release changes the schema. `Migrator.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
   known=$("$(dirname "$0")/known-versions.sh" "$last")
   while IFS= read -r file; do

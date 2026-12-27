@@ -63,6 +63,10 @@ func Resolve(msg drover.Message) (Message, error) {
 		return Message{}, invalid.Errorf("drover: MaxAttempts %d out of range", m.MaxAttempts)
 	case o.Unique != nil && m.Key == "":
 		return Message{}, invalid.Errorf("drover: empty dedupe key")
+	case o.Unique != nil && m.Scope != drover.UniquePeriod && m.Scope != drover.UniqueQueued && m.Scope != drover.UniqueUnfinished:
+		return Message{}, invalid.Errorf("drover: unknown unique scope %q", m.Scope)
+	case m.Debounce && m.Scope != drover.UniqueQueued:
+		return Message{}, invalid.Errorf("drover: a debounce needs a key held while queued")
 	case m.Scope == drover.UniquePeriod && m.Period <= 0:
 		return Message{}, invalid.Errorf("drover: UniqueFor needs a positive period")
 	case len(o.Dependencies) > 0 && m.Key != "":

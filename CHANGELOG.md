@@ -4,7 +4,7 @@ Notable changes to drover. The format follows [Keep a Changelog](https://keepach
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): until v1, a
 minor version may break the API, and a patch version never does.
 
-A change that needs `Client.Migrate` run again says so under **Schema**.
+A change that needs `Migrator.Migrate` run again says so under **Schema**.
 
 From v0.2.0, every merge to main is released and the changes are in each
 [release's notes](https://github.com/shutthegoatup/drover/releases), which open with any

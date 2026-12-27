@@ -280,6 +280,12 @@ func TestSendRejects(t *testing.T) {
 		{"invalid JSON", "q", json.RawMessage(`{`), nil},
 		{"negative attempts", "q", 1, []drover.SendOption{drover.MaxAttempts(-1)}},
 		{"unencodable data", "q", func() {}, nil},
+		{"debounce without a key", "q", 1, []drover.SendOption{func(o *drover.SendOptions) { o.Debounce = true }}},
+		{"debounce for a period", "q", 1, []drover.SendOption{func(o *drover.SendOptions) {
+			o.Unique, o.Debounce = &drover.Unique{Key: "k", Scope: drover.UniquePeriod, Period: time.Hour}, true
+		}}},
+		{"no scope", "q", 1, []drover.SendOption{func(o *drover.SendOptions) { o.Unique = &drover.Unique{Key: "k"} }}},
+		{"unknown scope", "q", 1, []drover.SendOption{func(o *drover.SendOptions) { o.Unique = &drover.Unique{Key: "k", Scope: "bogus"} }}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

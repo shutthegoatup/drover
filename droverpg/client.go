@@ -70,7 +70,8 @@ type Config struct {
 	Trace func(ctx context.Context) json.RawMessage
 
 	// Supervisor configures the Supervisor that Supervise runs, as a drover.Worker on the
-	// client does while it works.
+	// client does while it works. It logs to the client's Logger unless given its own, not to
+	// the worker's.
 	Supervisor SupervisorConfig
 
 	// Now replaces the database's clock, for tests. Nil uses the database's clock, which

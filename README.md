@@ -274,7 +274,10 @@ go get github.com/shutthegoatup/drover/droverotel
 
 ```go
 otl, err := droverotel.New(droverotel.Config{}) // global providers and propagator
-c, err := droverpg.New(pool, droverpg.Config{Trace: otl.Trace})
+c, err := droverpg.New(pool, droverpg.Config{
+	Trace:      otl.Trace,
+	Supervisor: otl.Supervisor(droverpg.SupervisorConfig{}),
+})
 w := drover.NewWorker(c, otl.Worker(drover.WorkerConfig{}))
 ```
 
@@ -283,10 +286,9 @@ that gives each attempt a consumer span, `process <queue>`. The span starts befo
 other middleware and ends after the job is settled, so the settle's queries join it. By
 default the span starts a trace of its own linked to the sender's, so a job that waits or
 retries for hours doesn't stretch the sender's trace; set `Config.ChildOfSender` to nest
-it under the sender instead. `Worker` also measures fetches, slot waits, heartbeats,
-attempts (`messaging.process.duration`, by queue and outcome) and supervisor passes,
-calling your own hooks as well as its own. A supervisor run on its own is measured by
-`otl.Supervisor(cfg)`.
+it under the sender instead. `Worker` also measures fetches, slot waits, heartbeats and
+attempts (`messaging.process.duration`, by queue and outcome), and `Supervisor` measures
+the supervisor's passes. Both call your own hooks as well as their own.
 
 Over HTTP, wrap both ends with `otelhttp`, so each request is traced as well:
 `droverhttp.ClientConfig{HTTPClient: &http.Client{Transport: otelhttp.NewTransport(nil)}}`
@@ -294,9 +296,9 @@ on the worker, and `otelhttp.NewHandler(droverhttp.NewHandler(...), "drover")` o
 
 ## Migrations
 
-`Migrator.Migrate`, in `drovermigrate`, creates or upgrades the schema, committing each step on its own, and is
-safe to call from every process at start. `MigrateTo` moves it to a given version,
-down as well as up.
+`Migrator.Migrate`, in `drovermigrate`, creates or upgrades the schema, committing each step
+on its own, and is safe to call from every process at start. `MigrateTo` moves it to a given
+version, down as well as up.
 
 To run the DDL with the migration tool you already use instead, write drover's migrations
 out in its format and add the directory to your deploy:
