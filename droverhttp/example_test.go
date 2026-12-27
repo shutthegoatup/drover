@@ -13,7 +13,7 @@ import (
 )
 
 // A worker leases jobs over HTTP from a host that serves the protocol. Here the host's
-// backend is a drovertest.Memory; in production it is a *drover.Client.
+// backend is a drovertest.Memory; in production it is a *droverpg.Client.
 func Example() {
 	backend := drovertest.NewMemory(drovertest.MemoryConfig{})
 	backend.Add("thumbnails", map[string]int{"photo": 42})

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"time"
 	"unicode/utf8"
+
+	"github.com/shutthegoatup/drover/internal/pgtext"
 )
 
 // logPerBeat bounds the log one heartbeat request carries, whatever the number of leases,
@@ -70,9 +72,9 @@ func (lw logWriter) Write(p []byte) (int, error) {
 	if l.cut {
 		return len(p), nil
 	}
-	s := storable(string(p))
+	s := pgtext.Storable(string(p))
 	if room := lw.w.cfg.MaxLog - l.size; len(s) > room {
-		l.unsent = append(l.unsent, cutRunes(s, room)...)
+		l.unsent = append(l.unsent, pgtext.Cut(s, room)...)
 		l.unsent = append(l.unsent, "[drover: log cut at WorkerConfig.MaxLog]\n"...)
 		l.size, l.cut = lw.w.cfg.MaxLog, true
 		return len(p), nil

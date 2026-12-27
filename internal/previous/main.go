@@ -17,6 +17,7 @@ import (
 	"runtime/debug"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/shutthegoatup/drover"
 )
 

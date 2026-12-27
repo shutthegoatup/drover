@@ -26,16 +26,27 @@ says so at the top of its [release notes](https://github.com/shutthegoatup/drove
 go get github.com/shutthegoatup/drover
 ```
 
-Go 1.27 and Postgres 15 or later. The core package depends on pgx alone; the OpenAPI
-libraries are built only into programs that import `droverhttp`.
+Go 1.27 and Postgres 15 or later. Each package holds one part of the queue:
+
+| Package | What it is |
+|---|---|
+| `drover` | jobs, send options, leases and the `Worker`; the standard library alone |
+| `droverpg` | the queue in Postgres: sending, queues, schedules, the `Supervisor` |
+| `drovermigrate` | the schema's migrations |
+| `droverhttp` | the lease protocol over HTTP, for workers without a database connection |
+| `drovertest` | the queue in memory, for tests |
+| `droverotel` | OpenTelemetry traces and metrics; a module of its own |
 
 ## Use
 
 ```go
-c, err := drover.New(pool, drover.Config{})
+mg, err := drovermigrate.New(pool, drovermigrate.Config{})
 if err != nil { ... }
-if err := c.Migrate(ctx); err != nil { ... }
-if err := c.DeclareQueue(ctx, "thumbnails", drover.QueueConfig{Lease: 30 * time.Second}); err != nil { ... }
+if err := mg.Migrate(ctx); err != nil { ... }
+
+c, err := droverpg.New(pool, droverpg.Config{})
+if err != nil { ... }
+if err := c.DeclareQueue(ctx, "thumbnails", droverpg.QueueConfig{Lease: 30 * time.Second}); err != nil { ... }
 
 sent, err := c.Send(ctx, "thumbnails", Thumbnail{Photo: 42}, drover.UniqueWhileQueued("photo:42"))
 
@@ -46,11 +57,11 @@ for _, j := range jobs {
 ```
 
 A `Supervisor` must run somewhere: it makes deferred and retrying jobs ready, fails attempts
-whose lease ran out, fires schedules and deletes old jobs. A `Worker` on a `*drover.Client`
+whose lease ran out, fires schedules and deletes old jobs. A `Worker` on a `*droverpg.Client`
 runs one for you. Without one, run it yourself; several on one schema share the work safely.
 
 ```go
-go drover.NewSupervisor(c, drover.SupervisorConfig{}).Run(ctx)
+go droverpg.NewSupervisor(c, droverpg.SupervisorConfig{}).Run(ctx)
 ```
 
 ## Workers
@@ -103,7 +114,7 @@ across the cluster. Name a job's group, such as its tenant, with `drover.Group`;
 limit of 1 each group's jobs run one at a time.
 
 ```go
-c.DeclareQueue(ctx, "sync", drover.QueueConfig{MaxRunningPerGroup: 1})
+c.DeclareQueue(ctx, "sync", droverpg.QueueConfig{MaxRunningPerGroup: 1})
 c.Send(ctx, "sync", Sync{Account: 42}, drover.Group("account:42"))
 ```
 
@@ -132,7 +143,7 @@ c.Send(ctx, "sync", Sync{Account: 42}, drover.Group("account:42"))
 the cluster, such as to stay within a partner API's quota:
 
 ```go
-c.DeclareQueue(ctx, "partner", drover.QueueConfig{RateLimit: 60, RatePeriod: time.Minute})
+c.DeclareQueue(ctx, "partner", droverpg.QueueConfig{RateLimit: 60, RatePeriod: time.Minute})
 ```
 
 - The window slides: in no span of time `RatePeriod` long do more than `RateLimit` jobs
@@ -158,7 +169,7 @@ c.DeclareQueue(ctx, "partner", drover.QueueConfig{RateLimit: 60, RatePeriod: tim
 filter, a page at a time:
 
 ```go
-n, err := c.RetryJobs(ctx, drover.JobFilter{Queue: "emails", States: []drover.State{drover.StateFailed}})
+n, err := c.RetryJobs(ctx, droverpg.JobFilter{Queue: "emails", States: []drover.State{drover.StateFailed}})
 ```
 
 ## Workers without a database connection
@@ -263,7 +274,10 @@ go get github.com/shutthegoatup/drover/droverotel
 
 ```go
 otl, err := droverotel.New(droverotel.Config{}) // global providers and propagator
-c, err := drover.New(pool, drover.Config{Trace: otl.Trace})
+c, err := droverpg.New(pool, droverpg.Config{
+	Trace:      otl.Trace,
+	Supervisor: otl.Supervisor(droverpg.SupervisorConfig{}),
+})
 w := drover.NewWorker(c, otl.Worker(drover.WorkerConfig{}))
 ```
 
@@ -272,10 +286,9 @@ that gives each attempt a consumer span, `process <queue>`. The span starts befo
 other middleware and ends after the job is settled, so the settle's queries join it. By
 default the span starts a trace of its own linked to the sender's, so a job that waits or
 retries for hours doesn't stretch the sender's trace; set `Config.ChildOfSender` to nest
-it under the sender instead. `Worker` also measures fetches, slot waits, heartbeats,
-attempts (`messaging.process.duration`, by queue and outcome) and supervisor passes,
-calling your own hooks as well as its own. A supervisor run on its own is measured by
-`otl.Supervisor(cfg)`.
+it under the sender instead. `Worker` also measures fetches, slot waits, heartbeats and
+attempts (`messaging.process.duration`, by queue and outcome), and `Supervisor` measures
+the supervisor's passes. Both call your own hooks as well as their own.
 
 Over HTTP, wrap both ends with `otelhttp`, so each request is traced as well:
 `droverhttp.ClientConfig{HTTPClient: &http.Client{Transport: otelhttp.NewTransport(nil)}}`
@@ -283,9 +296,9 @@ on the worker, and `otelhttp.NewHandler(droverhttp.NewHandler(...), "drover")` o
 
 ## Migrations
 
-`Client.Migrate` creates or upgrades the schema, committing each step on its own, and is
-safe to call from every process at start. `Client.MigrateTo` moves it to a given version,
-down as well as up.
+`Migrator.Migrate`, in `drovermigrate`, creates or upgrades the schema, committing each step
+on its own, and is safe to call from every process at start. `MigrateTo` moves it to a given
+version, down as well as up.
 
 To run the DDL with the migration tool you already use instead, write drover's migrations
 out in its format and add the directory to your deploy:
@@ -299,12 +312,12 @@ and checks it makes the schema `Migrate` makes. Atlas can import the `golang-mig
 though CI does not run Atlas. Point the tool at
 a version table of its own, in a schema other than drover's, since the files number drover's
 versions from 1. Run the command again after upgrading drover; it replaces the drover files
-it wrote before. `drover.MigrationFiles` does the same from Go, and `Client.Migrations`
+it wrote before. `drovermigrate.Files` does the same from Go, and `Migrator.Migrations`
 gives each step's up and down SQL for anything else.
 
 Choose one way per database. The files record each version in drover's own table as well,
 so `Migrate` would find the tool's work done, but a tool cannot apply a step `Migrate` has
-already applied: a host that runs the files should call `Client.CheckSchema` at start
+already applied: a host that runs the files should call `Migrator.CheckSchema` at start
 instead of `Migrate`, and it returns `ErrSchemaBehind` if the files for this drover have
 not run yet. Each file takes `Migrate`'s lock, so a stray `Migrate` waits for the tool
 rather than racing it.
@@ -335,7 +348,7 @@ concurrently instead.
   that. There is no LISTEN/NOTIFY, so a worker holds no connection of its own and behaves
   the same over HTTP as over Postgres.
 - The database is reached through pgx. A `database/sql` transaction on pgx's stdlib driver,
-  such as an ORM opens, can still send and settle jobs: `c.With(drover.SQLTx(tx))`.
+  such as an ORM opens, can still send and settle jobs: `c.With(droverpg.SQLTx(tx))`.
 - A job waiting for others is released as soon as the last of them settles. A settle inside
   a REPEATABLE READ or SERIALIZABLE transaction cannot see a job sent to wait for it after
   the transaction began, and neither can a release older than dependencies, running beside
@@ -377,7 +390,7 @@ its doc comment lists the knobs.
 Benchmarks and fuzz tests run the same way:
 
 ```sh
-go test -run '^$' -bench . .
+go test -run '^$' -bench . ./droverpg
 go test -run '^$' -fuzz FuzzHandler -fuzztime 30s ./droverhttp
 ```
 
@@ -392,7 +405,7 @@ go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate -f internal/dbsqlc/sql
 go generate ./droverhttp/...
 ```
 
-`testdata/cron/cases.json` is generated by `testdata/cron/gen.mjs` from cron-parser, the
+`internal/cron/testdata/cases.json` is generated by `internal/cron/testdata/gen.mjs` from cron-parser, the
 oracle the cron tests check against.
 
 ## Licence

@@ -19,7 +19,7 @@ go test -race -shuffle=on ./...
 
 - Add a test that fails without your change. Tests that need Postgres each migrate their
   own schema, so they run in parallel against one database.
-- A new query must not scan the job table: `DROVER_TEST_PLANS=1 go test -run TestPlans .`
+- A new query must not scan the job table: `DROVER_TEST_PLANS=1 go test -run TestPlans ./droverpg`
   checks every query's plan at a million rows.
 - A schema change is a new pair of files in `migrations/`, `NNN_name.up.sql` and
   `NNN_name.down.sql`, never an edit to one that has been released. The previous release
@@ -32,8 +32,8 @@ go test -race -shuffle=on ./...
   migration of its own, even an empty one, for N to tell the releases apart. CI runs only
   the last release, so it cannot catch an N set too low: check it by hand.
 - Hosts that run drover's migrations with their own tool apply each exported file once, so
-  `testdata/migrationfiles` pins them byte for byte. A new migration's files are added with
-  `DROVER_UPDATE_GOLDEN=1 go test -run TestMigrationFilesStayTheSame .`; a test failing
+  `drovermigrate/testdata` pins them byte for byte. A new migration's files are added with
+  `DROVER_UPDATE_GOLDEN=1 go test -run TestMigrationFilesStayTheSame ./drovermigrate`; a test failing
   because an existing one changed means the change must not ship as it is.
 - A change to the HTTP protocol starts in `droverhttp/openapi.json`, and
   `droverhttptest.TestProtocol` must cover it.

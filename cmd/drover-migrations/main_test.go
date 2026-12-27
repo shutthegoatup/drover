@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
 )
 
 func names(t *testing.T, dir string) []string {
@@ -24,16 +24,16 @@ func names(t *testing.T, dir string) []string {
 
 func TestWriteReplacesEarlierFiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "drover")
-	if err := write(dir, "drover", drover.MigrationFormatTern); err != nil {
+	if err := write(dir, "drover", drovermigrate.FormatTern); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "README"), []byte("kept"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := write(dir, "drover", drover.MigrationFormatGoose); err != nil {
+	if err := write(dir, "drover", drovermigrate.FormatGoose); err != nil {
 		t.Fatal(err)
 	}
-	files, err := drover.MigrationFiles("drover", drover.MigrationFormatGoose)
+	files, err := drovermigrate.Files("drover", drovermigrate.FormatGoose)
 	if err != nil {
 		t.Fatal(err)
 	}

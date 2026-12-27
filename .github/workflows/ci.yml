@@ -56,9 +56,9 @@ jobs:
           test -z "$(git status --porcelain)" || { git status --porcelain; git diff; exit 1; }
       - run: go test -race -shuffle=on -cover ./...
       - name: query plans at a million rows
-        run: DROVER_TEST_PLANS=1 go test -run TestPlans -count=1 .
+        run: DROVER_TEST_PLANS=1 go test -run TestPlans -count=1 ./droverpg
       - name: benchmarks run
-        run: go test -run '^$' -bench . -benchtime 100x .
+        run: go test -run '^$' -bench . -benchtime 100x ./droverpg
       - name: the last release keeps working beside this one
         shell: bash
         run: |
@@ -66,7 +66,7 @@ jobs:
           go -C internal/previous mod tidy -diff
           last=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
           go -C internal/previous get "github.com/shutthegoatup/drover@$last"
-          DROVER_TEST_PREVIOUS=1 go test -run TestPreviousRelease -count=1 -v .
+          DROVER_TEST_PREVIOUS=1 go test -run TestPreviousRelease -count=1 -v ./droverpg
       - name: goose, golang-migrate and tern make the schema Migrate makes
         run: |
           go -C internal/tooltest vet ./...

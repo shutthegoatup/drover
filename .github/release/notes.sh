@@ -54,8 +54,8 @@ while IFS= read -r -d '' commit; do
 done < <(git log --first-parent --reverse --format='%s%n%b%x00' "$range" -- "${paths[@]}")
 
 schema=
-if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
-  schema='This release changes the schema. `Client.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
+if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- 'migrations/*.sql'; then
+  schema='This release changes the schema. `Migrator.Migrate` applies the change; the previous release keeps working against it, so the two can run side by side during a deploy.'
   known=$("$(dirname "$0")/known-versions.sh" "$last")
   while IFS= read -r file; do
     first=$(git show "$target:$file" | sed -n 1p | tr -d '\r')
@@ -65,7 +65,7 @@ if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" --
     requires=${BASH_REMATCH[1]}
     if [ "$requires" -gt "$known" ]; then
       breaking+="- Migration \`${file#migrations/}\` needs drovers that know schema version $requires, which $last does not: older releases refuse the new schema, so stop them before migrating."$'\n'
-      schema='This release changes the schema in a way older releases cannot run against: stop them before `Client.Migrate` applies it.'
+      schema='This release changes the schema in a way older releases cannot run against: stop them before `Migrator.Migrate` applies it.'
     else
       schema+=" Drovers that know fewer than $requires schema versions, older than $last, refuse it after migration \`${file#migrations/}\`: upgrade them first."
     fi

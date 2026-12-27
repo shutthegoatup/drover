@@ -23,7 +23,7 @@ import (
 	tern "github.com/jackc/tern/v2/migrate"
 	"github.com/pressly/goose/v3"
 
-	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
 	"github.com/shutthegoatup/drover/internal/schematest"
 )
 
@@ -48,14 +48,14 @@ func schema(t *testing.T, p *pgxpool.Pool) string {
 
 // tool applies a directory of migrations all the way up, then all the way down.
 type tool struct {
-	format drover.MigrationFormat
+	format drovermigrate.Format
 	// table is where the tool records its own versions, in a schema of the test's own.
 	up, down func(t *testing.T, url, dir, table string)
 }
 
 var tools = []tool{
 	{
-		format: drover.MigrationFormatGoose,
+		format: drovermigrate.FormatGoose,
 		up: func(t *testing.T, url, dir, table string) {
 			if _, err := gooseProvider(t, url, dir, table).Up(t.Context()); err != nil {
 				t.Fatal(err)
@@ -68,7 +68,7 @@ var tools = []tool{
 		},
 	},
 	{
-		format: drover.MigrationFormatGolangMigrate,
+		format: drovermigrate.FormatGolangMigrate,
 		up: func(t *testing.T, url, dir, table string) {
 			if err := golangMigrate(t, url, dir, table).Up(); err != nil {
 				t.Fatal(err)
@@ -81,7 +81,7 @@ var tools = []tool{
 		},
 	},
 	{
-		format: drover.MigrationFormatTern,
+		format: drovermigrate.FormatTern,
 		up: func(t *testing.T, url, dir, table string) {
 			if err := ternMigrator(t, url, dir, table).Migrate(t.Context()); err != nil {
 				t.Fatal(err)
@@ -145,7 +145,7 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 	t.Cleanup(p.Close)
 
 	fresh := schema(t, p)
-	freshClient, err := drover.New(p, drover.Config{Schema: fresh})
+	freshClient, err := drovermigrate.New(p, drovermigrate.Config{Schema: fresh})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 			if _, err := p.Exec(t.Context(), "CREATE SCHEMA "+versions); err != nil {
 				t.Fatal(err)
 			}
-			files, err := drover.MigrationFiles(s, tl.format)
+			files, err := drovermigrate.Files(s, tl.format)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -181,7 +181,7 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 				}
 			}
 			table := versions + ".versions"
-			c, err := drover.New(p, drover.Config{Schema: s})
+			c, err := drovermigrate.New(p, drovermigrate.Config{Schema: s})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,7 +198,7 @@ func TestToolsMakeMigratesSchema(t *testing.T) {
 
 			writeFiles("1")
 			tl.up(t, url, dir, table)
-			if err := c.CheckSchema(t.Context()); !errors.Is(err, drover.ErrSchemaBehind) {
+			if err := c.CheckSchema(t.Context()); !errors.Is(err, drovermigrate.ErrSchemaBehind) {
 				t.Fatalf("CheckSchema after only the first step: err = %v, want ErrSchemaBehind", err)
 			}
 			writeFiles("")

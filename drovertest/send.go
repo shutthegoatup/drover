@@ -14,7 +14,7 @@ import (
 
 // unique is how a job holds its dedupe key.
 type unique struct {
-	scope string
+	scope drover.UniqueScope
 	slot  time.Time
 }
 
@@ -23,27 +23,27 @@ type edge struct {
 	required bool
 }
 
-// Send sends a job as drover.Client.Send does, with the same options and the same errors.
+// Send sends a job as droverpg.Client.Send does, with the same options and the same errors.
 // The job is ready at once unless sent to run later, in which case it stays scheduled:
 // Memory does not schedule.
 func (m *Memory) Send(_ context.Context, queue string, data any, opts ...drover.SendOption) (drover.Sent, error) {
-	msgs, err := sendspec.Prepare([]drover.Message{{Queue: queue, Data: data, Options: opts}}, false)
+	msg, err := sendspec.Resolve(drover.Message{Queue: queue, Data: data, Options: opts})
 	if err != nil {
 		return drover.Sent{}, err
 	}
-	sent, err := m.send(msgs)
+	sent, err := m.send([]sendspec.Message{msg})
 	if err != nil {
 		return drover.Sent{}, err
 	}
 	return sent[0], nil
 }
 
-// SendMany sends the jobs as drover.Client.SendMany does: all of them, or none.
+// SendMany sends the jobs as droverpg.Client.SendMany does: all of them, or none.
 func (m *Memory) SendMany(_ context.Context, msgs ...drover.Message) ([]drover.Sent, error) {
 	if len(msgs) == 0 {
 		return nil, nil
 	}
-	prepared, err := sendspec.Prepare(msgs, true)
+	prepared, err := sendspec.ResolveMany(msgs)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func (m *Memory) send(msgs []sendspec.Message) ([]drover.Sent, error) {
 			continue
 		}
 		var slot time.Time
-		if msg.Scope == "period" {
+		if msg.Scope == drover.UniquePeriod {
 			slot = time.Unix(0, now.UnixNano()/int64(msg.Period)*int64(msg.Period))
 		}
 		var h *drover.RawJob
@@ -132,11 +132,11 @@ func (m *Memory) holder(queue, key string, slot time.Time) *drover.RawJob {
 		}
 		var holds bool
 		switch u.scope {
-		case "queued":
+		case drover.UniqueQueued:
 			holds = j.Attempt == 0 && (j.State == drover.StateScheduled || j.State == drover.StateAvailable)
-		case "unfinished":
+		case drover.UniqueUnfinished:
 			holds = j.State == drover.StateScheduled || j.State == drover.StateAvailable || j.State == drover.StateRunning
-		case "period":
+		case drover.UniquePeriod:
 			holds = j.State != drover.StateCancelled
 		}
 		if holds {
@@ -150,7 +150,7 @@ func (m *Memory) holder(queue, key string, slot time.Time) *drover.RawJob {
 // claimed, or sends a new one. m.mu must be held.
 func (m *Memory) debounce(msg sendspec.Message, now time.Time) drover.Sent {
 	if h := m.holder(msg.Queue, msg.Key, time.Time{}); h != nil {
-		if m.unique[h.ID].scope == "queued" {
+		if m.unique[h.ID].scope == drover.UniqueQueued {
 			h.Data, h.Priority, h.MaxAttempts, h.Group = msg.Data, msg.Priority, msg.MaxAttempts, msg.Group
 			h.RunAt = runAt(msg, now)
 			h.State = readyAt(h.RunAt, now)
@@ -160,7 +160,7 @@ func (m *Memory) debounce(msg sendspec.Message, now time.Time) drover.Sent {
 	if m.jobs[msg.ID] != nil {
 		return m.duplicate(msg, nil)
 	}
-	msg.Scope = "queued"
+	msg.Scope = drover.UniqueQueued
 	return drover.Sent{ID: m.insert(msg, time.Time{}, now, nil).ID}
 }
 
@@ -172,7 +172,7 @@ func (m *Memory) insert(msg sendspec.Message, slot time.Time, now time.Time, bat
 		MaxAttempts: msg.MaxAttempts, Key: msg.Key, Group: msg.Group, RunAt: runAt(msg, now), CreatedAt: now,
 	}
 	j.State = readyAt(j.RunAt, now)
-	var waits []sendspec.Dep
+	var waits []drover.Dependency
 	for _, d := range msg.Deps {
 		j.DependsOn = append(j.DependsOn, d.ID)
 		p := m.jobs[d.ID]

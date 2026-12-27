@@ -78,15 +78,15 @@ type MemoryConfig struct {
 	// again after the failure's RetryAfter, ready at once if that is zero. Default: a failed
 	// attempt fails the job for good.
 	MaxAttempts int
-	// MaxRunningPerGroup, if set, is every queue's drover.QueueConfig.MaxRunningPerGroup:
-	// Fetch then takes the groups in turn as a drover.Client does, and in each group the
+	// MaxRunningPerGroup, if set, is every queue's droverpg.QueueConfig.MaxRunningPerGroup:
+	// Fetch then takes the groups in turn as a droverpg.Client does, and in each group the
 	// jobs by priority, then run time, then the order they were sent, starting none of a
 	// group already running that many. Default: no limit, and Fetch takes the queue's jobs
 	// in the order they were sent.
 	MaxRunningPerGroup int
-	// RateLimit and RatePeriod, if set, are every queue's drover.QueueConfig.RateLimit and
+	// RateLimit and RatePeriod, if set, are every queue's droverpg.QueueConfig.RateLimit and
 	// RatePeriod: Fetch starts no more of a queue's jobs in any RatePeriod than RateLimit,
-	// counting them as a drover.Client does. NewMemory panics given a RateLimit without a
+	// counting them as a droverpg.Client does. NewMemory panics given a RateLimit without a
 	// RatePeriod. Default: no limit.
 	RateLimit  int
 	RatePeriod time.Duration
