@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -144,6 +145,14 @@ func (cfg QueueConfig) resolve(defaults QueueConfig) (QueueConfig, error) {
 	switch {
 	case cfg.MaxAttempts < 0:
 		return cfg, errors.New("negative MaxAttempts")
+	case cfg.MaxAttempts > math.MaxInt32:
+		return cfg, fmt.Errorf("MaxAttempts exceeds %d", math.MaxInt32)
+	case cfg.MaxRunning > math.MaxInt32:
+		return cfg, fmt.Errorf("MaxRunning exceeds %d", math.MaxInt32)
+	case cfg.MaxRunningPerGroup > math.MaxInt32:
+		return cfg, fmt.Errorf("MaxRunningPerGroup exceeds %d", math.MaxInt32)
+	case cfg.RateLimit > math.MaxInt32:
+		return cfg, fmt.Errorf("RateLimit exceeds %d", math.MaxInt32)
 	case cfg.Backoff < 0 || cfg.Backoff > Constant:
 		return cfg, fmt.Errorf("unknown Backoff %d", cfg.Backoff)
 	case cfg.Lease < 0:

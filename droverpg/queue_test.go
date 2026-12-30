@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +45,30 @@ func TestQueueDefaults(t *testing.T) {
 	}
 	if q.Config != want {
 		t.Fatalf("config = %+v, want %+v", q.Config, want)
+	}
+}
+
+func TestQueueConfigRejectsInt32Overflow(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("an int larger than int32 is not representable")
+	}
+	tooLarge64 := int64(math.MaxInt32) + 1
+	tooLarge := int(tooLarge64)
+	for _, tc := range []struct {
+		name string
+		cfg  QueueConfig
+	}{
+		{"MaxAttempts", QueueConfig{MaxAttempts: tooLarge}},
+		{"MaxRunning", QueueConfig{MaxRunning: tooLarge}},
+		{"MaxRunningPerGroup", QueueConfig{MaxRunningPerGroup: tooLarge}},
+		{"RateLimit", QueueConfig{RateLimit: tooLarge, RatePeriod: time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.cfg.resolve(builtinQueueDefaults)
+			if err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("resolve error = %v, want an error naming %s", err, tc.name)
+			}
+		})
 	}
 }
 
